@@ -1,0 +1,595 @@
+"""The chat service's connection to Feishu. Nothing here uses the network: a fake server sits below a
+real `requests` session, so every test sees the request that Feishu would get."""
+
+import hashlib
+import json
+import subprocess
+import sys
+import time
+import traceback
+from concurrent.futures import ThreadPoolExecutor
+from urllib.parse import parse_qs, urlsplit
+
+import pytest
+import requests
+
+from devagent.operate import feishu
+from devagent.operate.feishu import Feishu, FeishuError, parse_event, parse_item
+
+BOT = ("@_user_1", "ou_bot", "Bot")
+SAM = ("@_user_2", "ou_sam", "Sam")
+
+
+def event(content, kind="text", mentions=(BOT,), sender=None, **message):
+    """An im.message.receive_v1 event with the fields Feishu documents."""
+    return {
+        "schema": "2.0",
+        "header": {"event_id": "e1", "event_type": "im.message.receive_v1", "token": "",
+                   "create_time": "1609073151400", "app_id": "cli_app", "tenant_key": "ours"},
+        "event": {
+            "sender": {"sender_id": {"open_id": "ou_alex", "union_id": "on_alex"},
+                       "sender_type": "user", "tenant_key": "ours", **(sender or {})},
+            "message": {
+                "message_id": "om_1", "chat_id": "oc_group", "chat_type": "group",
+                "create_time": "1609073151345", "message_type": kind,
+                "content": content if isinstance(content, str) else json.dumps(content),
+                "mentions": [{"key": key, "id": {"open_id": account, "union_id": "on_x"},
+                              "name": name, "tenant_key": "ours"} for key, account, name in mentions],
+                **message}}}
+
+
+def item(content, kind="text", mentions=(BOT,), sender=None, **fields):
+    """The same message as GET /im/v1/messages lists it."""
+    return {
+        "message_id": "om_1", "chat_id": "oc_group", "msg_type": kind,
+        "create_time": "1609073151345", "update_time": "1609073151345", "deleted": False,
+        "updated": False,
+        "sender": {"id": "ou_alex", "id_type": "open_id", "sender_type": "user",
+                   "tenant_key": "ours", **(sender or {})},
+        "body": {"content": content if isinstance(content, str) else json.dumps(content)},
+        "mentions": [{"key": key, "id": account, "id_type": "open_id", "name": name,
+                      "tenant_key": "ours"} for key, account, name in mentions],
+        **fields}
+
+
+def read(content, kind="text", mentions=(BOT,)):
+    """Parses the message in both shapes. They must give the same."""
+    message = parse_event(event(content, kind, mentions), bot="ou_bot", tenant="ours")
+    assert message == parse_item(item(content, kind, mentions), bot="ou_bot", tenant="ours")
+    return message
+
+
+def at(key, name=""):
+    return {"tag": "at", "user_id": key, "user_name": name}
+
+
+def words(text):
+    return {"tag": "text", "text": text}
+
+
+def link(text, address):
+    return {"tag": "a", "text": text, "href": address}
+
+
+def post(*lines, title=""):
+    return {"title": title, "content": list(lines)}
+
+
+# Reading
+
+SAMPLE = {"title": "", "content": [
+    [{"tag": "at", "user_id": "@_user_1", "user_name": "Bot"}, {"tag": "text", "text": " port 8080 "},
+     {"tag": "a", "text": "docs", "href": "https://example.com/x"}],
+    [{"tag": "code_block", "language": "BASH", "text": "ls"}]]}
+
+
+@pytest.mark.parametrize("content", [SAMPLE, {"zh_cn": SAMPLE}, {"en_us": SAMPLE}])
+def test_a_post_reads_the_same_with_and_without_a_locale_around_it(content):
+    message = read(content, "post")
+    assert message.text == "port 8080 docs (https://example.com/x)\nls"
+    assert message.mentions == {"ou_bot"}
+
+
+@pytest.mark.parametrize("text, lines, expected", [
+    ("@_user_1", [[at("@_user_1", "Bot")]], ""),
+    ("@_user_1 approve 7a", [[at("@_user_1", "Bot"), words(" approve 7a")]], "approve 7a"),
+    ("approve 7a @_user_1", [[words("approve 7a "), at("@_user_1", "Bot")]], "approve 7a"),
+    ("@_user_1\nask @_user_2\nport 8080",
+     [[at("@_user_1", "Bot")], [words("ask "), at("@_user_2", "Sam")], [words("port 8080")]],
+     "ask Sam\nport 8080"),
+    ("see [docs](https://example.com/x)",
+     [[words("see "), link("docs", "https://example.com/x")]],
+     "see docs (https://example.com/x)"),
+    ("see https://example.com/x",
+     [[words("see "), link("https://example.com/x", "https://example.com/x")]],
+     "see https://example.com/x"),
+    ("ask [Alex](mailto:alex@example.com)",
+     [[words("ask "), link("Alex", "mailto:alex@example.com")]],
+     "ask Alex (mailto:alex@example.com)"),
+    ("@_all port 8080", [[at("@_all", "Everyone"), words(" port 8080")]], "everyone port 8080"),
+])
+def test_a_text_message_and_a_post_with_the_same_words_give_the_same_text(text, lines, expected):
+    assert read({"text": text}, "text", (BOT, SAM)).text == expected
+    assert read(post(*lines), "post", (BOT, SAM)).text == expected
+
+
+def test_a_mention_is_not_replaced_inside_a_longer_one():
+    long = ("@_user_10", "ou_sam", "Sam")
+    text = "@_user_1 what did @_user_10 do? @_user_10"
+    message = read({"text": text}, "text", (BOT, long))
+    assert message.text == "what did Sam do? Sam"
+    assert message.mentions == {"ou_bot", "ou_sam"}
+    assert read({"text": text}).text == "what did @_user_10 do? @_user_10"
+
+
+def test_a_name_that_looks_like_a_mention_stays_a_name():
+    mentions = (("@_user_1", "ou_alex", "@_user_2"), SAM, ("@_user_3", "ou_x", ""))
+    text = read({"text": "@_user_1 / @_user_2 / @_user_3"}, "text", mentions).text
+    assert text == "@_user_2 / Sam / @_user_3"
+
+
+def test_a_mention_may_touch_the_text_after_it():
+    assert read({"text": "@_user_2昨天做了什么？"}, "text", (SAM,)).text == "Sam昨天做了什么？"
+
+
+def test_a_mention_of_everyone_is_not_a_person():
+    message = read({"text": "@_all port 8080"}, "text", (("@_all", "", "All"),))
+    assert (message.text, message.mentions) == ("All port 8080", frozenset())
+    said = event({"text": "@_all port 8080"}, mentions=())
+    said["event"]["message"]["mentions"] = [{"key": "@_all", "id": {"user_id": "all"}, "name": "All"}]
+    assert parse_event(said, bot="ou_bot", tenant="ours") == message
+
+
+def test_a_post_gives_title_lines_and_brackets_for_what_is_not_text():
+    content = post([words("open "), words("port 8080")], [{"tag": "img", "image_key": "img_1"}],
+                   [{"tag": "emotion", "emoji_type": "OK"}], title="Ports")
+    assert read(content, "post").text == "Ports\nopen port 8080\n[image]\n[OK]"
+
+
+def test_code_in_a_post_keeps_its_indentation():
+    code = "  port: 8080\n  host: example.com"
+    content = post([at("@_user_1", "Bot"), words(" ")], [{"tag": "code_block", "text": code}])
+    assert read(content, "post").text == code
+
+
+@pytest.mark.parametrize("kind, content, expected", [
+    ("image", {"image_key": "img_1"}, "[image]"),
+    ("file", {"file_key": "file_1", "file_name": "notes.pdf"}, "[file: notes.pdf]"),
+    ("interactive", {"title": "Build failed", "elements": [[words("x")]]}, "[card: Build failed]"),
+    ("interactive", {"title": "", "elements": []}, "[card]"),
+    ("sticker", {"file_key": "file_1"}, "[sticker]"),
+    ("merge_forward", {"content": "Merged and Forwarded Message"}, "[forwarded chat]"),
+    ("audio", {"file_key": "file_1", "duration": 2000}, "[audio]"),
+    ("text", "not json", "[text]"),
+    ("text", "[]", "[text]"),
+    ("text", {}, "[text]"),
+    ("text", {"text": None}, "[text]"),
+    ("post", {}, "[post]"),
+    ("post", {"zh_cn": "x"}, "[post]"),
+    ("post", {"title": "x", "content": None}, "[post]"),
+    ("image", "not json", "[image]"),
+])
+def test_what_is_not_text_or_cannot_be_read_gives_a_short_bracket(kind, content, expected):
+    assert read(content, kind).text == expected
+
+
+def test_an_event_gives_every_field():
+    message = parse_event(event({"text": "port 8080"}, mentions=(), chat_type="p2p",
+                                parent_id="om_0", root_id="om_0"), bot="ou_bot", tenant="ours")
+    assert (message.id, message.chat_id, message.sender) == ("om_1", "oc_group", "ou_alex")
+    assert message.created == 1609073151.345
+    assert (message.parent, message.private, message.from_bot) == ("om_0", True, False)
+    assert message.mentions == frozenset()
+
+
+def test_a_group_message_that_quotes_nothing():
+    message = read({"text": "port 8080"})
+    assert (message.parent, message.private, message.from_bot) == (None, False, False)
+
+
+def test_messages_of_bots_are_marked():
+    said = event({"text": "done"}, sender={"sender_type": "bot"})
+    listed = item({"text": "done"}, sender={"id": "cli_app", "sender_type": "app"})
+    assert parse_event(said, bot="ou_bot", tenant="ours").from_bot
+    assert parse_item(listed, bot="ou_bot", tenant="ours").from_bot
+
+
+@pytest.mark.parametrize("tenant", ["theirs", "", None])
+def test_a_sender_who_is_not_known_to_be_of_our_tenant_gives_none(tenant):
+    sender = {"tenant_key": tenant}
+    assert parse_event(event({"text": "hi"}, sender=sender), bot="ou_bot", tenant="ours") is None
+    assert parse_item(item({"text": "hi"}, sender=sender), bot="ou_bot", tenant="ours") is None
+
+
+# Requests
+
+class Server(requests.adapters.BaseAdapter):
+    """Answers in place of Feishu, one answer per request, and keeps the requests.
+
+    An answer is JSON, raw bytes, an exception, or an address to redirect to."""
+
+    def __init__(self, *answers, login=None):
+        super().__init__()
+        self.answers, self.login, self.logins, self.requests = list(answers), login, 0, []
+
+    def send(self, request, **options):
+        assert options["timeout"], "a request without a timeout can hang for ever"
+        if request.path_url == "/open-apis/auth/v3/tenant_access_token/internal":
+            self.logins += 1
+            answer = self.login or {"code": 0, "expire": 7200,
+                                    "tenant_access_token": f"t-secret-{self.logins}"}
+        else:
+            self.requests.append(request)
+            answer = self.answers.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        response = requests.Response()
+        response.status_code, response.url, response.request = 200, request.url, request
+        if isinstance(answer, str):
+            response.status_code, response.headers["Location"], answer = 307, answer, b""
+        response._content = answer if isinstance(answer, bytes) else json.dumps(answer).encode()
+        return response
+
+    def close(self):
+        pass
+
+
+def connect(*answers, **options):
+    server = Server(*answers, **options)
+    http = requests.Session()
+    http.mount("https://", server)
+    return Feishu("cli_app", "app-secret", bot="ou_bot", tenant="ours", http=http), server
+
+
+def ok(**data):
+    return {"code": 0, "msg": "success", "data": data}
+
+
+def refused(code):
+    return {"code": code, "msg": "refused, your token was t-secret-1"}
+
+
+def target(request):
+    """Method, path below the API and query of a request."""
+    parts = urlsplit(request.url)
+    assert (parts.scheme, parts.netloc) == ("https", "open.feishu.cn")
+    query = {name: values[0] for name, values in parse_qs(parts.query).items()}
+    return request.method, parts.path.removeprefix("/open-apis"), query
+
+
+def sent(request):
+    """The body of a message that was sent, with its content unpacked."""
+    body = json.loads(request.body)
+    return {**body, "content": json.loads(body["content"])}
+
+
+def test_send_posts_one_md_element_per_block_after_real_mentions():
+    chat, server = connect(ok(message_id="om_9"))
+    text = ("Plan 7a\n1. publish port 8080\n2. test it\n\n"
+            "The change:\n```diff\n+a\n\n-b\n```\nTo approve: approve 7a")
+    people = [("ou_alex", "Alex"), ("ou_sam", "Sam")]
+    assert chat.send("oc_group", text, key="7a plan", mention=people) == "om_9"
+
+    assert target(server.requests[0]) == ("POST", "/im/v1/messages", {"receive_id_type": "chat_id"})
+    assert server.requests[0].headers["Authorization"] == "Bearer t-secret-1"
+    body = sent(server.requests[0])
+    assert (body["receive_id"], body["msg_type"]) == ("oc_group", "post")
+    mentions, *blocks = body["content"]["zh_cn"]["content"]
+    assert [element for element in mentions if element["tag"] == "at"] == [
+        {"tag": "at", "user_id": "ou_alex", "user_name": "Alex"},
+        {"tag": "at", "user_id": "ou_sam", "user_name": "Sam"}]
+    assert blocks == [[{"tag": "md", "text": block}] for block in (
+        "Plan 7a\n1. publish port 8080\n2. test it", "The change:", "```diff\n+a\n\n-b\n```",
+        "To approve: approve 7a")]
+
+
+@pytest.mark.parametrize("text, blocks", [
+    ("one line", ["one line"]),
+    ("a\n \n\n\nb\n", ["a", "b"]),
+    ("```\na\n\nnever closed", ["```\na\n\nnever closed"]),
+    ("````diff\n ```\n\n+x\n````\n\nb", ["````diff\n ```\n\n+x\n````", "b"]),
+    ("~~~\na\n\n~~~\nb", ["~~~\na\n\n~~~", "b"]),
+    ("```inline``` a\n\nb", ["```inline``` a", "b"]),
+    ("- a\n  ```\n  x\n  ```\n- b", ["- a", "  ```\n  x\n  ```", "- b"]),
+])
+def test_blocks_end_at_empty_lines_and_around_code(text, blocks):
+    chat, server = connect(ok(message_id="om_9"))
+    chat.send("oc_group", text, key="k")
+    lines = sent(server.requests[0])["content"]["zh_cn"]["content"]
+    assert [line[0]["text"] for line in lines] == blocks
+
+
+def test_the_same_key_gives_the_same_uuid_and_another_key_another_one():
+    chat, server = connect(*[ok(message_id="om_9")] * 3)
+    for key in ("om_1 answer", "om_1 answer", "om_2 answer"):
+        chat.send("oc_group", "hi", key=key)
+    first, again, other = [sent(request)["uuid"] for request in server.requests]
+    assert first == again == hashlib.sha256(b"om_1 answer").hexdigest()[:50]
+    assert other != first
+
+
+def test_a_reply_goes_to_the_quoted_message():
+    chat, server = connect(ok(message_id="om_9"))
+    assert chat.send("oc_group", "hi", key="k", reply_to="om/1?x") == "om_9"
+    assert target(server.requests[0]) == ("POST", "/im/v1/messages/om%2F1%3Fx/reply", {})
+    assert sent(server.requests[0])["content"] == {"zh_cn": {"content": [[{"tag": "md", "text": "hi"}]]}}
+
+
+@pytest.mark.parametrize("code", [230011, 230019, 230050, 230110, 230111])
+def test_a_reply_to_a_message_that_is_gone_is_posted_normally(code):
+    chat, server = connect(refused(code), ok(message_id="om_9"))
+    assert chat.send("oc_group", "hi", key="k", reply_to="om_1") == "om_9"
+    reply, normal = server.requests
+    assert target(normal) == ("POST", "/im/v1/messages", {"receive_id_type": "chat_id"})
+    assert sent(normal) == {**sent(reply), "receive_id": "oc_group"}
+
+
+@pytest.mark.parametrize("failure", [refused(230002), requests.ReadTimeout("slow")])
+def test_a_reply_that_fails_for_another_reason_is_not_posted_a_second_time(failure):
+    chat, server = connect(failure)
+    with pytest.raises(FeishuError):
+        chat.send("oc_group", "hi", key="k", reply_to="om_1")
+    assert len(server.requests) == 1
+
+
+def test_send_file_uploads_and_then_sends_the_file():
+    chat, server = connect(ok(file_key="file_1"), ok(message_id="om_9"))
+    assert chat.send_file("oc_group", "7a 变更.diff", b"+port 8080\n", key="7a diff") == "om_9"
+    upload, message = server.requests
+    assert target(upload) == ("POST", "/im/v1/files", {})
+    parts = upload.body.split(b"--" + upload.headers["Content-Type"].split("boundary=")[1].encode())
+    fields = [part[2:-2].split(b"\r\n\r\n") for part in parts[1:-1]]
+    assert fields == [[b'Content-Disposition: form-data; name="file_type"', b"stream"],
+                      [b'Content-Disposition: form-data; name="file_name"', "7a 变更.diff".encode()],
+                      [b'Content-Disposition: form-data; name="file"; filename="file"', b"+port 8080\n"]]
+    assert sent(message) == {"receive_id": "oc_group", "msg_type": "file",
+                             "content": {"file_key": "file_1"},
+                             "uuid": hashlib.sha256(b"7a diff").hexdigest()[:50]}
+
+
+def test_verify_accepts_only_the_configured_bot():
+    mine, other = ({"code": 0, "bot": {"open_id": account}} for account in ("ou_bot", "ou_other"))
+    chat, server = connect(mine, other)
+    assert chat.verify() is None
+    assert target(server.requests[0]) == ("GET", "/bot/v3/info", {})
+    with pytest.raises(FeishuError):
+        chat.verify()
+
+
+# Errors and the token
+
+@pytest.mark.parametrize("failure", [
+    refused(230002),
+    {"code": "t-secret-1"},
+    {"msg": "t-secret-1"},
+    ["t-secret-1"],
+    ok(note="no message ID, t-secret-1"),
+    b"<html>t-secret-1</html>",
+    requests.ConnectionError("failed: Bearer t-secret-1"),
+    requests.ReadTimeout("Bearer t-secret-1"),
+    TimeoutError("Bearer t-secret-1"),
+])
+def test_an_error_never_contains_the_token_or_the_answer(failure):
+    chat, _ = connect(failure)
+    with pytest.raises(FeishuError) as caught:
+        chat.send("oc_group", "hi", key="k")
+    assert "secret" not in "".join(traceback.format_exception(caught.value)) + repr(caught.value)
+
+
+@pytest.mark.parametrize("failure", [
+    {"code": 10014, "msg": "app-secret is wrong"}, {"code": 0, "msg": "app-secret"},
+    requests.ReadTimeout("app-secret")])
+def test_a_failed_login_never_shows_the_secret(failure):
+    chat, server = connect(login=failure)
+    with pytest.raises(FeishuError) as caught:
+        chat.verify()
+    assert "app-secret" not in "".join(traceback.format_exception(caught.value)) + repr(caught.value)
+    assert server.requests == []
+
+
+def test_an_error_names_the_request_and_the_code_of_feishu():
+    chat, _ = connect(refused(230002))
+    with pytest.raises(FeishuError, match="POST /im/v1/messages .*230002") as caught:
+        chat.send("oc_group", "hi", key="k")
+    assert caught.value.code == 230002
+
+
+def test_a_redirect_is_not_followed():
+    chat, server = connect("https://example.com/", ok(message_id="om_9"))
+    with pytest.raises(FeishuError):
+        chat.send("oc_group", "hi", key="k")
+    assert len(server.requests) == 1
+
+
+def test_a_token_that_feishu_no_longer_takes_is_renewed_once():
+    expired = refused(99991663)
+    chat, server = connect(expired, ok(message_id="om_9"), expired, expired)
+    assert chat.send("oc_group", "hi", key="k") == "om_9"
+    first, again = server.requests
+    assert first.headers["Authorization"] == "Bearer t-secret-1"
+    assert again.headers["Authorization"] == "Bearer t-secret-2"
+    assert first.body == again.body
+    with pytest.raises(FeishuError):
+        chat.send("oc_group", "hi", key="k")
+    assert len(server.requests) == 4
+
+
+def test_the_token_is_kept_and_renewed_before_it_ends(monkeypatch):
+    now = [1000.0]
+    monkeypatch.setattr(feishu.time, "monotonic", lambda: now[0])
+    chat, server = connect(*[ok(message_id="om_9")] * 3)
+    for now[0], logins in ((1000.0, 1), (8100.0, 1), (8190.0, 2)):
+        chat.send("oc_group", "hi", key="k")
+        assert server.logins == logins
+
+
+def test_threads_share_one_login(monkeypatch):
+    chat, server = connect(*[{"code": 0, "bot": {"open_id": "ou_bot"}}] * 5)
+    answer = server.send
+
+    def slowly(request, **options):
+        time.sleep(0.05)
+        return answer(request, **options)
+
+    monkeypatch.setattr(server, "send", slowly)
+    with ThreadPoolExecutor(5) as pool:
+        list(pool.map(lambda _: chat.verify(), range(5)))
+    assert (server.logins, len(server.requests)) == (1, 5)
+
+
+def test_a_login_stored_on_the_machine_does_not_replace_the_token(monkeypatch, tmp_path):
+    netrc = tmp_path / "netrc"
+    netrc.write_text("default login someone password something\n")
+    netrc.chmod(0o600)
+    monkeypatch.setenv("NETRC", str(netrc))
+    server, http = Server({"code": 0, "bot": {"open_id": "ou_bot"}}), requests.Session()
+    http.mount("https://", server)
+    monkeypatch.setattr(feishu.requests, "Session", lambda: http)
+    Feishu("cli_app", "app-secret", bot="ou_bot", tenant="ours").verify()
+    assert server.requests[0].headers["Authorization"] == "Bearer t-secret-1"
+
+
+# Looking things up
+
+def test_message_reads_a_quoted_message():
+    inner = item({"text": "inside"}, message_id="om_2", upper_message_id="om_1")
+    chat, server = connect(ok(items=[item({"text": "@_user_1 port 8080"})]),
+                           ok(items=[inner, item({"content": "x"}, "merge_forward")]))
+    assert chat.message("om_1").text == "port 8080"
+    assert target(server.requests[0]) == ("GET", "/im/v1/messages/om_1", {})
+    assert chat.message("om_1").text == "[forwarded chat]"
+
+
+@pytest.mark.parametrize("answer", [
+    ok(items=[item("This message was recalled", deleted=True)]),
+    ok(items=[{"message_id": "om_1", "deleted": True}]),
+    ok(items=[item({"text": "hi"}, sender={"tenant_key": "theirs"})]),
+    ok(items=[]),
+    refused(230110), refused(230050), requests.ReadTimeout("slow")])
+def test_a_quoted_message_that_is_deleted_or_not_readable_gives_none(answer):
+    chat, _ = connect(answer)
+    assert chat.message("om_1") is None
+
+
+def test_since_follows_the_pages_and_leaves_out_what_is_not_newer():
+    def said(name, created, **fields):
+        return item({"text": name}, message_id=name, create_time=created, **fields)
+
+    chat, server = connect(
+        ok(has_more=True, page_token="p2", items=[
+            said("before", "1609073151000"), said("at", "1609073151345"), said("a", "1609073151346")]),
+        ok(has_more=False, items=[
+            said("gone", "1609073152000", deleted=True), said("b", "1609073153000")]))
+    assert [message.text for message in chat.since("oc_group", 1609073151.345)] == ["a", "b"]
+    first, second = server.requests
+    query = {"container_id_type": "chat", "container_id": "oc_group", "start_time": "1609073151",
+             "sort_type": "ByCreateTimeAsc", "page_size": "50"}
+    assert target(first) == ("GET", "/im/v1/messages", query)
+    assert target(second) == ("GET", "/im/v1/messages", {**query, "page_token": "p2"})
+
+
+def test_since_stops_at_500_messages():
+    page = ok(has_more=True, page_token="next", items=[item({"text": "hi"})] * 50)
+    chat, server = connect(*[page] * 11)
+    assert len(chat.since("oc_group", 0)) == 500
+    assert len(server.requests) == 10
+
+
+def test_since_without_messages_and_since_that_is_refused():
+    chat, _ = connect(ok(has_more=False), refused(230002))
+    assert chat.since("oc_group", 0) == []
+    with pytest.raises(FeishuError):
+        chat.since("oc_group", 0)
+
+
+def test_names_are_read_from_all_pages_and_kept_ten_minutes(monkeypatch):
+    now = [1000.0]
+    monkeypatch.setattr(feishu.time, "monotonic", lambda: now[0])
+    alex, sam = ({"member_id": f"ou_{name.lower()}", "name": name} for name in ("Alex", "Sam"))
+    chat, server = connect(ok(has_more=True, page_token="p2", items=[alex]),
+                           ok(has_more=False, items=[sam]), ok(has_more=False, items=[sam]))
+    names = chat.names("oc_group")
+    assert names == {"ou_alex": "Alex", "ou_sam": "Sam"}
+    query = {"member_id_type": "open_id", "page_size": "100"}
+    assert target(server.requests[0]) == ("GET", "/im/v1/chats/oc_group/members", query)
+    assert target(server.requests[1])[2] == {**query, "page_token": "p2"}
+    names.clear()
+    now[0] += 599
+    assert chat.names("oc_group") == {"ou_alex": "Alex", "ou_sam": "Sam"}
+    now[0] += 2
+    assert chat.names("oc_group") == {"ou_sam": "Sam"}
+
+
+def test_names_that_cannot_be_read_are_empty_and_asked_for_again(caplog):
+    sam = {"member_id": "ou_sam", "name": "Sam"}
+    chat, _ = connect(refused(232011), ok(has_more=True, page_token="p2", items=[sam]),
+                      requests.ConnectionError("gone"), ok(items=[sam]))
+    assert chat.names("oc_group") == {}
+    assert "232011" in caplog.text and "secret" not in caplog.text
+    assert chat.names("oc_group") == {}
+    assert chat.names("oc_group") == {"ou_sam": "Sam"}
+
+
+def test_a_reaction_is_added_and_taken_away():
+    chat, server = connect(ok(reaction_id="r/1"), ok())
+    assert chat.react("om/1") == "r/1"
+    assert chat.unreact("om/1", "r/1") is None
+    added, removed = server.requests
+    assert target(added) == ("POST", "/im/v1/messages/om%2F1/reactions", {})
+    assert json.loads(added.body) == {"reaction_type": {"emoji_type": "Typing"}}
+    assert target(removed) == ("DELETE", "/im/v1/messages/om%2F1/reactions/r%2F1", {})
+
+
+@pytest.mark.parametrize("failure", [refused(231003), requests.ReadTimeout("slow"), b"", ok()])
+def test_reactions_never_raise(failure):
+    chat, server = connect(failure, refused(231003))
+    assert chat.react("om_1") is None
+    assert chat.unreact("om_1", "r1") is None
+    assert chat.unreact("om_1", None) is None        # what a failed react() returned
+    assert len(server.requests) == 2
+
+
+# Listening
+
+@pytest.mark.filterwarnings("ignore::DeprecationWarning:lark_oapi")          # from loading the SDK
+def test_listen_passes_messages_on_and_survives_a_callback_that_raises(monkeypatch, caplog):
+    import lark_oapi
+    from lark_oapi.core.model import RawRequest
+
+    started, answers, heard = [], [], []
+
+    class Connection:
+        """The SDK's connection without a network. The SDK's own dispatcher takes the events."""
+
+        def __init__(self, app_id, app_secret, *, event_handler, log_level):
+            started.append((app_id, app_secret, log_level))
+            self.events = event_handler
+
+        def start(self):
+            for said in (event({"text": "@_user_1 first"}, message_id="om_first"),
+                         event({"text": "theirs"}, sender={"tenant_key": "theirs"}),
+                         event({"text": "second"})):
+                request = RawRequest()
+                request.body = json.dumps(said).encode()
+                answers.append(self.events.do(request).status_code)
+
+    def on_message(message):
+        heard.append(message)
+        if message.id == "om_first":
+            raise ValueError("broken")
+
+    monkeypatch.setattr(lark_oapi.ws, "Client", Connection)
+    chat, _ = connect()
+    chat.listen(on_message)
+
+    assert [message.text for message in heard] == ["first", "second"]
+    assert heard[1] == parse_event(event({"text": "second"}), bot="ou_bot", tenant="ours")
+    assert answers == [200, 200, 200]                 # after an error Feishu sends the event again
+    assert "om_first" in caplog.text and "ValueError" in caplog.text
+    # At a lower level the SDK logs the connection's address, and that is all it takes to connect.
+    assert started == [("cli_app", "app-secret", lark_oapi.LogLevel.ERROR)]
+
+
+def test_the_sdk_is_loaded_only_to_listen():
+    code = "import sys, devagent.operate.feishu; sys.exit('lark_oapi' in sys.modules)"
+    assert subprocess.run([sys.executable, "-c", code]).returncode == 0

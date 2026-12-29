@@ -1,0 +1,324 @@
+"""The chat service's connection to Feishu: messages come in as `Message`, posts and files go out.
+
+Feishu's formats stay in here. They are described at https://open.feishu.cn/document.
+"""
+
+import hashlib
+import json
+import logging
+import re
+import threading
+import time
+from collections.abc import Callable, Iterable, Iterator
+from operator import itemgetter
+from urllib.parse import quote
+
+import requests
+
+from .records import Message
+
+log = logging.getLogger(__name__)
+
+_API = "https://open.feishu.cn/open-apis"
+_TOKEN_EXPIRED = 99991663
+# The quoted message was recalled, lost its topic, is not visible, was deleted, or soon will be.
+_GONE = {230011, 230019, 230050, 230110, 230111}
+_SHOWN = {"interactive": "card", "merge_forward": "forwarded chat", "img": "image"}
+# How Feishu writes a link in a text message.
+_LINK = re.compile(r"\[([^\[\]]+)\]\(((?:https?://|mailto:)[^\s()]+)\)")
+# Markdown code up to the same fence again, or to the end when it is never closed.
+_CODE = re.compile(r"^ *(`{3,}|~{3,})[^`\n]*\n.*?(?:^ *\1[`~]*\s*?$|\Z)", re.M | re.S)
+
+
+class FeishuError(RuntimeError):
+    """Feishu refused something or did not answer. Never carries a token or a response body."""
+
+    def __init__(self, text: str, code: int | None = None):
+        super().__init__(text)
+        self.code = code                       # Feishu's own number for the reason
+
+
+def parse_event(event: dict, *, bot: str, tenant: str) -> Message | None:
+    """The message of an im.message.receive_v1 event. None when another tenant sent it."""
+    sender, message = event["event"]["sender"], event["event"]["message"]
+    # An event holds the same as a listed item, partly under other names.
+    return parse_item({
+        **message,
+        "msg_type": message["message_type"],
+        "body": {"content": message.get("content")},
+        "sender": {**sender, "id": (sender.get("sender_id") or {}).get("open_id")},
+        "mentions": [{**mention, "id": (mention.get("id") or {}).get("open_id")}
+                     for mention in message.get("mentions") or []],
+    }, bot=bot, tenant=tenant)
+
+
+def parse_item(item: dict, *, bot: str, tenant: str) -> Message | None:
+    """An item of GET /im/v1/messages. None when it is deleted or another tenant sent it.
+
+    An item does not say whether its chat is private, so `private` is False. Only events know.
+    """
+    sender, mentions = item.get("sender") or {}, item.get("mentions") or []
+    if item.get("deleted") or sender.get("tenant_key") != tenant:
+        return None
+    names = {"@_all": "everyone"}
+    for mention in mentions:
+        key = mention.get("key")
+        names[key] = "" if mention.get("id") == bot else mention.get("name") or key
+    return Message(
+        id=item["message_id"],
+        chat_id=item["chat_id"],
+        sender=sender.get("id") or "",
+        text=_text(item["msg_type"], (item.get("body") or {}).get("content"), names),
+        created=int(item.get("create_time") or 0) / 1000,
+        mentions=frozenset(mention["id"] for mention in mentions if mention.get("id")),
+        parent=item.get("parent_id") or None,
+        private=item.get("chat_type") == "p2p",
+        from_bot=sender.get("sender_type") != "user",
+    )
+
+
+def _text(kind: str, content: str | None, names: dict[str, str]) -> str:
+    """What a message says, or a short bracket for what is not text or cannot be read.
+
+    `names` maps the key of a mention to what stands in its place.
+    """
+    detail = None
+    try:
+        content = json.loads(content)
+        if kind == "text":
+            text = _LINK.sub(lambda link: _link(*link.groups()), content["text"])
+            # In one pass, so that a name which looks like a mention stays a name.
+            return re.sub(r"@_(?:user_\d+|all)", lambda key: names.get(key[0], key[0]), text).strip()
+        if kind == "post":
+            return _post_text(content, names)
+        detail = content.get("file_name") or content.get("title")
+    except (AttributeError, KeyError, TypeError, ValueError):
+        pass
+    kind = _SHOWN.get(kind, kind)
+    return f"[{kind}: {detail}]" if detail else f"[{kind}]"
+
+
+def _post_text(post: dict, names: dict[str, str]) -> str:
+    if "content" not in post:
+        post = next(iter(post.values()), {})   # a locale around it
+    lines = ["".join(_element(element, names) for element in line) for line in post["content"]]
+    return "\n".join([post.get("title") or "", *lines]).strip().replace("\0", "")
+
+
+def _element(element: dict, names: dict[str, str]) -> str:
+    """What one element in a line of a post says."""
+    tag, text = element.get("tag"), element.get("text") or ""
+    if tag == "at":
+        key = element.get("user_id") or ""
+        return names.get(key, element.get("user_name") or key)
+    if tag == "a":
+        return _link(text, element.get("href") or "")
+    if tag == "code_block":
+        return f"\0{text}\0"                   # strip() stops here, so code keeps its indentation
+    if "text" in element:
+        return text
+    return f"[{element.get('emoji_type') or _SHOWN.get(tag, tag)}]"
+
+
+def _link(text: str, address: str) -> str:
+    return f"{text} ({address})" if text and address and text != address else text or address
+
+
+def _blocks(text: str) -> list[str]:
+    """The Markdown blocks of a text. Code is one block, also with empty lines in it."""
+    blocks, end = [], 0
+    for code in _CODE.finditer(text):
+        blocks += [*re.split(r"\n\s*\n", text[end:code.start()]), code[0]]
+        end = code.end()
+    blocks += re.split(r"\n\s*\n", text[end:])
+    return [block.strip("\n") for block in blocks if block.strip()]
+
+
+def _id(value: str) -> str:
+    """An ID as one part of a path, whatever is in it."""
+    return quote(value, safe="")
+
+
+class Feishu:
+    """What one app can do in Feishu. Usable from several threads."""
+
+    def __init__(self, app_id: str, app_secret: str, *, bot: str, tenant: str,
+                 http: requests.Session | None = None):
+        if http is None:
+            http = requests.Session()
+            http.trust_env = False             # a login in the machine's .netrc would replace the token
+        self.bot, self.tenant = bot, tenant
+        self._app_id, self._app_secret, self._http = app_id, app_secret, http
+        self._lock = threading.Lock()
+        self._token, self._expires = "", 0.0
+        self._names: dict[str, tuple[float, dict[str, str]]] = {}
+
+    def verify(self) -> None:
+        """Raises FeishuError when this app's bot is not the configured one."""
+        if self._call("GET", "/bot/v3/info", lambda answer: answer["bot"]["open_id"]) != self.bot:
+            raise FeishuError("This app's bot is not the configured one")
+
+    def send(self, chat_id: str, text: str, *, key: str, mention: Iterable[tuple[str, str]] = (),
+             reply_to: str | None = None) -> str:
+        """Posts Markdown and gives the message's ID. The same key posts only once in an hour.
+
+        `mention` holds pairs of account ID and name. When the message in `reply_to` is gone, the
+        text is posted without quoting it.
+        """
+        front = []
+        for account, name in mention:
+            front += [{"tag": "at", "user_id": account, "user_name": name}, {"tag": "text", "text": " "}]
+        # An md element needs its line for itself, and text right after code in one element can get lost.
+        lines = [[{"tag": "md", "text": block}] for block in _blocks(text)]
+        content = {"zh_cn": {"content": [front, *lines] if front else lines}}
+        return self._send(chat_id, "post", content, key, reply_to)
+
+    def send_file(self, chat_id: str, name: str, data: bytes, *, key: str) -> str:
+        """Posts a file and gives the message's ID. It needs another key than the post it goes with."""
+        file = self._call("POST", "/im/v1/files", lambda answer: answer["data"]["file_key"],
+                          data={"file_type": "stream", "file_name": name}, files={"file": data})
+        return self._send(chat_id, "file", {"file_key": file}, key)
+
+    def message(self, message_id: str) -> Message | None:
+        """One message, for example a quoted one. None when it is deleted or not readable."""
+        try:
+            items = self._call("GET", f"/im/v1/messages/{_id(message_id)}",
+                               lambda answer: answer["data"]["items"])
+        except FeishuError as error:
+            log.warning("Message %s cannot be read: %s", message_id, error)
+            return None
+        # A forwarded chat comes together with the messages in it.
+        item = next((item for item in items if item["message_id"] == message_id), None)
+        return item and parse_item(item, bot=self.bot, tenant=self.tenant)
+
+    def since(self, chat_id: str, after: float) -> list[Message]:
+        """What was said in a chat after this time, oldest first, at most 500 messages.
+
+        When there are more, ask again from the last one. Of a topic inside a group Feishu lists only
+        the message that started it, not the replies.
+        """
+        items = self._pages("/im/v1/messages", 10, container_id_type="chat", container_id=chat_id,
+                            start_time=int(after), sort_type="ByCreateTimeAsc", page_size=50)
+        messages = [parse_item(item, bot=self.bot, tenant=self.tenant) for item in items]
+        return [message for message in messages if message and message.created > after]
+
+    def names(self, chat_id: str) -> dict[str, str]:
+        """Account ID -> shown name, kept for ten minutes. Empty when they are not readable."""
+        until, names = self._names.get(chat_id, (0.0, {}))
+        if time.monotonic() >= until:
+            try:
+                people = self._pages(f"/im/v1/chats/{_id(chat_id)}/members", 100,
+                                     member_id_type="open_id", page_size=100)
+                names = {person["member_id"]: person["name"] for person in people if person.get("name")}
+            except FeishuError as error:
+                log.warning("The names in chat %s cannot be read: %s", chat_id, error)
+                return {}
+            self._names[chat_id] = (time.monotonic() + 600, names)
+        return dict(names)
+
+    def react(self, message_id: str, emoji: str = "Typing") -> str | None:
+        """Adds a reaction and gives its ID. A failure is only logged."""
+        try:
+            return self._call("POST", f"/im/v1/messages/{_id(message_id)}/reactions",
+                              lambda answer: answer["data"]["reaction_id"],
+                              json={"reaction_type": {"emoji_type": emoji}})
+        except FeishuError as error:
+            log.info("No reaction on message %s: %s", message_id, error)
+            return None
+
+    def unreact(self, message_id: str, reaction_id: str | None) -> None:
+        """Takes a reaction away, if react() gave one. A failure is only logged."""
+        if not reaction_id:
+            return
+        try:
+            self._call("DELETE", f"/im/v1/messages/{_id(message_id)}/reactions/{_id(reaction_id)}",
+                       lambda answer: None)
+        except FeishuError as error:
+            log.info("The reaction on message %s stays: %s", message_id, error)
+
+    def listen(self, on_message: Callable[[Message], None]) -> None:
+        """Passes on every message and does not return. `on_message` has to return at once."""
+        import lark_oapi as lark               # takes seconds to load
+
+        def receive(data) -> None:
+            # Feishu sends an event again when this raises or takes more than 3 seconds.
+            message = None
+            try:
+                event = json.loads(lark.JSON.marshal(data))
+                message = parse_event(event, bot=self.bot, tenant=self.tenant)
+                if message:
+                    on_message(message)
+            except Exception:
+                log.exception("Message %s was not handled", message and message.id)
+
+        events = (lark.EventDispatcherHandler.builder("", "")
+                  .register_p2_im_message_receive_v1(receive).build())
+        # At a lower level the SDK logs the connection's address, and that is all it takes to connect.
+        lark.ws.Client(self._app_id, self._app_secret, event_handler=events,
+                       log_level=lark.LogLevel.ERROR).start()
+
+    def _send(self, chat_id: str, kind: str, content: dict, key: str,
+              reply_to: str | None = None) -> str:
+        def sent(answer: dict) -> str:
+            return answer["data"]["message_id"]
+
+        body = {"msg_type": kind, "content": json.dumps(content, ensure_ascii=False),
+                "uuid": hashlib.sha256(key.encode()).hexdigest()[:50]}
+        if reply_to:
+            try:
+                return self._call("POST", f"/im/v1/messages/{_id(reply_to)}/reply", sent, json=body)
+            except FeishuError as error:
+                if error.code not in _GONE:
+                    raise
+        return self._call("POST", "/im/v1/messages", sent, params={"receive_id_type": "chat_id"},
+                          json={"receive_id": chat_id, **body})
+
+    def _pages(self, path: str, limit: int, **params) -> Iterator[dict]:
+        """The items of a list, from at most `limit` pages."""
+        for _ in range(limit):
+            data = self._call("GET", path, lambda answer: answer["data"], params=params)
+            yield from data.get("items") or []
+            if not data.get("has_more"):
+                return
+            params = {**params, "page_token": data.get("page_token")}
+
+    def _call(self, method: str, path: str, pick: Callable, **kwargs):
+        """A request with the app's token. A token that Feishu no longer takes is renewed once."""
+        token = ""
+        for last in (False, True):
+            token = self._auth(refused=token)
+            try:
+                return self._request(method, path, pick,
+                                     headers={"Authorization": f"Bearer {token}"}, **kwargs)
+            except FeishuError as error:
+                if last or error.code != _TOKEN_EXPIRED:
+                    raise
+
+    def _auth(self, refused: str = "") -> str:
+        """The app's token. It is renewed a minute before it ends, or when Feishu refused it."""
+        with self._lock:
+            if self._token in ("", refused) or time.monotonic() >= self._expires:
+                self._token, seconds = self._request(
+                    "POST", "/auth/v3/tenant_access_token/internal",
+                    itemgetter("tenant_access_token", "expire"),
+                    json={"app_id": self._app_id, "app_secret": self._app_secret})
+                self._expires = time.monotonic() + seconds - 60
+            return self._token
+
+    def _request(self, method: str, path: str, pick: Callable, **kwargs):
+        """One request. `pick` takes what the caller needs out of the answer.
+
+        An error names the request and Feishu's code or the kind of failure, nothing else: the text of
+        an exception can hold a header, and an answer can hold the token.
+        """
+        try:
+            # A redirect would take the secret or a message to another server.
+            answer = self._http.request(method, _API + path, timeout=10, allow_redirects=False,
+                                        **kwargs).json()
+            code = int(answer["code"])
+            if code == 0:
+                return pick(answer)
+        except (OSError, ValueError, KeyError, TypeError) as error:   # OSError: all errors of requests
+            raise FeishuError(f"Feishu gave no usable answer to {method} {path} "
+                              f"({type(error).__name__})") from None
+        raise FeishuError(f"Feishu refused {method} {path} with code {code}", code)
