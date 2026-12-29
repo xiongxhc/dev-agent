@@ -347,6 +347,20 @@ The text a function gets comes from the model. Look it up in a fixed list, as ab
 becomes part of a command, a path or an address. What a function returns can appear in the chat, so
 it must never hold a key.
 
+#### Task list on the command line
+
+These commands read and change the task list of the chat, also while the service runs:
+
+```bash
+python -m devagent.operate --config FILE tasks [filter]
+python -m devagent.operate --config FILE task add <text> [--topic --who --state --private]
+python -m devagent.operate --config FILE task change <number> [--what --topic --who --state --next]
+```
+
+`tasks` takes the filters of the chat: a state, or one or two words to look for. It also prints
+private tasks, which the chat never shows in a group. `task add` prints the new number. The task
+belongs to the approver and appears in the chat's list, unless `--private` is given.
+
 ### Git publishing (M7)
 
 Set all three and every system build publishes to its own private GitLab project (created
