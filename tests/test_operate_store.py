@@ -1,13 +1,15 @@
 """What the chat service remembers, always in a real SQLite file."""
 
+import os
 import signal
 import sqlite3
+import stat
 import subprocess
 import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, contextmanager
 
 import pytest
 
@@ -72,6 +74,21 @@ def propose(store, task=1, **fields):
 
 def numbers(tasks):
     return [task.number for task in tasks]
+
+
+def modes(path):
+    return {file.name: stat.S_IMODE(file.stat().st_mode) for file in path.parent.iterdir()}
+
+
+@contextmanager
+def two_users(path, stores):
+    """The threads of the service share one store, the command line opens a second one."""
+    opened = [Store(path) for _ in range(stores)]
+    try:
+        yield opened[0], opened[-1]
+    finally:
+        for store in opened:
+            store.close()
 
 
 # messages
@@ -352,6 +369,14 @@ def test_a_plan_change_with_an_unknown_state_or_name_is_refused(store, name, sta
     assert store.plan("7a") == before
 
 
+def test_a_plan_in_another_state_than_expected_does_not_change(store):
+    before = propose(store, 7)
+    with pytest.raises(ValueError):
+        store.change_plan("7a", state="running", message_id="om_9", was="approved")
+    assert store.plan("7a") == before
+    assert store.change_plan("7a", state="approved", was="proposed").state == "approved"
+
+
 def test_a_step_starts_only_once(store):
     store.start_step("7a", 0, {"open": False})
     with pytest.raises(ValueError):
@@ -424,20 +449,33 @@ def test_small_values_are_kept_as_json(path):
 
 @pytest.mark.parametrize("stores", [1, 2])
 def test_two_threads_adding_at_the_same_time_get_different_numbers(path, stores):
-    """The threads of the service share one store, the command line opens a second one."""
-    opened = [Store(path) for _ in range(stores)]
     together = threading.Barrier(2, timeout=5)
 
     def work(store):
         together.wait()
         return [(add(store).number, propose(store, 7).name) for _ in range(13)]
 
-    with ThreadPoolExecutor(2) as pool:
-        added = [pair for pairs in pool.map(work, (opened[0], opened[-1])) for pair in pairs]
-    for store in opened:
-        store.close()
+    with two_users(path, stores) as users, ThreadPoolExecutor(2) as pool:
+        added = [pair for pairs in pool.map(work, users) for pair in pairs]
     assert sorted(number for number, _ in added) == list(range(1, 27))
     assert "".join(sorted(name[1] for _, name in added)) == "abcdefghijklmnopqrstuvwxyz"
+
+
+@pytest.mark.parametrize("stores", [1, 2])
+def test_of_two_approvals_at_the_same_time_one_counts(path, stores):
+    def approve(store):
+        return store.change_plan("7a", state="approved", was="proposed")
+
+    with (two_users(path, stores) as users, ThreadPoolExecutor(2) as pool,
+          closing(sqlite3.connect(path, isolation_level=None)) as other):
+        propose(users[0], 7)
+        other.execute("BEGIN IMMEDIATE")                            # holds up both in the middle
+        approvals = [pool.submit(approve, store) for store in users]
+        time.sleep(0.1)
+        other.execute("COMMIT")
+        refused = [approval.exception() for approval in approvals if approval.exception()]
+        assert [type(error) for error in refused] == [ValueError]
+        assert users[0].plan("7a").state == "approved"
 
 
 def test_a_reader_never_sees_half_a_change(path):
@@ -477,6 +515,27 @@ def test_a_change_from_the_command_line_at_the_same_moment_is_not_lost(path):
         task = service.task(1)
         assert (task.state, task.next) == ("working", "backend address from Sam")
         assert [who for _, who, _ in service.history(1)] == ["ou_alex", "ou_alex", "ou_sam"]
+
+
+@pytest.mark.parametrize("umask", [0o022, 0])
+def test_only_the_owner_can_read_a_new_file(path, umask):
+    before = os.umask(umask)
+    try:
+        with closing(Store(path)) as store:
+            add(store)
+            assert modes(path) == {"operate.db": 0o600, "operate.db-wal": 0o600,
+                                   "operate.db-shm": 0o600}
+    finally:
+        os.umask(before)
+
+
+def test_an_existing_file_keeps_its_mode(path):
+    Store(path).close()
+    path.chmod(0o640)
+    with closing(Store(path)) as store:
+        add(store)
+        assert modes(path) == {"operate.db": 0o640, "operate.db-wal": 0o640,
+                               "operate.db-shm": 0o640}
 
 
 def test_a_new_file_can_be_opened_while_another_process_is_creating_it(path):

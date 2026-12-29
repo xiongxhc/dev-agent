@@ -10,6 +10,7 @@ import threading
 import time
 from contextlib import contextmanager, suppress
 from dataclasses import replace
+from pathlib import Path
 from string import ascii_lowercase
 
 from devagent.operate.records import (PLAN_STATES, STATES, Message, Plan, Session, Step, Task, Wait,
@@ -95,6 +96,10 @@ class Store:
     def __init__(self, path, clock=time.time):
         self._clock = clock
         self._lock = threading.RLock()
+        # Only its owner can read a new file. An existing one is not opened here: closing it again
+        # would take away the locks SQLite holds on it in this process.
+        with suppress(FileExistsError):
+            Path(path).touch(mode=0o600, exist_ok=False)
         self._db = sqlite3.connect(path, isolation_level=None, check_same_thread=False)
         self._db.row_factory = sqlite3.Row
         # WAL belongs to the file and is switched on once, when it is new. While another process is
@@ -275,15 +280,20 @@ class Store:
         return [_plan(row) for row in self._rows(
             "SELECT * FROM plans WHERE state = ? ORDER BY rowid", state)]
 
-    def change_plan(self, name: str, *, state: str | None = None,
-                    message_id: str | None = None) -> Plan:
+    def change_plan(self, name: str, *, state: str | None = None, message_id: str | None = None,
+                    was: str | None = None) -> Plan:
+        """With `was`, only a plan in that state is changed. Of two approvals at the same time one
+        gets a ValueError."""
         if state is not None:
             _check([state], PLAN_STATES, "state")
         with self._change():
             if not self._run("UPDATE plans SET state = coalesce(?, state), "
-                             "message_id = coalesce(?, message_id) WHERE name = ?",
-                             state, message_id, name).rowcount:
-                raise ValueError(f"no plan {name}")
+                             "message_id = coalesce(?, message_id) "
+                             "WHERE name = ? AND state = coalesce(?, state)",
+                             state, message_id, name, was).rowcount:
+                plan = self.plan(name)
+                raise ValueError(f"plan {name} is {plan.state}, not {was}" if plan
+                                 else f"no plan {name}")
             return self.plan(name)
 
     # steps of a running plan
