@@ -1,0 +1,173 @@
+"""Who may approve what, and in which words. A wrong yes here changes a live server."""
+
+from dataclasses import replace
+
+import pytest
+
+from devagent.operate.approval import Command, parse_command, refusal
+from devagent.operate.records import PLAN_STATES, Message, Plan, plan_digest
+
+SAM, ALEX = "ou_sam", "ou_alex"            # Sam is the approver
+CREATED = 1_800_000_000.0
+DAY = 24 * 3600
+
+
+def plan(**changes):
+    """Plan 7a as it was shown. A change leaves the digest as it is."""
+    operations = ({"name": "publish_port", "args": {"service": "web", "port": "8080"}},)
+    files, base = {"web/web.service": "port = 8080\n"}, "4f2a91c"
+    shown = Plan("7a", 7, ALEX, operations, files, base, plan_digest("7a", operations, files, base),
+                 "proposed", CREATED, message_id="om_7a")
+    return replace(shown, **changes)
+
+
+def why(text="approve 7a", quoted=None, *, sender=SAM, shown=plan(), now=CREATED + 60, **limit):
+    """The reason it does not count, None when it does."""
+    command = parse_command(text)
+    message = Message("om_1", "oc_team", sender, text, now, parent=quoted)
+    if command is None:
+        return "no command"
+    return refusal(command, message, shown, approver=SAM, now=now, **limit)
+
+
+@pytest.mark.parametrize("text, quoted", [
+    ("approve 7a", None),
+    ("批准 7a", None),
+    ("同意7a", None),
+    ("Approve 7A", None),
+    ("approve 7a.", None),
+    ("approve", "om_7a"),
+    ("approve 7a", "om_7a"),
+    ("approve 7a", "om_request"),          # Alex's "please approve 7a", which shows no plan
+    ("reject 7a", None),
+    ("不同意", "om_7a"),
+])
+def test_counts(text, quoted):
+    assert why(text, quoted) is None
+
+
+@pytest.mark.parametrize("text, quoted", [
+    ("ok", "om_7a"),
+    ("好的", "om_7a"),
+    ("yes", "om_7a"),
+    ("approve", None),
+    ("approve", "om_request"),
+    ("approve 7a?", None),
+    ("don't approve 7a", None),
+    ("approve 7a and 8a", None),
+    ("approve 7", None),
+    ("approve 7", "om_7a"),
+])
+def test_does_not_count(text, quoted):
+    assert why(text, quoted)
+
+
+def test_each_refusal_says_what_is_wrong():
+    reasons = {
+        "approver": why(sender=ALEX),
+        "which plan": why("approve"),
+        "no plan 8a": why("approve 8a", shown=None),
+        "quotes plan 7a": why("approve 8a", "om_7a"),
+        "decided": why(shown=plan(state="approved")),      # a second approval
+        "replaced": why(shown=plan(state="replaced")),
+        "expired": why(now=CREATED + DAY + 1),
+        "changed": why(shown=plan(base="9c01d7e")),
+    }
+    for word, reason in reasons.items():
+        assert [key for key in reasons if key in reason] == [word]
+
+
+@pytest.mark.parametrize("age, limit, counts", [
+    (DAY, {}, True),
+    (DAY + 1, {}, False),
+    (3600, {"hours": 1}, True),
+    (3601, {"hours": 1}, False),
+])
+def test_expires(age, limit, counts):
+    assert (why(now=CREATED + age, **limit) is None) == counts
+
+
+def test_only_a_proposed_plan_can_be_decided():
+    assert [state for state in PLAN_STATES if why(shown=plan(state=state)) is None] == ["proposed"]
+
+
+@pytest.mark.parametrize("age", [60, 9 * DAY])
+@pytest.mark.parametrize("state, word", [
+    ("done", "decided"), ("replaced", "replaced"), ("expired", "expired")])
+def test_says_how_a_plan_ended_also_when_it_is_old(state, word, age):
+    assert word in why(shown=plan(state=state), now=CREATED + age)
+
+
+@pytest.mark.parametrize("change", [
+    {"operations": ({"name": "publish_port", "args": {"service": "db", "port": "8080"}},)},
+    {"files": {"web/web.service": "port = 8080\nhost = example.com\n"}},
+    {"base": "9c01d7e"},
+])
+def test_covers_only_what_was_shown(change):
+    assert why(shown=plan(**change))
+
+
+def test_nobody_else_learns_whether_a_plan_exists():
+    """It can come from a private chat."""
+    reasons = {why(text, sender=ALEX, shown=shown)
+               for shown in (None, plan(), plan(state="done"), plan(created=0.0))
+               for text in ("approve", "approve 7a", "approve 8a")}
+    assert len(reasons) == 1 and None not in reasons
+
+
+def test_no_quote_is_not_a_quote_of_a_plan_without_a_message():
+    assert why("approve", shown=plan(message_id=None))
+
+
+@pytest.mark.parametrize("text, kind, name", [
+    ("approve", "approve", None),
+    ("批准", "approve", None),
+    ("同意", "approve", None),
+    ("reject 7a", "reject", "7a"),
+    ("拒绝7a", "reject", "7a"),
+    ("不同意7a", "reject", "7a"),           # not the 同意 in it
+    ("stop", "stop", None),
+    ("停止", "stop", None),
+    ("停7", "stop", "7"),
+    ("stop 7", "stop", "7"),
+    ("stop 12b", "stop", "12b"),
+    ("resume", "resume", None),
+    ("继续", "resume", None),
+    # other ways to write the same
+    ("STOP!!!", "stop", None),
+    ("停！！", "stop", None),
+    ("批准 7a。", "approve", "7a"),
+    ("approve 7a !", "approve", "7a"),
+    ("　ａｐｐｒｏｖｅ　７Ａ！", "approve", "7a"),
+    ("approve\u00a07a", "approve", "7a"),
+    ("\napprove\n7a\n", "approve", "7a"),
+])
+def test_commands(text, kind, name):
+    assert parse_command(text) == Command(kind, name)
+
+
+@pytest.mark.parametrize("text", [
+    "",
+    "7a",
+    "approve 7a？",
+    "approve 7a?!",
+    "approve 7a...",
+    "approve 7a\napprove 8a",
+    "approve 7a\nbut only the first step",
+    "stop approve 7a",
+    "approve 7 a",
+    "approve 7ab",
+    "approve a7",
+    "stop 99999999999999999999",           # more than a database can look up
+    "approve 7\u0430",                     # a Cyrillic letter that looks like a
+    "approve \u0667a",                     # a digit, but none that a plan's name has
+    "approved 7a",
+    "disapprove 7a",
+    "不批准 7a",
+    "批准了 7a",
+    "stop it",
+    "停车",
+    "approve" + " " * 100_000 + "x",       # read at once, so a long message cannot block the bot
+])
+def test_no_command(text):
+    assert parse_command(text) is None

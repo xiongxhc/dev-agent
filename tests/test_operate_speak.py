@@ -1,0 +1,216 @@
+"""What the bot reacts to. A wrong yes here makes it talk when nobody asked it."""
+
+import sys
+import threading
+
+import pytest
+
+from devagent.operate.records import Message
+from devagent.operate.speak import Decision, Pause, View, decide
+
+BOT, SAM, ALEX = "ou_bot", "ou_sam", "ou_alex"             # Sam is the approver
+NOW = 1_800_000_000.0
+
+# facts about a message or its chat, joined with |
+AT_BOT, AT_SAM, AT_ALEX = ({"mentions": frozenset({who})} for who in (BOT, SAM, ALEX))
+AT_BOT_AND_ALEX = {"mentions": frozenset({BOT, ALEX})}
+REPLY = {"parent_is_bot": True}
+PRIVATE = {"private": True}
+WAITED_FOR = {"waiting": {ALEX: (7, 9)}}
+ANSWERED = {"answered": {ALEX: NOW - 60}}
+QUIET = {"quiet_until": NOW + 1}
+
+
+def decision(text, sender=ALEX, facts={}, is_filter=lambda text: text == "tasks"):
+    said = {key: facts[key] for key in ("mentions", "private", "from_bot") if key in facts}
+    known = {key: facts[key] for key in facts if key not in said}
+    view = {"bot": BOT, "approver": SAM, "enabled": True, "parent_is_bot": False, "waiting": {},
+            "answered": {}}
+    return decide(Message("om_1", "oc_team", sender, text, NOW, **said), View(**view | known),
+                  is_filter=is_filter)
+
+
+@pytest.mark.parametrize("text, sender, facts, kind", [
+    # 1. not enabled, a bot, private but not from the approver
+    ("stop", SAM, AT_BOT | {"enabled": False}, "ignore"),
+    ("stop", SAM, AT_BOT | {"from_bot": True}, "ignore"),
+    ("is the page up?", ALEX, PRIVATE | REPLY | WAITED_FOR, "ignore"),
+    ("is the page up?", SAM, PRIVATE | {"enabled": False}, "ask"),      # not a group
+    # 2. stop
+    ("stop", SAM, {}, "stop"),
+    ("停 7", SAM, {"waiting": {SAM: (7,)}}, "stop"),
+    ("stop", ALEX, AT_BOT, "stop"),
+    ("stop", ALEX, {}, "ignore"),
+    # 3. approve, reject, resume
+    ("approve 7a", SAM, {"waiting": {SAM: (7,)}}, "approval"),
+    ("不同意7a", SAM, {}, "approval"),
+    ("approve", SAM, REPLY, "approval"),
+    ("approve", SAM, {}, "ignore"),
+    ("同意 2", SAM, {}, "ignore"),                                      # an option, not a plan
+    ("approve 7", SAM, AT_BOT, "approval"),
+    ("approve 7a", ALEX, REPLY, "approval"),
+    ("approve 7a", ALEX, {}, "ignore"),
+    ("继续", SAM, AT_BOT, "resume"),
+    ("继续", SAM, {}, "ignore"),
+    # 4. the task list
+    ("tasks", ALEX, AT_BOT | WAITED_FOR, "tasks"),
+    ("tasks", SAM, PRIVATE, "tasks"),
+    ("tasks", ALEX, {}, "ignore"),
+    # 5. quiet
+    ("quiet", ALEX, AT_BOT | WAITED_FOR, "quiet"),
+    ("Be quiet!", ALEX, REPLY, "quiet"),
+    ("安静", ALEX, AT_BOT, "quiet"),
+    ("别说话。", ALEX, AT_BOT, "quiet"),
+    ("不用回复", ALEX, AT_BOT, "quiet"),
+    ("quiet", ALEX, {}, "ignore"),
+    ("is it quiet?", ALEX, AT_BOT, "ask"),
+    # 6. addressed
+    ("is the page up?", ALEX, AT_BOT | QUIET, "ask"),
+    ("is the page up?", ALEX, REPLY | WAITED_FOR, "ask"),
+    ("is the page up?", ALEX, REPLY | AT_SAM, "ask"),
+    # 7. it waits for the sender
+    ("it is port 8080", ALEX, WAITED_FOR | ANSWERED, "answer"),
+    ("it is port 8080", ALEX, WAITED_FOR | AT_SAM | QUIET, "answer"),
+    ("it is port 8080", ALEX, {"waiting": {SAM: (7,), ALEX: ()}}, "ignore"),
+    # 8. for someone else
+    ("can you look?", ALEX, AT_SAM | ANSWERED, "ignore"),
+    # 9. just answered
+    ("and the logs?", ALEX, {"answered": {ALEX: NOW - 299}}, "followup"),
+    ("and the logs?", ALEX, {"answered": {ALEX: NOW - 300}}, "followup"),
+    ("and the logs?", ALEX, {"answered": {ALEX: NOW - 301}}, "ignore"),
+    ("and the logs?", SAM, ANSWERED, "ignore"),
+    ("and the logs?", ALEX, ANSWERED | QUIET, "ignore"),
+    ("and the logs?", ALEX, ANSWERED | {"quiet_until": NOW}, "followup"),
+])
+def test_first_rule_that_fits(text, sender, facts, kind):
+    found = decision(text, sender, facts)
+    assert (found.kind, found.tasks) == (kind, (7, 9) if kind == "answer" else ())
+    assert found.reason
+
+
+@pytest.mark.parametrize("facts, kind", [(AT_ALEX, "ignore"), (AT_BOT_AND_ALEX, "ask")])
+@pytest.mark.parametrize("name", ["stop", "approve 7a", "继续"])
+def test_a_shown_name_is_no_command(name, facts, kind):
+    """A mention is in the text as the person's shown name, and that can read like a command."""
+    assert decision(name, SAM, facts).kind == kind
+
+
+ORDINARY = """\
+the page is slow today
+did anyone see the new numbers?
+I approve of the new logo
+please stop by my desk later
+lunch at twelve?
+ok
+yes
+thanks!
+the tasks for this week are clear
+quiet day today
+can we continue tomorrow?
+let's resume after the break
+do not approve it yet
+the stop button is red now
+I will reject the offer
+好的
+同意，明天再说
+不同意见都可以提
+停车场满了
+继续吧
+先停一下，我去开会
+任务太多了
+安静的会议室在三楼
+不用回复我的邮件了
+批准了吗？
+收到
+我看一下
+下午三点开会
+谁有端口列表？
+端口 8080 是谁在用？
+""".splitlines()
+
+
+@pytest.mark.parametrize("sender", [SAM, ALEX])
+def test_thirty_ordinary_messages(sender):
+    found = [decision(text, sender, is_filter=lambda text: True) for text in ORDINARY]
+    assert [d.kind for d in found] == ["ignore"] * 30
+    assert all(d.reason for d in found)
+
+
+ASK, FOLLOWUP, IGNORE = (Decision(kind, "test") for kind in ("ask", "followup", "ignore"))
+ANSWER = Decision("answer", "test", (7,))
+
+
+def said(text, sender=ALEX, chat="oc_team", mentions=()):
+    return Message(f"om_{text}", chat, sender, text, NOW, frozenset(mentions))
+
+
+def texts(batches):
+    return [(b.sender, b.chat_id, [m.text for m in b.messages]) for b in batches]
+
+
+def test_people_and_chats_are_never_mixed():
+    pause = Pause()
+    assert pause.add(said("is the page up?"), ASK, 100)
+    assert pause.add(said("restart it", SAM), ASK, 101)
+    assert pause.add(said("in private", SAM, "oc_sam"), ASK, 102)
+    assert not pause.add(said("lunch?", chat="oc_other"), IGNORE, 103)
+    assert pause.add(said("the start page"), IGNORE, 104)
+    assert texts(pause.due(114)) == [(ALEX, "oc_team", ["is the page up?", "the start page"]),
+                                     (SAM, "oc_team", ["restart it"]),
+                                     (SAM, "oc_sam", ["in private"])]
+
+
+def test_a_new_message_restarts_the_pause():
+    pause = Pause()
+    pause.add(said("is the page up?"), ASK, 100)
+    pause.add(said("the start page"), IGNORE, 109)
+    assert pause.due(118.9) == []
+    assert texts(pause.due(119)) == [(ALEX, "oc_team", ["is the page up?", "the start page"])]
+    assert pause.due(200) == []                            # handed over once
+
+
+def test_a_message_to_someone_else_stays_out():
+    pause = Pause(seconds=5)
+    pause.add(said("is the page up?"), ASK, 100)
+    assert pause.add(said("Sam knows the port", mentions=[SAM]), ANSWER, 101)
+    assert not pause.add(said("lunch, Sam?", mentions=[SAM]), IGNORE, 104)
+    assert texts(pause.due(106)) == [(ALEX, "oc_team", ["is the page up?", "Sam knows the port"])]
+
+
+def test_an_ignored_message_opens_nothing():
+    pause = Pause()
+    assert not pause.add(said("lunch?"), IGNORE, 100)
+    assert pause.due(200) == []
+
+
+@pytest.mark.parametrize("given, kept", [
+    ((FOLLOWUP, ANSWER, ASK), ASK),
+    ((ASK, ANSWER, FOLLOWUP), ASK),
+    ((FOLLOWUP, ANSWER), ANSWER),
+    ((ANSWER, FOLLOWUP, IGNORE), ANSWER),
+    ((FOLLOWUP, IGNORE), FOLLOWUP),
+])
+def test_a_batch_keeps_the_strongest_decision(given, kept):
+    pause = Pause()
+    for number, one in enumerate(given):
+        assert pause.add(said(str(number)), one, 100)
+    (batch,) = pause.due(110)
+    assert batch.decision == kept and len(batch.messages) == len(given)
+
+
+def test_two_threads_lose_no_message():
+    """The listener adds while the service takes what is due."""
+    pause, taken = Pause(seconds=0), []
+    messages = [said(str(number)) for number in range(3000)]
+    listener = threading.Thread(target=lambda: [pause.add(m, ASK, 100) for m in messages])
+    usual = sys.getswitchinterval()
+    sys.setswitchinterval(1e-6)
+    try:
+        listener.start()
+        while listener.is_alive():
+            taken += [m for batch in pause.due(100) for m in batch.messages]
+    finally:
+        sys.setswitchinterval(usual)
+        listener.join()
+    taken += [m for batch in pause.due(100) for m in batch.messages]
+    assert taken == messages

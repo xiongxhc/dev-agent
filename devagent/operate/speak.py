@@ -1,0 +1,114 @@
+"""What the bot does with a message, and the pause before it reads what one person wrote."""
+
+import threading
+from collections.abc import Callable
+from dataclasses import dataclass
+
+from .approval import parse_command, says
+from .records import Message
+
+_QUIET = "quiet|be quiet|安静|别说话|不用回复"
+_ORDER = ("ask", "answer", "followup", "ignore")       # in a batch, the one further left wins
+
+
+@dataclass(frozen=True)
+class View:
+    """What is known when a message arrives."""
+    bot: str                               # account ID, like all people here
+    approver: str
+    enabled: bool                          # the group is enabled, not asked for a private chat
+    parent_is_bot: bool                    # the quoted message is the bot's
+    waiting: dict[str, tuple[int, ...]]    # person -> tasks that wait for them in this chat
+    answered: dict[str, float]             # person -> when the bot last answered them in this chat
+    quiet_until: float = 0.0               # both times are compared with the time of the message
+
+
+@dataclass(frozen=True)
+class Decision:
+    kind: str                              # one of _ORDER, or approval, stop, resume, tasks, quiet
+    reason: str                            # for the log, never text from the chat
+    tasks: tuple[int, ...] = ()            # for answer: the tasks that wait for the sender
+
+
+def decide(m: Message, view: View, *, is_filter: Callable[[str], bool],
+           followup_seconds: float = 300) -> Decision:
+    """The first rule that fits wins. Whether the sender may stop or resume is not checked here."""
+    if not (m.private or view.enabled):
+        return Decision("ignore", "group not enabled")
+    if m.from_bot:
+        return Decision("ignore", "written by a bot")
+    by_approver = m.sender == view.approver
+    if m.private and not by_approver:
+        return Decision("ignore", "private, not from the approver")
+
+    # how it is addressed to the bot, empty when it is not
+    addressed = ("private message" if m.private else
+                 "mentions the bot" if view.bot in m.mentions else
+                 "replies to the bot" if view.parent_is_bot else "")
+    others = m.mentions - {view.bot}
+    # A mention is in the text as the person's shown name, and a name can read like a command.
+    command = None if others else parse_command(m.text)
+    if command:
+        reason = addressed or "from the approver"
+        if command.kind == "stop" and (addressed or by_approver):
+            return Decision("stop", reason)
+        # 同意 2 picks an option in a discussion, only 同意 2a can be a plan
+        names_plan = command.name is not None and not command.name.isdigit()
+        if command.kind in ("approve", "reject") and (addressed or by_approver and names_plan):
+            return Decision("approval", reason)
+        if command.kind == "resume" and addressed:
+            return Decision("resume", reason)
+    if addressed:
+        if is_filter(m.text):
+            return Decision("tasks", addressed)
+        if says(_QUIET, m.text):
+            return Decision("quiet", addressed)
+        return Decision("ask", addressed)
+    if tasks := view.waiting.get(m.sender):
+        return Decision("answer", "a task waits for the sender", tasks)
+    if others:
+        return Decision("ignore", "mentions someone else")
+    if m.created - view.answered.get(m.sender, float("-inf")) <= followup_seconds:
+        if m.created < view.quiet_until:
+            return Decision("ignore", "follow-up in quiet time")
+        return Decision("followup", "the bot just answered the sender")
+    return Decision("ignore", "not for the bot")
+
+
+@dataclass
+class Batch:
+    """What one person wrote in one chat until they paused."""
+    sender: str
+    chat_id: str
+    decision: Decision
+    messages: list[Message]
+
+
+class Pause:
+    """Keeps what one person writes in one chat together until they pause.
+
+    The listener adds and the service takes what is due, each on its own thread.
+    """
+
+    def __init__(self, seconds: float = 10):
+        self.seconds = seconds
+        self._open: dict[tuple[str, str], tuple[float, Batch]] = {}
+        self._lock = threading.Lock()
+
+    def add(self, m: Message, decision: Decision, now: float) -> bool:
+        """False when an ignored message has no open batch to join, or is for someone else."""
+        key = m.sender, m.chat_id
+        with self._lock:
+            # An ignored message never mentions the bot, so any mention is someone else.
+            if decision.kind == "ignore" and (key not in self._open or m.mentions):
+                return False
+            _, batch = self._open.get(key) or (now, Batch(*key, decision, []))
+            batch.decision = min(batch.decision, decision, key=lambda d: _ORDER.index(d.kind))
+            batch.messages.append(m)
+            self._open[key] = now, batch
+            return True
+
+    def due(self, now: float) -> list[Batch]:
+        with self._lock:
+            keys = [key for key, (last, _) in self._open.items() if now - last >= self.seconds]
+            return [self._open.pop(key)[1] for key in keys]
