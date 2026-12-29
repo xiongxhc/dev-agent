@@ -321,6 +321,38 @@ def test_after_the_last_letter_there_is_no_further_plan(store):
     assert store.plan("7z").state == "proposed"
 
 
+@pytest.mark.parametrize("state", ["proposed", "approved", "running", "waiting"])
+def test_a_task_with_an_open_plan_cannot_be_done(store, state):
+    before = add(store)
+    propose(store, 1)
+    store.change_plan("1a", state=state)
+    with pytest.raises(ValueError, match=rf"task 1 .* 1a \({state}\), `dropped`"):
+        store.change_task(1, by="ou_alex", next="x", state="done")
+    assert store.task(1) == before
+    assert len(store.history(1)) == 1
+    for other in ("working", "needs approval", "waiting", "planned", "dropped"):
+        assert store.change_task(1, by="ou_alex", state=other).state == other
+
+
+@pytest.mark.parametrize("state", ["done", "undone", "stuck", "rejected", "replaced", "expired"])
+def test_a_task_whose_plan_has_ended_can_be_done(store, state):
+    add(store)
+    propose(store, 1)
+    store.change_plan("1a", state=state)
+    propose(store, 2)                                               # open, but of another task
+    assert store.change_task(1, by="ou_alex", state="done").state == "done"
+
+
+def test_an_open_plan_counts_also_when_a_later_one_has_ended(store):
+    add(store)
+    propose(store, 1)
+    store.change_plan("1a", state="waiting")
+    propose(store, 1)
+    store.change_plan("1b", state="rejected")
+    with pytest.raises(ValueError, match="1a"):
+        store.change_task(1, by="ou_alex", state="done")
+
+
 def test_a_plan_and_its_steps_read_back_equal_after_reopening(path, clock):
     operations = [{"name": "publish_port", "args": {"port": "8080"}},
                   {"name": "message_group", "args": {"group": "Web", "text": "端口 \"8080\"\n已开放"}}]
@@ -551,6 +583,20 @@ def test_a_change_from_the_command_line_at_the_same_moment_is_not_lost(path):
         task = service.task(1)
         assert (task.state, task.next) == ("working", "backend address from Sam")
         assert [who for _, who, _ in service.history(1)] == ["ou_alex", "ou_alex", "ou_sam"]
+
+
+def test_a_plan_proposed_at_the_same_moment_keeps_the_task_open(path):
+    clock = SlowClock()
+    with (closing(Store(path)) as service, closing(Store(path, clock)) as other,
+          ThreadPoolExecutor(1) as pool):
+        add(service)
+        clock.slow.set()
+        plan = pool.submit(propose, other, 1)
+        assert clock.inside.wait(5)                                 # on its way, not yet there
+        with pytest.raises(ValueError, match="1a"):
+            service.change_task(1, by="ou_alex", state="done")
+        assert plan.result().state == "proposed"
+        assert service.task(1).state == "planned"
 
 
 @pytest.mark.parametrize("umask", [0o022, 0])

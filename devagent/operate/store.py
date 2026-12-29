@@ -16,6 +16,9 @@ from string import ascii_lowercase
 from devagent.operate.records import (PLAN_STATES, STATES, Message, Plan, Session, Step, Task, Wait,
                                       plan_digest)
 
+# A plan in one of these can still change something, or waits for a decision or an answer.
+OPEN_PLAN_STATES = ("proposed", "approved", "running", "waiting")
+
 _CLOSED = ("done", "dropped")
 _TASK_FIELDS = ("what", "topic", "who", "state", "next")
 _SESSION_FIELDS = ("task", "codex", "turns", "base")
@@ -192,6 +195,8 @@ class Store:
             return self.task(number)
 
     def change_task(self, number: int, *, by: str, **fields) -> Task:
+        """A task with an open plan cannot be `done`: an answer the plan waits for would no longer
+        count, and the list would hide what the plan has opened."""
         _check(fields, _TASK_FIELDS, "field")
         if "state" in fields:
             _check([fields["state"]], STATES, "state")
@@ -199,6 +204,13 @@ class Store:
             old = self.task(number)
             if old is None:
                 raise ValueError(f"no task {number}")
+            if fields.get("state") == "done":
+                plan = self._one(
+                    _plan, "SELECT * FROM plans WHERE task = ? AND state IN (?, ?, ?, ?) "
+                    "ORDER BY name LIMIT 1", number, *OPEN_PLAN_STATES)
+                if plan:
+                    raise ValueError(f"task {number} has the open plan {plan.name} ({plan.state}), "
+                                     "`dropped` takes it back")
             changes = [f"{name}: {getattr(old, name)!r} -> {value!r}"
                        for name, value in fields.items() if value != getattr(old, name)]
             if changes:
