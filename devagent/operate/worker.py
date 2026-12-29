@@ -118,7 +118,8 @@ _TOKENS = [(kind, re.compile(pattern)) for kind, pattern in (
     ("a Slack token", r"xox[a-z]-[\w-]{10,}"),
     ("an AWS key", r"AKIA[A-Z0-9]{16}"),
     ("a JSON web token", r"(?<![\w-])eyJ[\w-]{8,}+\.[\w-]{8,}+\.[\w-]{8,}"),
-    ("the address of a web hook", r"/bot/v\d/hook/[\w-]{16,}|hooks\.slack\.com/\w+/[\w/-]{16,}"),
+    ("the address of a web hook", r"/bot/v\d/hook/(?=[\w-]*[1-9])[\w-]{16,}"
+                                  r"|hooks\.slack\.com/\w+/(?=[\w/-]*[1-9])[\w/-]{16,}"),
 )]
 # Not looked for over two lines: an address at the end of a line and an @ on the next one are nothing special.
 # The same word as user and password is no secret, local databases are set up like that.
@@ -141,11 +142,14 @@ _CHINESE = re.compile(r"""(?:密码|密钥|口令|令牌)[\\"'`*]{0,8}[ \t]{0,20
 _NEXT = re.compile(r"""[ \t]{1,20}[\\"'`]{0,8}""" + _PLAIN)
 
 
+# These keys are usually no secret. In capitals and with `=` they can be one, then the value decides.
+_HARMLESS = re.compile("(file|image|cache|sort|primary|partition|idempotency)[_-]?keys?$", re.I)
+
+
 def _names_a_key(name: str) -> bool:
     """Whether one part of the name ends like a key. A last part such as FILE says that the key is somewhere else."""
     parts = [part.upper() for part in re.findall(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|\d+", name)]
-    return (any(re.search(r"(TOKEN|SECRET|PASSWORD)S?$", part) or part.endswith(("KEY", "KEYS")) and before not in
-                ("FILE", "IMAGE", "CACHE", "SORT", "PRIMARY", "PARTITION", "IDEMPOTENCY", "PUBLIC")
+    return (any(re.search(r"(TOKEN|SECRET|PASSWORD)S?$", part) or part.endswith(("KEY", "KEYS")) and before != "PUBLIC"
                 for before, part in zip(["", *parts], parts))
             and parts[-1] not in ("FILE", "PATH", "DIR", "URL", "ENV", "NAME", "ID", "PREFIX", "ALIAS", "HOST", "TYPE",
                                   "STDIN"))
@@ -156,18 +160,29 @@ def _mixed(value: str) -> bool:
     return bool(re.search("[A-Za-z]", value) and re.search("[0-9]", value))
 
 
+def _random(value: str) -> bool:
+    """Whether it looks drawn by lot: one run of letters and digits, or a long part with both that is not only hex.
+    Names of caches, files and services are short words with signs in between."""
+    parts = re.split("[^A-Za-z0-9]+", value)
+    return len(parts) == 1 or any(len(part) > 13 and _mixed(part) and not re.fullmatch("[0-9A-Fa-f]+", part)
+                                  for part in parts)
+
+
 def _value_after(name: str, text: str, at: int) -> str | None:
     """What stands behind the name of a key, if it looks like a key."""
     # NAME=value counts as it is. Other spellings also occur in code, there a letter and a digit have to be in it.
-    found = _VALUE.match(text, at)
-    if found and (name.isupper() and found[1] == "=" or re.fullmatch(r"""["'](?=\D*\d)\S+""", found[2])):
+    harmless, found = _HARMLESS.search(name), _VALUE.match(text, at)
+    if found and name.isupper() and found[1] == "=" and (not harmless or _random(found[2])):
+        return found[2].strip("\"'")
+    if harmless:
+        return None
+    if found and re.fullmatch(r"""["'](?=\D*\d)\S+""", found[2]):
         return found[2].strip("\"'")
     found = _WORD.match(text, at) or (name.startswith("--") or name.lower() == "bearer") and _NEXT.match(text, at)
     if not found or not _mixed(found[1]):
         return None
-    # "key" alone also names caches and rows, there only one run without a sign in between looks like a key.
-    alone = name.lower() in ("key", "keys")
-    return None if alone and re.search("[^A-Za-z0-9+/=]", found[1]) else found[1]
+    # "key" alone also names caches and rows.
+    return found[1] if name.lower() not in ("key", "keys") or _random(found[1]) else None
 
 
 def _secrets(text: str) -> list[tuple[str, str]]:
@@ -183,7 +198,8 @@ def _secrets(text: str) -> list[tuple[str, str]]:
     broken += [(kind, match[0]) for head in heads for kind, pattern in _TOKENS if (match := pattern.match(head))]
     found += [(kind, value) for kind, value in broken if not value.startswith(whole)]
     text = re.sub(r"\\\r?\n[ \t]*", "", text)
-    found += [("a key or password", match[1]) for match in _CHINESE.finditer(text) if _mixed(match[1])]
+    found += [("a key or password", match[1]) for match in _CHINESE.finditer(text)
+              if _mixed(match[1]) and _random(match[1]) and not _NO_KEY.fullmatch(match[1])]
     for word in re.finditer(r"[\w-]+", text):
         named = _names_a_key(word[0]) or word[0].lower() == "bearer"
         value = named and _value_after(word[0], text, word.end())
@@ -340,6 +356,9 @@ class NoFolder(WorkerError):
     """The worker has no folder of this number, so nothing in it can get lost."""
 
 
+_GONE = "The files for this conversation are gone. Please write again and I will fetch them."
+
+
 class _TooMuch(WorkerError):
     pass
 
@@ -478,7 +497,7 @@ class Worker:
         if code == 1 and b"no rollout found" in said:
             raise SessionLost("The model no longer knows this conversation.")
         if code == 2 and b"no such task" in said:
-            raise NoFolder("The worker has no such folder.")
+            raise NoFolder(_GONE)
         if code == 2:                      # the launcher refused it before the model started, and says why
             reason = _reason({"message": said.decode(errors="replace")})
             raise WorkerError(f"The worker refused this turn: {reason}" if reason else "The worker refused this turn.")
@@ -517,7 +536,7 @@ class Worker:
         except _TooMuch:
             raise Rejected("The files are larger than 50 MB together.") from None
         if code == 2 and b"no such task" in said:
-            raise NoFolder("The worker has no such folder.")
+            raise NoFolder(_GONE)
         if code == 1 and b"PermissionError" in said:       # the model can take the right to read from its own files
             raise Rejected("A file or folder under repo/ cannot be read. Make it readable again.")
         if code:

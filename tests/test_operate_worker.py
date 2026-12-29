@@ -275,7 +275,9 @@ VALUE = "a1B2c3D4" * 3 + "xy"
     '{"body": "{\\"api_key\\": \\"VALUE\\"}"}', '"{\\\\\\"api_key\\\\\\": \\\\\\"VALUE\\\\\\"}"',             # JSON inside of JSON
     "- name: API_KEY\n  value: VALUE", '{"name": "API_KEY", "value": "VALUE"}', '"name": "API_KEY",\n    "value": "VALUE"',
     "API_KEY: " + "VALUE" * 25,
-    "the API key: VALUE", "API key: `VALUE`", "Key: VALUE", "FILE_KEY_SECRET: VALUE", "cache_token: VALUE",
+    "the API key: AIzaSyD-a1B2c3D4e5-VALUE", "API key: a1B2c3D4e5f6_VALUE", "密钥：AIzaSyD-a1B2c3D4e5-VALUE",
+    "AZURE_PRIMARY_KEY=" + "aB3dE5gH7jK9mN1p/" * 5 + "qR3==",
+    "the API key: " + "0a1b2c3d" * 4, "the API key: VALUE", "API key: `VALUE`", "Key: VALUE", "FILE_KEY_SECRET: VALUE", "cache_token: VALUE",
     "密码：VALUE", "密码: VALUE", "密钥是VALUE", "新的密钥是 `VALUE`，请保密", "口令=VALUE", "**令牌**：VALUE",
     "web --token VALUE --port 8080", "web --password 'VALUE'", 'web --api-key "VALUE"', "web --token \\\n    VALUE", "--api-key  VALUE",
     "Authorization: Bearer VALUE", 'curl -H "Authorization: Bearer VALUE" example.com', "authorization: bearer VALUE", "Bearer `VALUE`",
@@ -297,6 +299,11 @@ def test_secret_like_knows_the_usual_spellings(text):
     "PUBLIC_KEY=AAAAC3NzaC1lZDI1NTE5",
     "cache key: v1-dependencies-ubuntu-24", "key: node-modules-v2-linux-x64-cache-01", "| Key | services-web-port-8080 |",
     "Task key: WEB-2026-RELEASE-01", "restored from key: node-cache-linux-x64-npm-" + COMMIT,
+    "密钥：services/web/web-2026.service", "密钥：secrets/web/token2026", "令牌：/run/secrets/web-token-01", "令牌是 web-token-service-2026",
+    "密钥：/run/keys/a1B2c3D4e5f6g7H8i9",
+    "https://example.com/open-apis/bot/v2/hook/xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx",
+    "https://hooks.slack" + ".com/services/YOUR/WEBHOOK/URL-HERE-PLEASE", "https://hooks.slack" + ".com/services/T00000000/B00000000/" + "X" * 24,
+    "CACHE_KEY=web-cache-production-v2", "key: v2-internationalization-cache-01",
     "密码：请联系管理员", "密码是什么？", "令牌：<令牌>", "密钥：$WEB_KEY_2_FOR_THE_SERVICE", "https://example.com/open-apis/bot/v2/hook/<token>",
     "web --token <token>", "web --token $TOKEN", 'web --token "$TOKEN_2_OF_THE_WEB_SERVICE"', "web --token YOUR_KEY --port 8080",
     "web --api-key YOUR_API_KEY_FOR_THE_WEB", "web --token ${TOKEN_2_OF_THE_WEB_SERVICE}", "web --token %s",
@@ -835,7 +842,7 @@ def test_files_that_cannot_be_read_are_a_reason_for_the_model(launcher, made):
 
 def test_a_missing_folder_is_told_apart(launcher, made):
     launcher.prints("get", "", "no such task\n", 2)
-    with pytest.raises(NoFolder):
+    with pytest.raises(NoFolder, match="^The files for this conversation are gone. Please write again and I will fetch them.$"):
         made.files(7)
 
 
@@ -855,7 +862,7 @@ def test_a_launcher_that_fails_itself_is_not_blamed_on_a_file(launcher, made):
 
 def test_a_turn_without_a_folder_is_told_apart_too(launcher, made):
     launcher.prints("turn", "", "no such task\n", 2)
-    with pytest.raises(NoFolder):
+    with pytest.raises(NoFolder, match="^The files for this conversation are gone. Please write again and I will fetch them.$"):
         made.turn(7, "Look")
 
 
