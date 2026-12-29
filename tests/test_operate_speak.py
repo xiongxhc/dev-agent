@@ -21,14 +21,14 @@ ANSWERED = {"answered": {ALEX: NOW - 60}}
 QUIET = {"quiet_until": NOW + 1}
 
 
-def decision(text, sender=ALEX, facts={}, is_filter=lambda text: text == "tasks"):
+def decision(text, sender=ALEX, facts={}, is_filter=lambda text: text == "tasks", **settings):
     on_message = ("mentions", "private", "from_bot", "edited")
     said = {key: facts[key] for key in facts if key in on_message}
     known = {key: facts[key] for key in facts if key not in on_message}
     view = {"bot": BOT, "approver": SAM, "enabled": True, "parent_is_bot": False, "waiting": {},
             "answered": {}}
     return decide(Message("om_1", "oc_team", sender, text, NOW, **said), View(**view | known),
-                  is_filter=is_filter)
+                  is_filter=is_filter, **settings)
 
 
 @pytest.mark.parametrize("text, sender, facts, kind", [
@@ -94,6 +94,8 @@ def test_first_rule_that_fits(text, sender, facts, kind):
     ("it is port 8080", AT_BOT | {"waiting": {SAM: (7,)}}, "ask", ()),
     ("it is port 8080", AT_BOT, "ask", ()),
     ("it is port 8080", WAITED_FOR, "answer", (7, 9)),
+    ("同意", REPLY | {"waiting": {ALEX: (7,)}}, "approval", (7,)),             # yes to its question
+    ("继续", REPLY | {"waiting": {ALEX: (7,)}}, "resume", (7,)),
     ("tasks", AT_BOT | WAITED_FOR, "tasks", ()),
     ("stop", AT_BOT | WAITED_FOR, "stop", ()),
 ])
@@ -102,8 +104,13 @@ def test_names_the_tasks_that_wait_for_the_sender(text, facts, kind, tasks):
     assert (found.kind, found.tasks) == (kind, tasks)
 
 
+def test_the_time_for_a_follow_up_can_be_set():
+    facts = {"answered": {ALEX: NOW - 61}}
+    assert decision("and the logs?", ALEX, facts, followup_seconds=60).kind == "ignore"
+
+
 @pytest.mark.parametrize("facts, kind", [(AT_ALEX, "ignore"), (AT_BOT_AND_ALEX, "ask")])
-@pytest.mark.parametrize("name", ["stop", "approve 7a", "继续"])
+@pytest.mark.parametrize("name", ["stop", "approve 7a", "继续", "安静"])
 def test_a_shown_name_is_no_command(name, facts, kind):
     """A mention is in the text as the person's shown name, and that can read like a command."""
     assert decision(name, SAM, facts).kind == kind

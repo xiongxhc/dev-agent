@@ -27,7 +27,7 @@ class View:
 class Decision:
     kind: str                              # one of _ORDER, or approval, stop, resume, tasks, quiet
     reason: str                            # for the log, never text from the chat
-    tasks: tuple[int, ...] = ()            # for ask and answer: the tasks that wait for the sender
+    tasks: tuple[int, ...] = ()            # that wait for the sender, if this may be the answer
 
 
 def decide(m: Message, view: View, *, is_filter: Callable[[str], bool],
@@ -46,6 +46,7 @@ def decide(m: Message, view: View, *, is_filter: Callable[[str], bool],
                  "mentions the bot" if view.bot in m.mentions else
                  "replies to the bot" if view.parent_is_bot else "")
     others = m.mentions - {view.bot}
+    tasks = view.waiting.get(m.sender, ())
     # A mention is in the text as the person's shown name, and a name can read like a command.
     command = None if others else parse_command(m.text)
     if command:
@@ -55,16 +56,15 @@ def decide(m: Message, view: View, *, is_filter: Callable[[str], bool],
         # 同意 2 picks an option in a discussion, only 同意 2a can be a plan
         names_plan = command.name is not None and not command.name.isdigit()
         if command.kind in ("approve", "reject") and (addressed or by_approver and names_plan):
-            return Decision("approval", reason)
+            return Decision("approval", reason, tasks)
         if command.kind == "resume" and addressed:
-            return Decision("resume", reason)
-    tasks = view.waiting.get(m.sender, ())
+            return Decision("resume", reason, tasks)
     if addressed:
         if is_filter(m.text):
             return Decision("tasks", addressed)
-        if says(_QUIET, m.text):
+        if not others and says(_QUIET, m.text):
             return Decision("quiet", addressed)
-        return Decision("ask", addressed, tasks)       # it may be the awaited answer
+        return Decision("ask", addressed, tasks)
     if tasks:
         return Decision("answer", "a task waits for the sender", tasks)
     if others:
