@@ -33,22 +33,25 @@ def event(content, kind="text", mentions=(BOT,), sender=None, **message):
                 "message_id": "om_1", "chat_id": "oc_group", "chat_type": "group",
                 "create_time": "1609073151345", "message_type": kind,
                 "content": content if isinstance(content, str) else json.dumps(content),
-                "mentions": [{"key": key, "id": {"open_id": account, "union_id": "on_x"},
-                              "name": name, "tenant_key": "ours"} for key, account, name in mentions],
+                **({"mentions": [{"key": key, "id": {"open_id": account, "union_id": "on_x"},
+                                  "name": name, "tenant_key": "ours"}
+                                 for key, account, name in mentions]} if mentions else {}),
                 **message}}}
 
 
 def item(content, kind="text", mentions=(BOT,), sender=None, **fields):
-    """The same message as GET /im/v1/messages lists it."""
+    """The same message as GET /im/v1/messages lists it. Real items have `chat_type`, although
+    Feishu's page does not name it."""
     return {
-        "message_id": "om_1", "chat_id": "oc_group", "msg_type": kind,
+        "message_id": "om_1", "chat_id": "oc_group", "chat_type": "group", "msg_type": kind,
         "create_time": "1609073151345", "update_time": "1609073151345", "deleted": False,
         "updated": False,
         "sender": {"id": "ou_alex", "id_type": "open_id", "sender_type": "user",
                    "tenant_key": "ours", **(sender or {})},
         "body": {"content": content if isinstance(content, str) else json.dumps(content)},
-        "mentions": [{"key": key, "id": account, "id_type": "open_id", "name": name,
-                      "tenant_key": "ours"} for key, account, name in mentions],
+        **({"mentions": [{"key": key, "id": account, "id_type": "open_id", "name": name,
+                          "tenant_key": "ours"} for key, account, name in mentions]}
+           if mentions else {}),
         **fields}
 
 
@@ -160,6 +163,7 @@ def test_code_in_a_post_keeps_its_indentation():
     ("sticker", {"file_key": "file_1"}, "[sticker]"),
     ("merge_forward", {"content": "Merged and Forwarded Message"}, "[forwarded chat]"),
     ("audio", {"file_key": "file_1", "duration": 2000}, "[audio]"),
+    ("video_chat", {"topic": "Weekly", "start_time": "1609073151345"}, "[video_chat]"),
     ("text", "not json", "[text]"),
     ("text", "[]", "[text]"),
     ("text", {}, "[text]"),
@@ -185,6 +189,32 @@ def test_an_event_gives_every_field():
 def test_a_group_message_that_quotes_nothing():
     message = read({"text": "port 8080"})
     assert (message.parent, message.private, message.from_bot) == (None, False, False)
+
+
+@pytest.mark.parametrize("ids, parent", [
+    ({"thread_id": "omt_1", "root_id": "om_first", "parent_id": "om_first"}, None),
+    ({"thread_id": "omt_1", "root_id": "om_first", "parent_id": "om_other"}, "om_other"),
+    ({"thread_id": "omt_1"}, None),
+    ({"root_id": "om_first", "parent_id": "om_first"}, "om_first"),
+    ({"root_id": "om_first", "parent_id": "om_other"}, "om_other"),
+], ids=["in a topic", "quote in a topic", "starts a topic", "reply", "reply to a reply"])
+def test_only_a_real_quote_has_a_parent(ids, parent):
+    said, listed = event({"text": "approve"}, **ids), item({"text": "approve"}, **ids)
+    assert parse_event(said, bot="ou_bot", tenant="ours").parent == parent
+    assert parse_item(listed, bot="ou_bot", tenant="ours").parent == parent
+
+
+def test_a_listed_message_is_private_when_feishu_says_so():
+    private, unknown = item({"text": "hi"}, chat_type="p2p"), item({"text": "hi"})
+    del unknown["chat_type"]
+    assert parse_item(private, bot="ou_bot", tenant="ours").private
+    assert not parse_item(unknown, bot="ou_bot", tenant="ours").private
+
+
+def test_a_notice_of_feishu_is_not_something_a_person_said():
+    notice = {"template": "{from_user} invited {to_chatters} to this chat.",
+              "from_user": ["Alex"], "to_chatters": ["Sam"]}
+    assert parse_item(item(notice, "system"), bot="ou_bot", tenant="ours") is None
 
 
 def test_messages_of_bots_are_marked():
@@ -479,7 +509,9 @@ def test_since_follows_the_pages_and_leaves_out_what_is_not_newer():
         ok(has_more=True, page_token="p2", items=[
             said("before", "1609073151000"), said("at", "1609073151345"), said("a", "1609073151346")]),
         ok(has_more=False, items=[
-            said("gone", "1609073152000", deleted=True), said("b", "1609073153000")]))
+            said("gone", "1609073152000", deleted=True),
+            item({"template": "x"}, "system", create_time="1609073152500"),
+            said("b", "1609073153000")]))
     assert [message.text for message in chat.since("oc_group", 1609073151.345)] == ["a", "b"]
     first, second = server.requests
     query = {"container_id_type": "chat", "container_id": "oc_group", "start_time": "1609073151",
@@ -557,6 +589,7 @@ def test_listen_passes_messages_on_and_survives_a_callback_that_raises(monkeypat
     from lark_oapi.core.model import RawRequest
 
     started, answers, heard = [], [], []
+    topic = {"thread_id": "omt_1", "root_id": "om_first", "parent_id": "om_first"}
 
     class Connection:
         """The SDK's connection without a network. The SDK's own dispatcher takes the events."""
@@ -568,7 +601,7 @@ def test_listen_passes_messages_on_and_survives_a_callback_that_raises(monkeypat
         def start(self):
             for said in (event({"text": "@_user_1 first"}, message_id="om_first"),
                          event({"text": "theirs"}, sender={"tenant_key": "theirs"}),
-                         event({"text": "second"})):
+                         event({"text": "second"}, **topic)):
                 request = RawRequest()
                 request.body = json.dumps(said).encode()
                 answers.append(self.events.do(request).status_code)
@@ -583,7 +616,8 @@ def test_listen_passes_messages_on_and_survives_a_callback_that_raises(monkeypat
     chat.listen(on_message)
 
     assert [message.text for message in heard] == ["first", "second"]
-    assert heard[1] == parse_event(event({"text": "second"}), bot="ou_bot", tenant="ours")
+    assert heard[1] == parse_event(event({"text": "second"}, **topic), bot="ou_bot", tenant="ours")
+    assert heard[1].parent is None                    # the SDK's object keeps the topic's ID
     assert answers == [200, 200, 200]                 # after an error Feishu sends the event again
     assert "om_first" in caplog.text and "ValueError" in caplog.text
     # At a lower level the SDK logs the connection's address, and that is all it takes to connect.

@@ -53,17 +53,19 @@ def parse_event(event: dict, *, bot: str, tenant: str) -> Message | None:
 
 
 def parse_item(item: dict, *, bot: str, tenant: str) -> Message | None:
-    """An item of GET /im/v1/messages. None when it is deleted or another tenant sent it.
-
-    An item does not say whether its chat is private, so `private` is False. Only events know.
-    """
+    """An item of GET /im/v1/messages. None when it is deleted or another tenant sent it, and for a
+    `system` item, a notice such as "Alex invited Sam" that nobody wrote."""
     sender, mentions = item.get("sender") or {}, item.get("mentions") or []
-    if item.get("deleted") or sender.get("tenant_key") != tenant:
+    if item.get("deleted") or item.get("msg_type") == "system" or sender.get("tenant_key") != tenant:
         return None
     names = {"@_all": "everyone"}
     for mention in mentions:
         key = mention.get("key")
         names[key] = "" if mention.get("id") == bot else mention.get("name") or key
+    parent = item.get("parent_id") or None
+    # In a topic the first message is the parent of all others, quoted or not.
+    if item.get("thread_id") and parent == item.get("root_id"):
+        parent = None
     return Message(
         id=item["message_id"],
         chat_id=item["chat_id"],
@@ -71,7 +73,7 @@ def parse_item(item: dict, *, bot: str, tenant: str) -> Message | None:
         text=_text(item["msg_type"], (item.get("body") or {}).get("content"), names),
         created=int(item.get("create_time") or 0) / 1000,
         mentions=frozenset(mention["id"] for mention in mentions if mention.get("id")),
-        parent=item.get("parent_id") or None,
+        parent=parent,
         private=item.get("chat_type") == "p2p",
         from_bot=sender.get("sender_type") != "user",
     )
