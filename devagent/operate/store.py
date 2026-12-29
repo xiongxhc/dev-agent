@@ -54,9 +54,13 @@ CREATE TABLE IF NOT EXISTS sessions (
     id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id TEXT NOT NULL, task INTEGER, codex TEXT,
     turns INTEGER NOT NULL, base TEXT NOT NULL
 );
-CREATE TABLE IF NOT EXISTS sent (key TEXT PRIMARY KEY, message_id TEXT NOT NULL, session INTEGER);
+CREATE TABLE IF NOT EXISTS sent (
+    key TEXT NOT NULL, message_id TEXT NOT NULL, session INTEGER, PRIMARY KEY (key, message_id)
+);
 CREATE TABLE IF NOT EXISTS small_values (name TEXT PRIMARY KEY, value TEXT NOT NULL);
+PRAGMA user_version = 1;
 """
+_VERSION = 1    # the number above. A change to a table raises both and brings older files along.
 
 
 def _check(names, allowed: tuple[str, ...], kind: str) -> None:
@@ -101,6 +105,11 @@ class Store:
         with suppress(FileExistsError):
             Path(path).touch(mode=0o600, exist_ok=False)
         self._db = sqlite3.connect(path, isolation_level=None, check_same_thread=False)
+        version = self._db.execute("PRAGMA user_version").fetchone()[0]
+        if version > _VERSION:
+            self._db.close()
+            raise ValueError(f"{path} was written by a newer program: its tables have version "
+                             f"{version}, this program knows version {_VERSION}")
         self._db.row_factory = sqlite3.Row
         # WAL belongs to the file and is switched on once, when it is new. While another process is
         # doing that, SQLite refuses at once instead of waiting, and there is nothing left to do.
@@ -108,7 +117,8 @@ class Store:
             self._db.execute("PRAGMA journal_mode = WAL")
         # Not every SQLite build does this in WAL mode. A power cut must not lose a started step.
         self._db.execute("PRAGMA synchronous = FULL")
-        self._db.executescript(_SCHEMA)
+        if version < _VERSION:          # new, or from before files had a version
+            self._db.executescript(_SCHEMA)
 
     def close(self) -> None:
         with self._lock:
@@ -244,14 +254,18 @@ class Store:
     def answer_wait(self, task: int, message_id: str) -> bool:
         """True for the first answer only. If it came in time is for the caller to know: `waits`
         leaves out what has expired."""
-        return self._run("UPDATE waits SET answered_by = ? WHERE task = ? AND answered_by IS NULL",
-                         message_id, task).rowcount == 1
+        try:
+            return self._run("UPDATE waits SET answered_by = ? WHERE task = ? "
+                             "AND answered_by IS NULL", message_id, task).rowcount == 1
+        except OverflowError:           # a number from the model, larger than any task can have
+            return False
 
     # plans
 
     def add_plan(self, task: int, *, asked_by: str, operations, files: dict[str, str],
                  base: str) -> Plan:
         """The task's next plan: 7a, then 7b. An earlier one that is still open is replaced."""
+        operations = list(operations)
         with self._change():
             count = self._rows("SELECT count(*) FROM plans WHERE task = ?", task)[0][0]
             if count == len(ascii_lowercase):
@@ -262,7 +276,7 @@ class Store:
             self._run(
                 "INSERT INTO plans (name, task, asked_by, operations, files, base, digest, state, "
                 "created) VALUES (?, ?, ?, ?, ?, ?, ?, 'proposed', ?)",
-                name, task, asked_by, json.dumps(list(operations)), json.dumps(files), base,
+                name, task, asked_by, json.dumps(operations), json.dumps(files), base,
                 plan_digest(name, operations, files, base), self._clock())
             return self.plan(name)
 
@@ -306,15 +320,20 @@ class Store:
             raise ValueError(f"step {index} of plan {plan_name} was already started")
 
     def finish_step(self, plan_name: str, index: int, result: str) -> None:
-        self._end_step(plan_name, index, "done", result)
+        self._end_step("UPDATE steps SET state = 'done', result = ? WHERE plan = ? AND step = ? "
+                       "AND state = 'started'", plan_name, index, result)
 
     def undo_step(self, plan_name: str, index: int, result: str) -> None:
-        self._end_step(plan_name, index, "undone", result)
+        self._end_step("UPDATE steps SET state = 'undone', result = ? WHERE plan = ? AND step = ? "
+                       "AND state IN ('started', 'done')", plan_name, index, result)
 
-    def _end_step(self, plan_name: str, index: int, state: str, result: str) -> None:
-        if not self._run("UPDATE steps SET state = ?, result = ? WHERE plan = ? AND step = ?",
-                         state, result, plan_name, index).rowcount:
-            raise ValueError(f"step {index} of plan {plan_name} was never started")
+    def _end_step(self, sql: str, plan_name: str, index: int, result: str) -> None:
+        """What was taken back stays so: a later check that passes must not call it done."""
+        with self._change():
+            if not self._run(sql, result, plan_name, index).rowcount:
+                step = self.steps(plan_name).get(index)
+                raise ValueError(f"step {index} of plan {plan_name} is already {step.state}" if step
+                                 else f"step {index} of plan {plan_name} was never started")
 
     def steps(self, plan_name: str) -> dict[int, Step]:
         return {row["step"]: _step(row) for row in self._rows(
@@ -348,12 +367,14 @@ class Store:
     # messages the bot sent
 
     def sent(self, key: str) -> str | None:
-        """The ID of the message sent under this key, so a retry does not post it twice."""
-        return self._one(lambda row: row[0], "SELECT message_id FROM sent WHERE key = ?", key)
+        """The first message sent under this key, so a retry does not post it twice."""
+        return self._one(lambda row: row[0],
+                         "SELECT message_id FROM sent WHERE key = ? ORDER BY rowid", key)
 
     def mark_sent(self, key: str, message_id: str, session: int | None) -> None:
-        self._run("INSERT OR REPLACE INTO sent (key, message_id, session) VALUES (?, ?, ?)",
-                  key, message_id, session)
+        """A second message under the same key is kept too, people may quote either of them."""
+        self._run("INSERT INTO sent (key, message_id, session) VALUES (?, ?, ?) "
+                  "ON CONFLICT DO NOTHING", key, message_id, session)
 
     def session_of_sent(self, message_id: str) -> int | None:
         return self._one(lambda row: row[0], "SELECT session FROM sent WHERE message_id = ?",

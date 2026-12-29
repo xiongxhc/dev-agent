@@ -271,6 +271,7 @@ def test_only_the_first_answer_to_a_wait_counts(store):
 def test_without_a_wait_there_is_nothing_to_answer(store):
     assert store.wait(1) is None
     assert store.answer_wait(1, "om_5") is False
+    assert store.answer_wait(10 ** 20, "om_5") is False             # a number from the model
 
 
 def test_a_new_wait_replaces_the_one_before(store):
@@ -346,6 +347,13 @@ def test_a_plan_and_its_steps_read_back_equal_after_reopening(path, clock):
         assert store.steps("8a") == {}
 
 
+def test_the_digest_fits_operations_that_can_be_read_only_once(store):
+    operations = [{"name": "publish_port", "args": {"port": "8080"}}]
+    plan = propose(store, 7, operations=iter(operations))
+    assert plan.operations == tuple(operations)
+    assert plan.digest == plan_digest("7a", operations, {}, "c0")
+
+
 def test_a_plan_is_found_by_its_message_and_by_its_state(store):
     propose(store, 7)
     propose(store, 8)
@@ -392,6 +400,26 @@ def test_a_step_that_never_started_cannot_end(store):
     assert store.steps("7a") == {}
 
 
+def test_a_step_that_was_taken_back_stays_so(store):
+    store.start_step("7a", 0, {"open": False})
+    store.undo_step("7a", 0, "taken back")
+    with pytest.raises(ValueError, match="undone"):
+        store.finish_step("7a", 0, "port 8080 answers")
+    with pytest.raises(ValueError, match="undone"):
+        store.undo_step("7a", 0, "taken back again")
+    assert store.steps("7a")[0] == Step(0, "undone", {"open": False}, "taken back", 1000.0)
+
+
+def test_a_step_that_is_done_can_only_be_taken_back(store):
+    store.start_step("7a", 0, {"open": False})
+    store.finish_step("7a", 0, "port 8080 answers")
+    with pytest.raises(ValueError, match="done"):
+        store.finish_step("7a", 0, "port 8080 answers again")
+    assert store.steps("7a")[0].result == "port 8080 answers"
+    store.undo_step("7a", 0, "taken back")
+    assert store.steps("7a")[0] == Step(0, "undone", {"open": False}, "taken back", 1000.0)
+
+
 # model sessions
 
 def test_a_session_can_start_without_a_task_and_get_one_later(store):
@@ -431,6 +459,14 @@ def test_a_sent_message_is_known_by_its_key_and_by_its_id(store):
     assert store.session_of_sent("om_1") is None
     assert store.is_ours("om_4") is True
     assert store.is_ours("om_1") is False
+
+
+def test_a_key_marked_twice_keeps_both_messages(store):
+    store.mark_sent("om_1 answer", "om_9", 5)
+    store.mark_sent("om_1 answer", "om_2", 6)
+    assert store.sent("om_1 answer") == "om_9"
+    assert (store.session_of_sent("om_9"), store.session_of_sent("om_2")) == (5, 6)
+    assert store.is_ours("om_9") and store.is_ours("om_2")
 
 
 def test_small_values_are_kept_as_json(path):
@@ -536,6 +572,29 @@ def test_an_existing_file_keeps_its_mode(path):
         add(store)
         assert modes(path) == {"operate.db": 0o640, "operate.db-wal": 0o640,
                                "operate.db-shm": 0o640}
+
+
+def test_a_file_without_a_version_counts_as_the_first_one(path):
+    def version(*new):
+        with closing(sqlite3.connect(path)) as db:
+            return db.execute("PRAGMA user_version" + "".join(new)).fetchone()
+
+    with closing(Store(path)) as store:
+        add(store)
+    assert version() == (1,)
+    version(" = 0")                                                 # as files were at first
+    with closing(Store(path)) as store:
+        assert numbers(store.tasks(private=False)) == [1]
+    assert version() == (1,)
+
+
+def test_a_file_of_a_later_version_is_refused_and_not_changed(path):
+    with closing(sqlite3.connect(path)) as db:
+        db.execute("PRAGMA user_version = 2")
+        before = path.read_bytes()
+        with pytest.raises(ValueError, match="version 2"):
+            Store(path)
+        assert path.read_bytes() == before
 
 
 def test_a_new_file_can_be_opened_while_another_process_is_creating_it(path):
