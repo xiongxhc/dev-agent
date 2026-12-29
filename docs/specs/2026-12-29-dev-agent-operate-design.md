@@ -46,7 +46,7 @@ Not part of this design:
 
 This repository holds the general code only. What belongs to one installation stays outside it: the
 groups, the approver, the folders the bot may read and change, the services, and the operations for
-those services. Only the approver changes any of it.
+those services. Only the approver edits the configuration that names them.
 
 ## How it works
 
@@ -57,7 +57,7 @@ Chat ───► Controller ───────► Worker
           checks approval     no network for its commands
               │               returns a reply, a question, or a plan with changed files
               │
-              └───► Operations: a fixed list, run only after approval
+              └───► Operations: a fixed list, each with its own approval rule
 ```
 
 ### Controller
@@ -305,7 +305,8 @@ The waiting times and turn limits in this document are defaults. The configurati
 
 ## Next: other repositories and builds
 
-This step is not approved and not planned in detail. It starts once the service above works.
+This step is not planned in detail. It can start once the service above works, and the approver
+decides when.
 
 The app builder is the `devagent` command in this repository: a requirement goes in, a tested
 application comes out. The old listener was its chat side. Feishu gives each message to only one of
@@ -361,5 +362,5 @@ session runs the app builder from the command line and writes the result into th
   It moves to this service. Design:
   [`2026-07-16-dev-agent-m26-prod-bug-capture-design.md`](./2026-07-16-dev-agent-m26-prod-bug-capture-design.md).
 - Two checks that only the old listener had. It accepted a repository address only on the configured
-  GitLab host, and it warned before an update that clears an application's data. The app builder
-  itself needs both before builds return.
+  GitLab host, and it warned when a running update was about to clear an application's data. The app
+  builder itself needs both before builds return.
