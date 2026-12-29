@@ -108,15 +108,17 @@ def _positive(value, key: str) -> float:
 
 # What the file holds. A function reads one value and [x] is a list of x. {f: x} with a function f
 # is an object with any keys that f accepts. A pair is optional, its second part is the default.
-_PERSON = {"id": _text, "name": _text}
-_FOLDER = _like(r"((?!\.\.?/)[^/]+/)+", "services/web/")
+_ACCOUNT = _like(r"ou_[A-Za-z0-9_-]+", "ou_...")
+_CHAT = _like(r"oc_[A-Za-z0-9_-]+", "oc_...")
+_PERSON = {"id": _ACCOUNT, "name": _text}
+_FOLDER = _like(r"((?!\.\.?/)[^/*?]+/)+", "services/web/")
 _FILE = {
     "app": {"id": _text, "secret_file": _path},
     "bot": _PERSON,
     "tenant": _text,
     "approver": _PERSON,
-    "groups": {_text: _text},
-    "other_groups": ({_text: _text}, {}),
+    "groups": {_CHAT: _text},
+    "other_groups": ({_text: _CHAT}, {}),
     "data": _path,
     "timezone": _timezone,
     "worker": {"command": [_text], "model": _text, "effort": (_text, "medium")},
@@ -124,7 +126,7 @@ _FILE = {
         "slug": _like(r"[A-Za-z0-9_-]+/(?!\.\.?$)[A-Za-z0-9._-]+", "owner/name"),
         "branch": (_text, "main"),
         "token_file": _path,
-        "readable": [_like(r"((?!\.\.?(/|$))[^/]+(/|$))+", "docs/ or README.md")],
+        "readable": [_like(r"((?!\.\.?(/|$))[^/*?]+(/|$))+", "docs/ or README.md")],
         "editable": ([_FOLDER], ()),
         "checks": ({_FOLDER: [_text]}, {}),
     }],
@@ -196,11 +198,18 @@ def _check(config: Config) -> None:
             raise ConfigError(f"{key} is empty")
     if config.approver.id == config.bot.id:
         raise ConfigError("approver.id is the account of the bot")
+    if sum(bool(repository.editable) for repository in config.repositories) != 1:
+        raise ConfigError("repositories must have exactly one with editable")
     names = [repository.slug.partition("/")[2] for repository in config.repositories]
     for i, repository in enumerate(config.repositories):
         key = f"repositories[{i}]"
         if names[i] in names[:i]:          # the worker gets a folder with this name
             raise ConfigError(f"{key}.slug has the same last part as another one")
+        for checked in repository.checks:
+            if not any(folder.startswith(checked) or checked.startswith(folder)
+                       for folder in repository.editable):
+                raise ConfigError(f"{key}.checks.{checked} neither holds an editable folder "
+                                  "nor lies in one")
         readable = tuple(place.rstrip("/") + "/" for place in repository.readable)
         for j, folder in enumerate(repository.editable):
             if not folder.startswith(readable):
@@ -208,8 +217,6 @@ def _check(config: Config) -> None:
             if not any(checks and folder.startswith(above)
                        for above, checks in repository.checks.items()):
                 raise ConfigError(f"{key}.checks names no check for editable[{j}]")
-    if sum(bool(repository.editable) for repository in config.repositories) != 1:
-        raise ConfigError("repositories must have exactly one with editable")
 
 
 @dataclass(frozen=True)

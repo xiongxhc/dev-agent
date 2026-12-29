@@ -174,6 +174,19 @@ def test_an_empty_chat_id(error):
     assert error(("groups", {"": "Team"})) == "a key in groups is empty"
 
 
+@pytest.mark.parametrize("key, value, problem", [
+    ("approver.id", "Sam", "approver.id must look like ou_..."),
+    ("approver.id", "ou_", "approver.id must look like ou_..."),
+    ("bot.id", "cli_1", "bot.id must look like ou_..."),
+    ("groups", {"Team": "oc_team"}, "a key in groups must look like oc_..."),
+    ("groups", {"oc_team ": "Team"}, "a key in groups must look like oc_..."),
+    ("other_groups", {"oc_support": "Support"},
+     "other_groups.oc_support must look like oc_..."),
+])
+def test_an_id_has_its_form(error, key, value, problem):
+    assert error((key, value)) == problem
+
+
 def test_an_optional_list_or_object_can_be_empty(read):
     config = read(changed(("other_groups", {}), ("limits", {}), ("repositories[1].editable", []),
                           ("repositories[1].checks", {})))
@@ -249,7 +262,8 @@ def test_the_last_part_of_a_slug_is_there_once(error):
 
 
 @pytest.mark.parametrize("folder", ["services/web", "/services/web/", "services//web/", "/", "./",
-                                    "services/../keys/", "../services/"])
+                                    "services/../keys/", "../services/", "services/**/",
+                                    "services/we?/"])
 def test_an_editable_folder_is_written_in_one_way(error, folder):
     assert error(("repositories[0].editable[0]", folder)) == \
         "repositories[0].editable[0] must look like services/web/"
@@ -258,14 +272,14 @@ def test_an_editable_folder_is_written_in_one_way(error, folder):
 
 
 @pytest.mark.parametrize("place", ["/docs/", "./docs/", "docs//web/", "docs/../keys/", "../docs",
-                                   "docs/..", ".", "/"])
+                                   "docs/..", ".", "/", "docs/*", "docs/?.md"])
 def test_a_readable_place_that_no_file_can_be_in(error, place):
     assert error(("repositories[0].readable[0]", place)) == \
         "repositories[0].readable[0] must look like docs/ or README.md"
 
 
 def test_folders_and_single_files_can_be_readable(read):
-    places = ["docs", "docs/web/", "README.md", ".github/workflows/"]
+    places = ["docs", "docs/web/", "README.md", ".github/workflows/", "web/[id]/"]
     config = read(changed(("repositories[1].readable", places)))
     assert config.repositories[1].readable == tuple(places)
 
@@ -284,11 +298,25 @@ def test_an_editable_folder_that_cannot_be_read(error, readable):
         "repositories[0].editable[0] is not below a readable folder"
 
 
-@pytest.mark.parametrize("checks", [{}, {"services/web/": []}, {"services/web/api/": ["tests"]},
-                                    {"docs/": ["tests"]}])
+@pytest.mark.parametrize("checks", [{}, {"services/web/": []}, {"services/web/api/": ["tests"]}])
 def test_an_editable_folder_without_a_named_check(error, checks):
     assert error(("repositories[0].checks", checks)) == \
         "repositories[0].checks names no check for editable[0]"
+
+
+def test_checks_for_folders_around_and_in_an_editable_one(read):
+    checks = {"services/": ["lint"], "services/web/": ["tests"], "services/web/db/": ["migrations"]}
+    config = read(changed(("repositories[0].checks", checks)))
+    assert config.repositories[0].checks == {folder: (name,) for folder, [name] in checks.items()}
+
+
+@pytest.mark.parametrize("folder", ["service/web/db/", "services/web-old/", "docs/"])
+def test_a_check_for_a_folder_where_nothing_can_be_edited(error, folder):
+    checks = {"services/web/": ["tests"], folder: ["migrations"]}
+    assert error(("repositories[0].checks", checks)) == \
+        f"repositories[0].checks.{folder} neither holds an editable folder nor lies in one"
+    assert error(("repositories[1].checks", {folder: ["tests"]})) == \
+        f"repositories[1].checks.{folder} neither holds an editable folder nor lies in one"
 
 
 @pytest.mark.parametrize("changes", [
