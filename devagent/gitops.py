@@ -270,5 +270,5 @@ class GitPublisher:
                 "`.devagent/design.json`, the original request `.devagent/prd.md`.\n\n"
                 "> **One-way repo:** dev-agent publishes here but never reads back. "
                 "Commits pushed directly to `services/` will be replaced by the next "
-                "chat-driven update. Request changes in the app's chat instead.\n\n"
+                "update. Request changes through dev-agent instead.\n\n"
                 f"## Services\n{services}\n\n## Preview (dev-agent host)\n{previews}\n")

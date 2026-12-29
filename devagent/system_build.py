@@ -550,7 +550,7 @@ def update_system(run_dir, change_path, *, budget, ledger, run_node, bring_up_fa
 
     Data fate is the diff's schema_changed flag: `bring_up_factory(preserve_data)` builds
     the bring-up AFTER the diff decides — db_schema unchanged => the datastore volume is
-    preserved (data survives); changed => the normal wipe path (the chat warns the user).
+    preserved (data survives); changed => the normal wipe path (ledgered as schema_changed).
     All side-effecting pieces are injected (defaults do the real thing), mirroring
     build_system's unit-testability without Docker/tokens."""
     from .design_diff import diff_designs, load_design

@@ -300,7 +300,7 @@ def render_report(events: list[dict], run_id: str, *, preview_url: str | None = 
         "<div class='col local'><div class='h'>local · docker on your machine</div><ul>"
         "<li>the Claude <b>Agent SDK</b> runtime</li><li>writing files, <span class='kbd'>pnpm</span> / <span class='kbd'>tsc</span> builds</li>"
         "<li>verify: rebuild from source + boot the app</li><li>deploy: the preview container(s)</li>"
-        "<li>the Feishu bot + the pipeline</li></ul></div>"
+        "<li>the pipeline</li></ul></div>"
         "<div class='col api'><div class='h'>remote · the anthropic api</div><ul>"
         "<li>the Claude <b>model</b> — all inference</li><li>reached with your API key</li>"
         "<li>the per-build cost (~$0.50)</li><li>the only thing that leaves the box,</li>"
@@ -320,13 +320,13 @@ def render_report(events: list[dict], run_id: str, *, preview_url: str | None = 
 
     # 7 — two ways in
     slides.append(bar() + "<p class='eyebrow'>two ways in</p>"
-        "<h2>Trigger from the CLI, or from Feishu.</h2>"
+        "<h2>One app, or a whole system.</h2>"
         "<div class='cards'>"
         "<div class='tile'><div class='k'>cli</div><div class='t'>devagent run --build</div>"
         "<div class='d'>The primitive everything wraps. One command, a PRD file, a built app.</div></div>"
-        "<div class='tile'><div class='k'>feishu</div><div class='t'>drop a PRD in chat</div>"
-        "<div class='d'>A bot runs this exact pipeline and streams progress back into the chat, live.</div></div>"
-        "</div><p class='oneline'>Same pipeline underneath — the channel only changes how it's triggered.</p>")
+        "<div class='tile'><div class='k'>cli</div><div class='t'>devagent build-system</div>"
+        "<div class='d'>One PRD, several services. Each one goes through the pipeline, then they are tested together.</div></div>"
+        "</div><p class='oneline'>The same pipeline runs underneath. The command only decides how much is built.</p>")
 
     total = len(slides)
     out: list[str] = []

@@ -181,8 +181,8 @@ a{ color:var(--accent); }
 <section class='slide' data-lang='en'><div class='deck'>
   <div class='bar'><span class='logo'><b>◢</b> dev-agent</span><span class='sp'></span><span class='tag'>how to use it</span></div>
   <p class='eyebrow'>two ways in</p>
-  <h2>Trigger from the CLI, or from a chat.</h2>
-  <div class='cards three'>
+  <h2>One app, or a whole system.</h2>
+  <div class='cards'>
     <div class='tile'>
       <div class='k'>cli · the primitive</div>
       <div class='t'>devagent run --build</div>
@@ -195,14 +195,8 @@ a{ color:var(--accent); }
       <span class='cmd'>python -m devagent.cli build-system prd.md</span>
       <div class='d'>One PRD, a whole <b>system</b>: an Architect designs the service DAG, every service gets the full pipeline under one shared budget, then they boot together and the cross-service E2E runs.</div>
     </div>
-    <div class='tile'>
-      <div class='k'>feishu · drop a PRD in chat</div>
-      <div class='t'>@bot &lt;your PRD&gt;</div>
-      <span class='cmd'>python -m devagent.channels.feishu_bot</span>
-      <div class='d'>A bot receives the PRD over a WebSocket connection (no public URL), runs this <i>exact</i> pipeline, and streams phase-by-phase progress + the preview URL back into the same chat, live. <b>Text messages only</b> — paste the PRD as the message body.</div>
-    </div>
   </div>
-  <p class='oneline'>Same pipeline underneath — the channel only changes <b>how a run is triggered.</b></p>
+  <p class='oneline'>The same pipeline runs underneath. The command only decides <b>how much is built.</b></p>
   <p class='line-item'>Two build arms behind one seam: <b>DEVAGENT_EXECUTOR=sdk</b> (local Docker, default) or <b>managed</b> (Anthropic's hosted sandbox) — and <b>devagent eval</b> A/B-compares them on a task suite.</p>
   <div class='foot'><span>dev-agent · how it works</span><span>04 / 11</span></div>
 </div></section>
@@ -218,7 +212,7 @@ a{ color:var(--accent); }
       <li>writing files, <span class='kbd'>pnpm</span> / <span class='kbd'>tsc</span> builds</li>
       <li>verify: rebuild from source + boot the app</li>
       <li>deploy: the preview container(s) + any datastore</li>
-      <li>the scope/plan brain, the Feishu bot, the harness</li>
+      <li>the scope/plan brain, the harness</li>
     </ul></div>
     <div class='col api'><div class='h'>remote · the anthropic api</div><ul>
       <li>the Claude <b>model</b> — all inference</li>
@@ -275,8 +269,6 @@ a{ color:var(--accent); }
   <h2>The complete picture.</h2>
   <div class='flow'><span class='g'>triggers</span>
   <span class='c'>CLI</span>    run --build &lt;prd&gt; ─────────────────────▶ <span class='g'>the single-run lane</span>
-  <span class='c'>Feishu</span> @bot &lt;PRD&gt; ─▶ feishu_bot.py ─ spawns ─▶ <span class='g'>the single-run lane</span>   <span class='g'>· tails ledger.jsonl, streams</span>
-                                                                       <span class='g'>each phase + the URL to the chat</span>
   <span class='c'>CLI</span>    build-system &lt;prd&gt; ────────────────────▶ <span class='g'>the system lane</span>
 
 <span class='g'>single-run lane · a gate after every phase</span>
@@ -404,8 +396,8 @@ a{ color:var(--accent); }
 <section class='slide' data-lang='zh'><div class='deck'>
   <div class='bar'><span class='logo'><b>◢</b> dev-agent</span><span class='sp'></span><span class='tag'>使用方式</span></div>
   <p class='eyebrow'>两种入口</p>
-  <h2>从命令行触发，或从聊天触发。</h2>
-  <div class='cards three'>
+  <h2>构建一个应用，或一整套系统。</h2>
+  <div class='cards'>
     <div class='tile'>
       <div class='k'>cli · 最基本形式</div>
       <div class='t'>devagent run --build</div>
@@ -418,14 +410,8 @@ a{ color:var(--accent); }
       <span class='cmd'>python -m devagent.cli build-system prd.md</span>
       <div class='d'>一份 PRD，一整套<b>系统</b>：Architect 设计服务依赖图（DAG），每个服务在同一份共享预算下各跑完整流水线，然后一起启动、执行跨服务 E2E。</div>
     </div>
-    <div class='tile'>
-      <div class='k'>飞书 · 在聊天里丢一份 PRD</div>
-      <div class='t'>@bot &lt;你的 PRD&gt;</div>
-      <span class='cmd'>python -m devagent.channels.feishu_bot</span>
-      <div class='d'>机器人通过 WebSocket 长连接接收 PRD（无需公网地址），跑<i>同一条</i>流水线，并把逐阶段进度和预览 URL 实时推回同一个聊天。<b>仅支持文本消息</b>——把 PRD 内容直接粘贴为消息正文。</div>
-    </div>
   </div>
-  <p class='oneline'>底层是同一条流水线——渠道只改变<b>运行如何被触发。</b></p>
+  <p class='oneline'>底层是同一条流水线，命令只决定<b>构建多少。</b></p>
   <p class='line-item'>一个接缝后面有两条构建臂：<b>DEVAGENT_EXECUTOR=sdk</b>（本地 Docker，默认）或 <b>managed</b>（Anthropic 托管沙箱）——<b>devagent eval</b> 用任务集对两者做 A/B 对比。</p>
   <div class='foot'><span>dev-agent · 工作原理</span><span>04 / 11</span></div>
 </div></section>
@@ -441,7 +427,7 @@ a{ color:var(--accent); }
       <li>写文件、<span class='kbd'>pnpm</span> / <span class='kbd'>tsc</span> 构建</li>
       <li>verify：从源码重建 + 启动应用</li>
       <li>deploy：预览容器 + 数据库容器（如有）</li>
-      <li>scope/plan 大脑、飞书机器人、整个 harness</li>
+      <li>scope/plan 大脑、整个 harness</li>
     </ul></div>
     <div class='col api'><div class='h'>远端 · anthropic api</div><ul>
       <li>Claude <b>模型</b>——所有推理</li>
@@ -498,8 +484,6 @@ a{ color:var(--accent); }
   <h2>完整全景。</h2>
   <div class='flow'><span class='g'>触发方式</span>
   <span class='c'>CLI</span>    run --build &lt;prd&gt; ─────────────────────▶ <span class='g'>单次运行通道</span>
-  <span class='c'>飞书</span>   @bot &lt;PRD&gt; ─▶ feishu_bot.py ─ 派生 ──▶ <span class='g'>单次运行通道</span>   <span class='g'>· 尾随 ledger.jsonl，把每个阶段</span>
-                                                                     <span class='g'>+ 预览 URL 实时推回聊天</span>
   <span class='c'>CLI</span>    build-system &lt;prd&gt; ────────────────────▶ <span class='g'>系统级通道</span>
 
 <span class='g'>单次运行通道 · 每个阶段之后一道闸门</span>

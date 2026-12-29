@@ -6,15 +6,13 @@ env vars: designing those is dev-agent's job).
 
 | Example | What it asks for | What it exercises | How to run |
 |---|---|---|---|
-| [`hello.md`](hello.md) | One greeting page | Smoke test — cheapest full pipeline pass | Feishu or `run --build` |
-| [`tasks.md`](tasks.md) | Shared team task list | Fullstack + real shared datastore + persistence | Feishu or `run --build` |
-| [`notes-auth.md`](notes-auth.md) | Private notes with login + admin | Auth (sessions, ownership, roles) + persistence | Feishu or `run --build` |
-| [`system-polls.md`](system-polls.md) | Team polls product | **Multi-service system build** (M20/M21): Architect → per-service builds → wired bring-up → cross-service E2E | `build-system` (CLI only) |
+| [`hello.md`](hello.md) | One greeting page | Smoke test — cheapest full pipeline pass | `run --build` |
+| [`tasks.md`](tasks.md) | Shared team task list | Fullstack + real shared datastore + persistence | `run --build` |
+| [`notes-auth.md`](notes-auth.md) | Private notes with login + admin | Auth (sessions, ownership, roles) + persistence | `run --build` |
+| [`system-polls.md`](system-polls.md) | Team polls product | **Multi-service system build** (M20/M21): Architect → per-service builds → wired bring-up → cross-service E2E | `build-system` |
 
-**Feishu:** paste the example's text as a message to the bot (DM or @mention) — the message
-body *is* the PRD; the bot streams phase progress back and posts the preview URL.
-The Feishu channel currently triggers single runs (`run --build`); multi-service system
-builds (`system-polls.md`) run via the CLI: `python -m devagent.cli build-system examples/system-polls.md`.
+Run an example with `python -m devagent.cli run --build examples/hello.md`. The multi-service one
+uses the other command: `python -m devagent.cli build-system examples/system-polls.md`.
 
 `corpus.json` is the M5 eval manifest — it pins which of these fixtures the A/B eval
 replays and how many runs per arm. It is not an example.

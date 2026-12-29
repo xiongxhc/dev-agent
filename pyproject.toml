@@ -1,14 +1,13 @@
 [project]
 name = "devagent"
 version = "0.1.0"
-description = "Headless autonomous web-app builder: PRD or chat message in, verified deployed multi-service app out"
+description = "Headless autonomous web-app builder: PRD in, verified deployed multi-service app out"
 license = {file = "LICENSE"}
 requires-python = ">=3.11"
 dependencies = ["pydantic>=2.6", "anthropic>=0.69"]
 
 [project.optional-dependencies]
 dev = ["pytest>=8.0"]
-feishu = ["lark-oapi"]   # inbound Feishu bot (channels/feishu_bot.py): WebSocket long-connection
 operate = ["lark-oapi", "requests"]   # chat service (devagent/operate)
 
 [project.scripts]

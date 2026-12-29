@@ -3,16 +3,15 @@
 > This repository is the source of truth; operators deploy by pinning a
 > reviewed revision.
 
-A headless, autonomous **web-app builder**: drop a requirement — a PRD file on the CLI, or a
-plain message in a Feishu chat — and it designs, builds, verifies, security-probes, repairs,
-and deploys a working multi-service web app, unattended. A deterministic Python harness drives
-bounded Claude calls (**LLM brain, deterministic hands**), with a deterministic gate between
-every phase.
+A headless, autonomous **web-app builder**: give it a requirement as a PRD file on the command
+line, and it designs, builds, verifies, security-probes, repairs, and deploys a working
+multi-service web app, unattended. A deterministic Python harness drives bounded Claude calls
+(**LLM brain, deterministic hands**), with a deterministic gate between every phase.
 
-**Status:** chat-driven system builds are live end-to-end. One Feishu message runs
-`architect → per-service builds → integration → security verify → repair → live preview`,
-publishes the code to its own GitLab repo (M7), and follow-up messages in the same chat update
-the running app in place (M25). Full history: [CHANGELOG.md](CHANGELOG.md).
+**Status:** system builds are live end-to-end from the command line. `build-system` runs
+`architect → per-service builds → integration → security verify → repair → live preview` and
+publishes the code to its own GitLab repo (M7). `update-system` changes the running app in place
+(M25). Full history: [CHANGELOG.md](CHANGELOG.md).
 
 ---
 
@@ -28,7 +27,7 @@ the running app in place (M25). Full history: [CHANGELOG.md](CHANGELOG.md).
 **Install**
 
 ```bash
-python3 -m venv .venv && .venv/bin/pip install -e '.[dev]'   # add [feishu] for the chat bot
+python3 -m venv .venv && .venv/bin/pip install -e '.[dev]'
 sandbox/build.sh                       # build the devagent-sandbox:m2 image (once; needs Docker)
 mkdir -p ~/.config/local-agent-team
 cp .env.example ~/.config/local-agent-team/dev-agent.env     # fill in; chmod 600
@@ -108,7 +107,7 @@ container (`--frozen-lockfile`), boots it, and runs the scope's acceptance check
 (HTTP `route_status`, Playwright `selector_present`, auth-aware multi-actor flows, and
 `persistence_survives_restart`). Failures feed a bounded repair loop (cap 2).
 
-### The system lane (what Feishu uses)
+### The system lane
 
 `devagent build-system <prd.md>` wraps the single-run pipeline once per service. **The design
 is decided ONCE**: the Architect's `SystemDesign` (service DAG + frozen contracts) is the only
@@ -167,7 +166,7 @@ Full design docs: [`docs/specs/`](docs/specs/).
 | `eval/` | M5 A/B harness: frozen fixtures, deterministic + blinded-judge + cost scoring | judge only |
 | `adopt/` | M9 brownfield: survey → read-only mapping session → assemble (two gates) → rebuild-to-prove, into a `build-system`-shaped run dir | mapping only |
 | `recipes/` | open recipe registry; external JSON manifests + declarative toolchain images (M11) | no |
-| `channels/` | Feishu app bot (inbound long-connection + outbound replies) | no |
+| `channels/` | Feishu group webhook, outbound only | no |
 
 ---
 
@@ -240,32 +239,15 @@ services found, 2 bad input (including a repo that cannot be read or a run dir t
 written), a bad mapping setup, or, with egress on, Docker missing or an egress proxy that cannot
 be started or shared.
 
-### Feishu bot (the chat interface)
+### Chat service (being built)
 
-Drop a requirement into a Feishu DM (or @mention the bot in a group) → the bot spawns
-`build-system` and streams live progress back into the chat (architect → per-service builds →
-repair/security → preview URL + repo link). A follow-up message in the same chat **updates the
-built app in place** (data preserved unless the change touches the data model); "new app" /
-"start over" / "from scratch" (or their Chinese equivalents) force a fresh build. Help/greeting
-messages get a usage card, not a build.
+You cannot start a build from a chat today. A chat service is being built in `devagent/operate/`.
+It will read a group, keep a task list and do approved work. Builds from chat return behind it
+later. Design:
+[`docs/specs/2026-12-29-dev-agent-operate-design.md`](docs/specs/2026-12-29-dev-agent-operate-design.md).
 
-Setup: a Feishu **custom app** with Bot enabled, scopes `im:message` + `im:message:send_as_bot`,
-event `im.message.receive_v1` in **long-connection mode** (no public URL needed), published and
-added to a DM or group. Credentials go in `~/.config/local-agent-team/dev-agent.env`
-(`FEISHU_APP_ID`/`FEISHU_APP_SECRET`; template in `.env.example`). Run it:
-
-```bash
-python -m devagent.channels.feishu_bot        # foreground, from the source checkout
-bin/deploy-bot.sh                             # production: deploy-by-copy + restart
-```
-
-`bin/deploy-bot.sh` deploys the bot as a long-running service: it archives `HEAD` into
-`~/.local/share/local-agent-team/bot/src` (the bot never runs from the dev checkout), installs
-into a persistent venv there, and restarts the process. `runs/` in the deploy dir persists
-across deploys — **live previews bind-mount run dirs, so never delete it while apps are up**.
-
-Design: [`docs/specs/2026-06-23-dev-agent-feishu-channel-design.md`](docs/specs/2026-06-23-dev-agent-feishu-channel-design.md).
-(The legacy `channels/feishu.py` group-webhook is outbound-only and optional.)
+`channels/feishu.py` is a separate, optional group webhook. It only sends: the scope phase posts
+its clarifying questions through it when `FEISHU_WEBHOOK_URL` is set.
 
 ### Git publishing (M7)
 
@@ -278,17 +260,17 @@ DEVAGENT_GITLAB_TOKEN=<group access token, api scope, Maintainer>
 DEVAGENT_GITLAB_GROUP=<group id or full path>
 ```
 
-To publish into an **existing** repo instead, include its URL (same GitLab host) in the build
-message — dev-agent branches off `develop` (or the default branch) as `devagent/<app>-<id>` and
-never touches your branches. CLI: `build-system --repo <url>`.
+To publish into an **existing** repo on the same GitLab host instead, use
+`build-system --repo <url>`. dev-agent branches off `develop` (or the default branch) as
+`devagent/<app>-<id>` and never touches your branches.
 
 Unset ⇒ publishing is off and the pipeline behaves exactly as before. Repo layout:
 `services/<name>/` per service, `README.md`, `.devagent/` (prd, design + contracts, change
-history). Publish failures never fail a build — the chat gets one ⚠️ line; the done message
-carries `📦 Code: <repo url>`. The token is injected per push from the environment and never
+history). Publish failures never fail a build. `ledger.jsonl` records the repo's URL as a `repo`
+event and a failure as `repo_error`. The token is injected per push from the environment and never
 written to disk. **The repo is a one-way projection**: dev-agent writes it, never reads it —
-direct pushes to `services/` are replaced by the next chat-driven update (request changes via
-chat instead).
+direct pushes to `services/` are replaced by the next update (request changes through
+`update-system` instead).
 
 ---
 
@@ -321,9 +303,7 @@ All knobs are environment variables (see `config.py`; template in `.env.example`
 | `DEVAGENT_MANAGED_SESSION_HR_USD` | `0.08` | managed-arm session-hour rate folded into cost |
 | `DEVAGENT_SESSION_HR_USD` | `2.0` | eval only: machine-hour rate for all-in cost normalization |
 | `DEVAGENT_GITLAB_URL` / `_TOKEN` / `_GROUP` | unset | M7 publishing (all three required; unset = off) |
-| `FEISHU_APP_ID` / `FEISHU_APP_SECRET` | unset | Feishu app bot credentials |
-| `FEISHU_WEBHOOK_URL` / `FEISHU_SECRET` | unset | legacy outbound group webhook (optional) |
-| `DEVAGENT_FEISHU_RUNS_DIR` | `runs` | bot: base dir for per-chat runs |
+| `FEISHU_WEBHOOK_URL` / `FEISHU_SECRET` | unset | outbound group webhook (optional) |
 | `SSL_CERT_FILE` | unset | combined CA bundle — a bare private CA breaks Feishu TLS (see Gotchas) |
 
 ## Testing
@@ -353,8 +333,8 @@ sandbox/build.sh recipes    # build external toolchain images from DEVAGENT_RECI
 ## Limitations
 
 - **Previews are local-only.** Deployed apps listen on `http://127.0.0.1:<port>` of the machine
-  running the pipeline — the Feishu chat gets the URL, but it only opens on that host. Public
-  deploys / CI-CD are the open M8 milestone.
+  running the pipeline, so the URL only opens on that host. Public deploys / CI-CD are the open
+  M8 milestone.
 - **API key required.** All model calls are pay-per-token; Pro/Max subscription auth is not
   permitted for headless use. Typical single builds run $0.15–0.50 (Haiku) — multi-service
   systems more; the `DEVAGENT_MAX_COST_USD` cap (default $10) is the backstop.
@@ -390,22 +370,23 @@ sandbox/build.sh recipes    # build external toolchain images from DEVAGENT_RECI
   the M5 corpus eval that would pick a winner on data is a pending manual kickoff. The managed
   arm's Postgres/Mongo verify path is also not yet live-proven (SQLite is).
 - **Schema-changing updates reset app data.** M25 updates preserve the datastore only when the
-  `db_schema` contract is unchanged; migrations are a later milestone (the chat warns first).
+  `db_schema` contract is unchanged; migrations are a later milestone. `update-system` does not
+  warn first. The ledger's `system_update_start` event records it as `schema_changed`.
 - **Interactive OAuth/SAML consent can't be deterministically verified** — federated auth is
   verified against a mock IdP service; real-provider consent flows are flagged "not verified",
   never faked.
 
 ## Gotchas — read before operating
 
-- **Never delete `runs/` (or the bot deploy's `runs/`) while previews are up** — live preview
-  containers bind-mount `runs/<id>/out`; cleaning the directory breaks running apps.
+- **Never delete `runs/` while previews are up** — live preview containers bind-mount
+  `runs/<id>/out`; cleaning the directory breaks running apps.
 - **On success, a system build STAYS UP as the preview** — containers, volumes, and a per-run
-  docker network remain. That's the product (the chat's preview URL), but it accumulates:
+  docker network remain. That's the product (the preview URL), but it accumulates:
   stopped/replaced runs are torn down, successful ones are not.
 - **arm64 vs amd64:** a locally-built sandbox image on Apple Silicon is arm64-only and will
   silently fail to run on amd64 servers — use `sandbox/build.sh multiarch` (pushes to a
   registry; Docker limitation) when deploying elsewhere.
-- **Private-CA forges and Feishu in one process:** setting `SSL_CERT_FILE` to just your forge's
+- **Private-CA forges and Feishu in one environment:** setting `SSL_CERT_FILE` to just your forge's
   private CA breaks Feishu's TLS — use a **combined** bundle (public CAs + private CA), as noted
   in `.env.example`.
 - **Managed-arm costs compound on repairs:** each repair pass re-runs a full hosted session
@@ -428,7 +409,8 @@ sandbox/build.sh recipes    # build external toolchain images from DEVAGENT_RECI
 | M13 | team rollout (~10 users): concurrency, per-user isolation, shared service | open |
 | M18/M19 | checkpoint/resume for days-long runs; mutable contracts / renegotiation | open |
 | M22 | eval as change-gate: ledger telemetry + corpus replay before prompt/model changes | open |
-| M26 | production-bug capture → GitLab issues → confirm-first fix | design ✅ ([spec](docs/specs/2026-07-16-dev-agent-m26-prod-bug-capture-design.md)) |
+| M26 | production-bug capture → GitLab issues → confirm-first fix | design ✅ ([spec](docs/specs/2026-07-16-dev-agent-m26-prod-bug-capture-design.md)) · designed inside the old listener, moves to the chat service |
+| chat service | read a group, keep a task list, do approved work, then take build requests again | being built ([spec](docs/specs/2026-12-29-dev-agent-operate-design.md)) |
 
 ## Continuing development
 

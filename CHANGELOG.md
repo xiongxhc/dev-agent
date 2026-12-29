@@ -359,3 +359,14 @@ designs live in [`docs/specs/`](docs/specs/). ✅ shipped · ◐ partial · ⬜ 
     One that lacks a host the run needs is replaced when no other container is attached to the
     egress network; while one is, the run stops with an error. An adopt that widened the proxy
     restores the default list when it finishes, if no other container is attached.
+- **Chat builds removed** *(2026-12-29)*. The Feishu listener that turned chat messages into app
+  builds is gone: `channels/feishu_bot.py`, `channels/feishu_app.py`, their tests, the deploy script
+  `bin/deploy-bot.sh` and the `feishu` extra. Its last version is in commit `b26484f`.
+  - Why: it could only build or update an app. It could not answer a question, keep a task or ask
+    for approval, and in a group it reacted to a message that mentions anyone, not only the bot.
+  - What follows: a chat service in `devagent/operate/` replaces it and is being built. Builds from
+    chat return behind it later. M26 was designed inside the listener and moves to the chat service.
+    Design: [`docs/specs/2026-12-29-dev-agent-operate-design.md`](docs/specs/2026-12-29-dev-agent-operate-design.md).
+  - For existing users: builds and updates start from the command line. `FEISHU_APP_ID`,
+    `FEISHU_APP_SECRET`, `FEISHU_LOG_LEVEL` and `DEVAGENT_FEISHU_RUNS_DIR` are no longer read. The
+    outbound group webhook in `channels/feishu.py` is unchanged.
