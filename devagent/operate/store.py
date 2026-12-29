@@ -196,7 +196,8 @@ class Store:
 
     def change_task(self, number: int, *, by: str, **fields) -> Task:
         """A task with an open plan cannot be `done`: an answer the plan waits for would no longer
-        count, and the list would hide what the plan has opened."""
+        count, and the list would hide what the plan has opened. `dropped` rejects a plan that is
+        only proposed. One that was approved is for the service to take back."""
         _check(fields, _TASK_FIELDS, "field")
         if "state" in fields:
             _check([fields["state"]], STATES, "state")
@@ -211,6 +212,9 @@ class Store:
                 if plan:
                     raise ValueError(f"task {number} has the open plan {plan.name} ({plan.state}), "
                                      "`dropped` takes it back")
+            if fields.get("state") == "dropped":
+                self._run("UPDATE plans SET state = 'rejected' WHERE task = ? "
+                          "AND state = 'proposed'", number)
             changes = [f"{name}: {getattr(old, name)!r} -> {value!r}"
                        for name, value in fields.items() if value != getattr(old, name)]
             if changes:

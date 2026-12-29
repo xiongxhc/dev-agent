@@ -353,6 +353,44 @@ def test_an_open_plan_counts_also_when_a_later_one_has_ended(store):
         store.change_task(1, by="ou_alex", state="done")
 
 
+def test_dropping_a_task_rejects_a_plan_that_is_only_proposed(store):
+    add(store)
+    propose(store, 1)
+    propose(store, 2)                                               # of another task
+    store.change_task(1, by="ou_alex", state="dropped")
+    assert [store.plan(name).state for name in ("1a", "2a")] == ["rejected", "proposed"]
+    assert store.change_task(1, by="ou_alex", state="done").state == "done"
+
+
+@pytest.mark.parametrize("state", ["approved", "running", "waiting"])
+def test_dropping_a_task_leaves_a_plan_that_was_approved_to_the_service(store, state):
+    add(store)
+    propose(store, 1)
+    store.change_plan("1a", state=state)
+    store.change_task(1, by="ou_alex", state="dropped")
+    assert store.plan("1a").state == state
+    with pytest.raises(ValueError, match="1a"):
+        store.change_task(1, by="ou_alex", state="done")
+
+
+def test_dropping_a_task_again_rejects_a_plan_proposed_since(store):
+    add(store, state="dropped")
+    propose(store, 1)
+    store.change_task(1, by="ou_alex", state="dropped")
+    assert store.plan("1a").state == "rejected"
+
+
+def test_a_drop_that_fails_changes_neither_the_task_nor_the_plan(path):
+    clock = SlowClock(error=OSError("the clock stopped"))
+    with closing(Store(path, clock)) as store:
+        add(store)
+        propose(store, 1)
+        clock.slow.set()
+        with pytest.raises(OSError):
+            store.change_task(1, by="ou_alex", state="dropped")
+        assert (store.task(1).state, store.plan("1a").state) == ("planned", "proposed")
+
+
 def test_a_plan_and_its_steps_read_back_equal_after_reopening(path, clock):
     operations = [{"name": "publish_port", "args": {"port": "8080"}},
                   {"name": "message_group", "args": {"group": "Web", "text": "端口 \"8080\"\n已开放"}}]
