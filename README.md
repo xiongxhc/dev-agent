@@ -251,7 +251,8 @@ its clarifying questions through it when `FEISHU_WEBHOOK_URL` is set.
 
 #### Configuration file
 
-One JSON file holds everything the chat service needs to know. This example has every key:
+One JSON file tells the chat service its Feishu app, its groups and what it may do. This example has
+every key:
 
 ```json
 {
@@ -293,26 +294,33 @@ One JSON file holds everything the chat service needs to know. This example has 
 
 | Key | Holds |
 |---|---|
-| `app`, `tenant` | the chat app with the file that holds its secret, and the organisation it belongs to |
-| `bot`, `approver` | two different accounts, each with its ID as this app sees it and the name to show. Only the approver can approve |
-| `groups` | the groups the bot reads: chat ID and name |
+| `app` | the ID of the Feishu app and the file with its secret |
+| `tenant` | the `tenant_key` that Feishu gives for the approver, not the name of the organisation. Messages from any other tenant are dropped without a word |
+| `bot`, `approver` | two different accounts, each with its ID (`ou_...`) as this app sees it and the name to show. Only the approver can approve |
+| `groups` | the groups the bot reads: chat ID (`oc_...`) and name |
 | `other_groups` | optional, the groups it can only send a message to: name and chat ID |
 | `data` | the folder for the task list and the messages |
 | `timezone` | decides when a day begins |
-| `worker` | the command that starts the worker as its own user, and the model. `effort` is `medium` if left out |
-| `repositories` | what the worker can read: `readable` holds folders and single files. `branch` is `main` if left out. Exactly one repository has `editable`, the folders the worker can change. Each lies in a readable folder, and `checks` names the checks a change in it has to pass |
+| `worker` | the command that starts the worker as its own user, with absolute paths, and the model. `effort` is `medium` if left out |
+| `repositories` | what the worker can read: `readable` holds folders and single files. `branch` is `main` if left out. Exactly one repository has `editable`, the folders the worker can change. Each lies in a readable folder, and `checks` names the checks a change in it has to pass, as GitHub shows them on a commit. For GitHub Actions that is the name of the job |
 | `extensions` | optional, see below |
 | `limits` | optional, as is each value in it. The example shows the defaults, in this order: how long a plan can be approved, a plan waits for an answer, a pull request waits for its checks, and messages are kept. How many model turns a task and a day have. How long after an answer the bot needs no mention, and how long a person pauses before it reads what they wrote |
 
-A path is absolute or starts with `~`. A folder in `editable` and `checks` ends with `/`. The file
-holds no secrets, only the paths of the files that do. An error names the key, for example
+Feishu's API gives the IDs. Ask it with the token of this app, because every app sees other account
+IDs: `im/v1/chats` lists the groups of the bot, `im/v1/chats/<chat ID>/members` the people in one
+with their `tenant_key`, and `bot/v3/info` gives the account of the bot.
+
+A path is absolute or starts with `~`, only `worker.command` takes no `~`. A folder in `editable`
+and `checks` ends with `/`. The file holds no secrets, only the paths of the files that do. Those
+belong to the user of the service and have mode 600. An error names the key, for example
 `repositories[0].slug is missing`.
 
 #### Extensions file
 
 A Python file outside this repository says what the bot can look at and do on one installation. It
-runs with every right of the service. It defines `build`, which gets the configuration as a
-dictionary and the store with the task list, and returns three parts:
+runs with every right of the service. It defines `build`, which gets the configuration file as it is
+written, with every `~` and without what was left out, and the store with the task list. It returns
+three parts:
 
 ```python
 import subprocess
@@ -324,7 +332,7 @@ def service(name: str) -> str:
     if name not in SERVICES:
         return f"There is no such service. Known: {', '.join(SERVICES)}"
     return subprocess.run(["systemctl", "--user", "is-active", name],
-                          capture_output=True, text=True).stdout
+                          capture_output=True, text=True, timeout=10).stdout
 
 
 class Restart:
@@ -343,7 +351,8 @@ def build(config: dict, store) -> dict:
 ```
 
 - `looks` run without approval, so they must only read. Each is a description for the model and a
-  function that gets one text from the model and returns one.
+  function that gets one text from the model and returns one. It needs a time limit, because one that
+  hangs holds up every answer.
 - `operations` change something. Each is an object with the members of `Operation` in
   `devagent/operate/operations.py`, among them when it needs approval and how it is undone. Its
   `about` tells the model in one or two sentences what it does and which arguments it takes. No two
@@ -357,7 +366,8 @@ the chat, so it must never hold a key.
 
 #### Task list on the command line
 
-These commands read and change the task list of the chat, also while the service runs:
+These commands read and change the task list of the chat, also while the service runs. Start them as
+the user of the service, because `~` in the file is the home folder of whoever starts them:
 
 ```bash
 python -m devagent.operate --config FILE tasks [filter]
@@ -366,8 +376,11 @@ python -m devagent.operate --config FILE task change <number> [--what --topic --
 ```
 
 `tasks` takes the filters of the chat: a state, or one or two words to look for. It also prints
-private tasks, which the chat never shows in a group. `task add` prints the new number. The task
-belongs to the approver and appears in the chat's list, unless `--private` is given.
+private tasks, marked `(private)`, which the chat never shows in a group. `task add` prints the new
+number. The task belongs to the approver and appears in the chat's list, unless `--private` is given.
+
+The states are `planned`, `working`, `needs approval`, `waiting`, `done` and `dropped`. A task with
+an open plan cannot be set to `done`. `dropped` takes the plan back.
 
 ### Git publishing (M7)
 
