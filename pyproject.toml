@@ -9,6 +9,7 @@ dependencies = ["pydantic>=2.6", "anthropic>=0.69"]
 [project.optional-dependencies]
 dev = ["pytest>=8.0"]
 feishu = ["lark-oapi"]   # inbound Feishu bot (channels/feishu_bot.py): WebSocket long-connection
+operate = ["lark-oapi", "requests"]   # chat service (devagent/operate)
 
 [project.scripts]
 devagent = "devagent.cli:main"
