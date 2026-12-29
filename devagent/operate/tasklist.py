@@ -15,7 +15,8 @@ _FILTER = re.compile(r"(?:tasks|task\s+list|任务|任务列表)(?:\s+(\S*\w(?:\
 
 
 def _line(text: str) -> str:
-    return " ".join(text.split())
+    """One line. In a terminal a control character could delete the line of another task."""
+    return " ".join(re.sub(r"[\x00-\x1f\x7f-\x9f]", " ", text).split())
 
 
 def _width(text: str) -> int:

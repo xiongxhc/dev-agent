@@ -55,6 +55,15 @@ def test_a_line_break_in_a_value_does_not_make_a_second_line():
         "  1  Test 2 settings               Helper      planned          ask Sam")
 
 
+def test_a_control_character_in_a_value_cannot_reach_the_terminal():
+    # up one line and delete it, the same as one character, a bell, a delete
+    broken = task(1, "Test\x1b[1A\x1b[2Ksettings", topic="Voice\x9b2Kcalls", who="Al\x07ex",
+                  next="ask\x7fSam 👩\u200d💻")
+    assert render([broken], {}) == (
+        "Voice 2Kcalls\n"
+        "  1  Test [1A [2Ksettings          Al ex       planned          ask Sam 👩\u200d💻")
+
+
 def test_no_tasks_give_no_text():
     assert render([], {}) == ""
 
