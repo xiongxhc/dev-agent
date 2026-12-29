@@ -1,8 +1,10 @@
 """The chat service on the command line: reads and changes its task list."""
 
 import argparse
+import sqlite3
 import sys
 from contextlib import closing
+from dataclasses import replace
 
 from devagent.operate.config import Config, ConfigError, load
 from devagent.operate.records import STATES
@@ -19,10 +21,14 @@ def _tasks(args, config: Config, store: Store) -> None:
     if chosen is None:
         raise ValueError(f"not a filter: {words}")
     plans = {plan.task: plan.name for plan in store.plans("proposed")}
-    print(render(store.tasks(private=True, **chosen), plans) or "No tasks")
+    found = [replace(task, what=f"{task.what} (private)") if task.private else task
+             for task in store.tasks(private=True, **chosen)]
+    print(render(found, plans) or "No tasks")
 
 
 def _add(args, config: Config, store: Store) -> None:
+    if not args.text.strip():
+        raise ValueError("a task needs a text")
     approver = config.approver
     print(store.add_task(args.text, who=args.who or approver.name, asked_by=approver.id,
                          chat_id="", message_id="", by=approver.id, topic=args.topic,
@@ -31,6 +37,8 @@ def _add(args, config: Config, store: Store) -> None:
 
 def _change(args, config: Config, store: Store) -> None:
     given = {name: getattr(args, name) for name in _FIELDS if getattr(args, name) is not None}
+    if "what" in given and not args.what.strip():
+        raise ValueError("a task needs a text")
     if args.state == "done":
         for plan in [plan for state in _OPEN for plan in store.plans(state)]:
             if plan.task == args.number:
@@ -75,7 +83,7 @@ def main(argv: list[str] | None = None) -> int:
         config.data.mkdir(mode=0o700, parents=True, exist_ok=True)
         with closing(Store(config.data / "operate.db")) as store:
             args.run(args, config, store)
-    except (ConfigError, ValueError) as error:
+    except (ConfigError, ValueError, OSError, sqlite3.Error) as error:
         print(f"error: {error}", file=sys.stderr)
         return 1
     return 0

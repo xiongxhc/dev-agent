@@ -65,13 +65,15 @@ def test_a_new_task_with_every_option(run, store):
     assert [task.number for task in store.tasks(private=False)] == [1]
 
 
-def test_tasks_prints_the_list_with_private_tasks(run, store):
+def test_tasks_prints_the_list_and_marks_private_tasks(run, store):
     run("task", "add", "Test the page", "--topic", "Web")
     run("task", "add", "Write a note", "--private")
     assert run("tasks") == (0, "Web\n"
                                "  1  Test the page                 Sam         planned\n"
                                "Other\n"
-                               "  2  Write a note                  Sam         planned\n", "")
+                               "  2  Write a note (private)        Sam         planned\n", "")
+    assert run("tasks", "private") == (0, "No tasks\n", "")
+    assert store.task(2).what == "Write a note"
 
 
 @pytest.mark.parametrize("words, numbers", [
@@ -130,6 +132,10 @@ def test_change_sets_what_is_given_and_nothing_else(run, store):
     (["task", "change", "99999999999999999999", "--state", "done"], "no task 99999999999999999999"),
     (["task", "change", "1", "--state", "finished"], "unknown state: finished"),
     (["task", "add", "Write a note", "--state", "finished"], "unknown state: finished"),
+    (["task", "add", ""], "a task needs a text"),
+    (["task", "add", " \n"], "a task needs a text"),
+    (["task", "change", "1", "--what", ""], "a task needs a text"),
+    (["task", "change", "1", "--what", " ", "--state", "done"], "a task needs a text"),
     (["tasks", "waiting?"], "not a filter: waiting?"),
     (["tasks", "one", "two", "three"], "not a filter: one two three"),
 ])
@@ -181,6 +187,20 @@ def test_a_wrong_configuration_is_one_line(run, config):
     code, out, err = run("tasks")
     assert (code, out, err.count("\n")) == (1, "", 1)
     assert err.startswith("error: the file cannot be read: ")
+
+
+def test_a_data_folder_that_is_a_file_is_one_line(run, tmp_path):
+    (tmp_path / "state").mkdir()
+    (tmp_path / "state" / "data").touch()
+    code, out, err = run("tasks")
+    assert (code, out, err.count("\n")) == (1, "", 1)
+    assert err.startswith("error: ") and str(tmp_path / "state" / "data") in err
+
+
+def test_a_damaged_store_is_one_line(run, tmp_path):
+    (tmp_path / "state" / "data").mkdir(parents=True)
+    (tmp_path / "state" / "data" / "operate.db").write_text("no database" * 100)
+    assert run("task", "add", "Test the page") == (1, "", "error: file is not a database\n")
 
 
 def test_only_its_owner_can_open_the_data_folder(store, tmp_path):
