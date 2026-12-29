@@ -9,9 +9,9 @@ multi-service web app, unattended. A deterministic Python harness drives bounded
 (**LLM brain, deterministic hands**), with a deterministic gate between every phase.
 
 **Status:** system builds are live end-to-end from the command line. `build-system` runs
-`architect → per-service builds → integration → security verify → repair → live preview` and
-publishes the code to its own GitLab repo (M7). `update-system` changes the running app in place
-(M25). Full history: [CHANGELOG.md](CHANGELOG.md).
+`architect → per-service builds → integration → security verify → repair → live preview` and, when
+GitLab is configured, publishes the code to its own GitLab repo (M7). `update-system` changes the
+running app in place (M25). Full history: [CHANGELOG.md](CHANGELOG.md).
 
 ---
 
@@ -409,7 +409,7 @@ sandbox/build.sh recipes    # build external toolchain images from DEVAGENT_RECI
 | M13 | team rollout (~10 users): concurrency, per-user isolation, shared service | open |
 | M18/M19 | checkpoint/resume for days-long runs; mutable contracts / renegotiation | open |
 | M22 | eval as change-gate: ledger telemetry + corpus replay before prompt/model changes | open |
-| M26 | production-bug capture → GitLab issues → confirm-first fix | design ✅ ([spec](docs/specs/2026-07-16-dev-agent-m26-prod-bug-capture-design.md)) · designed inside the old listener, moves to the chat service |
+| M26 | production-bug capture → GitLab issues → confirm-first fix | design ✅ ([spec](docs/specs/2026-07-16-dev-agent-m26-prod-bug-capture-design.md)) · designed inside the removed Feishu listener, moves to the chat service |
 | chat service | read a group, keep a task list, do approved work, then take build requests again | being built ([spec](docs/specs/2026-12-29-dev-agent-operate-design.md)) |
 
 ## Continuing development

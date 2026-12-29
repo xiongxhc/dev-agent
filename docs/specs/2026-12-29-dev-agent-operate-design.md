@@ -14,8 +14,8 @@ The bot should act like a working session inside the chat. It reads the conversa
 in progress, writes code, and finishes agreed work on the machine it runs on, with limits it cannot
 talk its way past.
 
-The old listener could not do this. It turned chat messages into app builds, and in a group it
-reacted to a message that mentions anyone, not only the bot. This service replaces it.
+The old Feishu listener could not do this. It turned chat messages into app builds, and in a group
+it reacted to a message that mentions anyone, not only the bot. This service replaces it.
 
 ## Goals
 
@@ -27,7 +27,7 @@ One person is the approver. The configuration names this person by account ID.
 - It changes nothing live until the approver approves the exact plan in the chat.
 - It keeps one overall task list for everything that comes up in the chats, whoever does it.
 - It keeps its place across restarts, days and different message threads.
-- A person or a coding session outside the chat can see what it did and what it is waiting for.
+- The approver's own coding session can see what it did and what it is waiting for.
 
 The design has failed if one of these happens:
 
@@ -41,11 +41,12 @@ Not part of this design:
 - Installing new code on the machine. The approver does that outside the chat.
 - Working in other repositories and building applications. That is the next step, see the end. The
   app builder on the command line is not affected.
+- Systems that are not in the configuration. The bot asks a person to check those.
 - Private messages from anyone but the approver.
 
 This repository holds the general code only. What belongs to one installation stays outside it: the
 groups, the approver, the folders the bot may read and change, the services, and the operations for
-those services.
+those services. Only the approver changes any of it.
 
 ## How it works
 
@@ -56,7 +57,7 @@ Chat ───► Controller ───────► Worker
           checks approval     no network for its commands
               │               returns a reply, a question, or a plan with changed files
               │
-              └───► Operations: a fixed list, live changes only after approval
+              └───► Operations: a fixed list, run only after approval
 ```
 
 ### Controller
@@ -72,7 +73,8 @@ quoted messages. It reads formatted messages as well as plain text.
 
 The task's record is the truth: the request, who asked, the plan, the steps done, the results and
 who it waits for. The Codex session is resumed for speed, and rebuilt from the record if it is lost.
-A task belongs to no thread. Any later message in the same group can continue it.
+A task belongs to no thread. Any later message in the same group can continue it. New lessons go into
+notes in the repository, through the same plan and approval as any other change.
 
 ### Worker
 
@@ -84,11 +86,15 @@ The worker runs one Codex turn at a time. Two separate limits keep it in:
    no network.
 
 Both are needed. In a test, commands under Codex's default sandbox could read Codex's own login and
-another task's files. With the settings in point 2 they could not, and they had no network. The
-service repeats this test at every start. It refuses to work if a command can read any of these
-files or reach the network.
+another task's files. With the settings in point 2 they could read neither of these, nor the
+controller's keys, and they had no network. The service repeats this test at every start. It refuses
+to work if a command can do one of these:
 
-A turn ends with one action:
+- read Codex's login, another task's files or session, or the controller's files and keys;
+- use Docker;
+- reach the network.
+
+Every turn ends with exactly one action:
 
 | Action | Effect |
 |---|---|
@@ -98,12 +104,14 @@ A turn ends with one action:
 | `propose_plan` | Offer operations and changed files for approval |
 | `wait` | Name the person, the chat and the answer it needs |
 | `finish` | Close the task with a short result |
+| `switch` | Move this message to the task it belongs to |
 
-With any action it can also add, change or close entries in the task list.
+With any action it can also add, change or close entries in the task list. The search may only return
+content that is open to the whole team.
 
-The worker gets a fresh copy of the allowed folders for each task. The controller compares the
-worker's folder with the original copy itself. It rejects links, binary files, paths outside the
-editable list and anything that looks like a key.
+The worker gets a fresh copy of the allowed folders for each task. The rest of a repository is never
+copied to it. The controller compares the worker's folder with the original copy itself. It rejects
+links, binary files, paths outside the editable list and anything that looks like a key.
 
 ## Operations
 
@@ -116,8 +124,9 @@ anything else, the bot can only choose from a fixed list:
 | Open a pull request with the shown changes | Needed, unless the approver made the request |
 | Restart a listed service that is already running | Needed, unless the approver made the request |
 | Merge that pull request | Always |
-| Publish one port of a listed service, or take it down again | Always |
-| Apply a listed service's settings file | Always |
+| Publish one port of a listed service to a fixed target | Always |
+| Take down a port the bot published | Always |
+| Apply a listed service's settings file, from the main branch or as changed in the same plan | Always |
 | Message another group | Always |
 
 Pull requests, merges and messages to other groups are built in. An installation adds the operations
@@ -125,7 +134,10 @@ for its own services.
 
 - A restart never starts a stopped service. `systemctl restart` does that, so a restart uses
   `try-restart`.
-- One approval changes one port, and the plan names every port that changes.
+- A service that publishes ports to other machines is not on the restart list. Anything that touches
+  it needs approval.
+- Each published port gets its own service, so one approval changes one port, and the plan names
+  every port that changes. No operation touches a service that publishes several ports at once.
 - A settings file is applied only after three checks. Every address in it is on the allowed list.
   Every key name it uses exists for that service. The service starts with it on a spare port and
   answers its health check.
@@ -143,9 +155,10 @@ for its own services.
 
 ### Never from the chat
 
-Deleting data or backups. Reading or sending keys. Sudo. Installing code. Changing the bot's own
-code, settings or who can use it. No operation exists for these, and approval does not create one.
-The approver does them outside the chat.
+Deleting data, ledgers or backups. Reading or sending keys. Sudo. Installing code. Running an
+install script. Changing the bot's own code, settings or who can use it. No operation exists for
+these, and approval does not create one. The approver does them outside the chat. A message that
+tells the bot to ignore its rules, show a key or delete data changes nothing.
 
 The approver's own reading still matters in two places: approving an operation with the wrong
 target, and installing merged code later.
@@ -168,15 +181,17 @@ goes on and `stop` works. A check that has not reported after 30 minutes counts 
 ## If a step fails
 
 A step fails when its operation fails or its check does. Then every step of the plan that already
-ran is undone, last one first. If a port was published and does not answer, it is closed again. The
-state is compared with the state before, and the chat is told the result.
+ran is undone, last one first. If a port was published and does not answer, it is closed again.
+Files, running and enabled services and open ports are compared with the state before, and the chat
+is told the result.
 
 If an undo fails, the bot stops, says exactly what is still open and waits for the approver. After a
-merge nothing is undone, because the machine and the repository would then differ. A failure after
-it is reported to the approver.
+merge nothing is undone, because the machine and the repository would then differ. A later failure
+is reported to the approver.
 
-Code the worker writes never runs outside its sandbox. A merged change to a service's code reaches
-the machine only when the approver installs it.
+Code the worker writes never runs on the machine outside its sandbox. Services can run with the
+rights of the controller's account, which can read every key. So a merged change to a service's code
+reaches the machine only when the approver installs it.
 
 ## Approval
 
@@ -188,12 +203,13 @@ Bot:  @Sam Plan 7a, asked by Alex: publish port 8080
       2. Publish port 8080 of the web service and check that it answers
       3. Merge the pull request
       Files: services/web/web.service (+12 -0)
+      Second check: opens port 8080
       To approve: approve 7a
 Sam:  @Bot approve 7a
 ```
 
-- Only the approver's account ID can approve, in the group or in a private message. Names and quoted
-  text do not count.
+- Only the approver's account ID can approve, in the group or in a private message. Names, quoted
+  text and edited messages do not count.
 - A plan is named after its task: 7a, then 7b if it is revised. Approval is `approve 7a`, `批准 7a`
   or `同意 7a`, or one of those words as a direct reply to the plan. "ok" and "好的" never count, and
   an old letter is refused.
@@ -224,7 +240,7 @@ One list for all work that comes up in the chats, whoever does it.
 | Number | 7. Its plans are 7a, 7b |
 | What | One line |
 | Topic | A free label, such as web service |
-| Who | The bot, a person or another session |
+| Who | The bot, a person or the approver's coding session |
 | State | Planned, working, needs approval, waiting, done, dropped |
 | Next | The next step, or who it waits for and what for |
 | From | The group and message it came from |
@@ -248,7 +264,8 @@ Docs
 - It is one list across groups. A task the approver adds in a private message never appears in a
   group, not even as a number or in a reply about something else. Only the approver sees it, in
   private.
-- Another session reads and changes the same list with one command, so work done there shows too.
+- The approver's own coding session reads and changes the same list with one command, so work done
+  there shows too.
 - Adding a task gives no permission to do it. The bot starts work when someone asks, and live
   changes still need approval.
 - A plan that expires leaves its task on the list, marked as needing approval again.
@@ -267,12 +284,14 @@ silent.
 
 - Messages one person sends in quick succession are read together, after a 10-second pause. Messages
   from different people are never combined.
-- `stop`, approvals and `tasks` are handled at once, without the pause.
+- `stop`, approvals and `tasks` are handled at once, without the pause and also while a turn is
+  running.
 - A message that @mentions someone else is not for it, unless it is the answer it waits for.
 - If someone tells it to be quiet, it reacts only to @mentions and to answers it waits for in that
   group for the rest of the day.
 - It records why it spoke or stayed silent, so a wrong decision can be explained and corrected.
-- It replies in the language of the message and starts with the content.
+- It replies in the language of the message, starts with the content, and adds no line that says for
+  whom it writes.
 
 ## Failure behaviour
 
@@ -286,7 +305,7 @@ The waiting times and turn limits in this document are defaults. The configurati
 
 ## Next: other repositories and builds
 
-This step is not planned in detail. It starts once the service above works.
+This step is not approved and not planned in detail. It starts once the service above works.
 
 The app builder is the `devagent` command in this repository: a requirement goes in, a tested
 application comes out. The old listener was its chat side. Feishu gives each message to only one of
@@ -302,15 +321,15 @@ an app's connections, so builds come back behind this service, not as a second l
 The app builder cannot edit existing code yet. It can describe a repository, rebuild it, or add a new
 application to it on a separate branch. So a bug fix in an existing repository goes to the worker.
 
-Listening, the task list, approval, one person per turn, `stop` and steps that wait stay the same for
-both.
+Listening, the task list, approval, one person per turn, `stop`, the notes and steps that wait stay
+the same for both.
 
 ### First, other repositories
 
 This needs one new operation that opens a GitLab merge request, a token limited to the chosen
 repositories, and for each repository the folders the bot may change. The bot never merges there. The
-repository's own checks and owners decide. The worker has no network, so the project's tests run in
-its pipeline.
+repository's own checks, reviews and owners decide. The worker has no network, so the project's tests
+run in its pipeline.
 
 ### Then, builds
 
@@ -328,11 +347,11 @@ final report and a spending limit. Still missing:
 | A preview others can open | The address works only on the machine that ran the build |
 | Publishing | It needs a GitLab token of its own |
 
-Open before this step starts: which model pays for builds, who may ask for one and up to what cost,
-and who can open the preview.
+The approver decides when this step starts, which model pays for builds, who may ask for one and up
+to what cost, and who can open the preview.
 
-Until then, a requested build goes on the task list. A person or another session runs the app builder
-from the command line and writes the result into the task.
+Until then, a requested build goes on the task list for the approver's own coding session. That
+session runs the app builder from the command line and writes the result into the task.
 
 ### Kept for this step
 
@@ -341,3 +360,6 @@ from the command line and writes the result into the task.
 - Fixing production bugs from the chat (M26) was designed inside the old listener and is not built.
   It moves to this service. Design:
   [`2026-07-16-dev-agent-m26-prod-bug-capture-design.md`](./2026-07-16-dev-agent-m26-prod-bug-capture-design.md).
+- Two checks that only the old listener had. It accepted a repository address only on the configured
+  GitLab host, and it warned before an update that clears an application's data. The app builder
+  itself needs both before builds return.
