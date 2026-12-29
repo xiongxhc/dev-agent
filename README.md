@@ -249,6 +249,104 @@ later. Design:
 `channels/feishu.py` is a separate, optional group webhook. It only sends: the scope phase posts
 its clarifying questions through it when `FEISHU_WEBHOOK_URL` is set.
 
+#### Configuration file
+
+One JSON file holds everything the chat service needs to know. This example has every key:
+
+```json
+{
+  "app": {"id": "cli_example", "secret_file": "~/.config/dev-agent/app-secret"},
+  "bot": {"id": "ou_helper", "name": "Helper"},
+  "tenant": "tenant_example",
+  "approver": {"id": "ou_sam", "name": "Sam"},
+  "groups": {"oc_web": "Web team"},
+  "other_groups": {"Support": "oc_support"},
+  "data": "~/.local/share/dev-agent",
+  "timezone": "Europe/Paris",
+  "worker": {
+    "command": ["sudo", "-n", "-u", "worker", "/usr/local/libexec/dev-agent-worker"],
+    "model": "gpt-example",
+    "effort": "medium"
+  },
+  "repositories": [
+    {
+      "slug": "example/web",
+      "branch": "main",
+      "token_file": "~/.config/dev-agent/github-token",
+      "readable": ["docs/", "services/"],
+      "editable": ["services/"],
+      "checks": {"services/": ["tests"]}
+    },
+    {
+      "slug": "example/handbook",
+      "token_file": "~/.config/dev-agent/github-token",
+      "readable": ["guides/"]
+    }
+  ],
+  "extensions": "~/.config/dev-agent/extensions.py",
+  "limits": {
+    "plan_hours": 24, "wait_days": 7, "check_minutes": 30, "keep_days": 30,
+    "turns_per_task": 20, "turns_per_day": 60, "follow_up_minutes": 5, "pause_seconds": 10
+  }
+}
+```
+
+| Key | Holds |
+|---|---|
+| `app`, `tenant` | the chat app with the file that holds its secret, and the organisation it belongs to |
+| `bot`, `approver` | two different accounts, each with its ID as this app sees it and the name to show. Only the approver can approve |
+| `groups` | the groups the bot reads: chat ID and name |
+| `other_groups` | optional, the groups it can only send a message to: name and chat ID |
+| `data` | the folder for the task list and the messages |
+| `timezone` | decides when a day begins |
+| `worker` | the command that starts the worker as its own user, and the model. `effort` is `medium` if left out |
+| `repositories` | what the worker can read: `readable` holds folders and single files. `branch` is `main` if left out. Exactly one repository has `editable`, the folders the worker can change. Each lies in a readable folder, and `checks` names the checks a change in it has to pass |
+| `extensions` | optional, see below |
+| `limits` | optional, as is each value in it. The example shows the defaults, in this order: how long a plan can be approved, a plan waits for an answer, a pull request waits for its checks, and messages are kept. How many model turns a task and a day have. How long after an answer the bot needs no mention, and how long a person pauses before it reads what they wrote |
+
+A path is absolute or starts with `~`. A folder in `editable` and `checks` ends with `/`. The file
+holds no secrets, only the paths of the files that do. An error names the key, for example
+`repositories[0].slug is missing`.
+
+#### Extensions file
+
+A Python file outside this repository says what the bot can look at and do on one installation. It
+runs with every right of the service. It defines `build`, which gets the configuration as a
+dictionary and the store with the task list, and returns three parts:
+
+```python
+import subprocess
+
+SERVICES = ("web", "worker")
+
+
+def service(name: str) -> str:
+    if name not in SERVICES:
+        return f"There is no such service. Known: {', '.join(SERVICES)}"
+    return subprocess.run(["systemctl", "--user", "is-active", name],
+                          capture_output=True, text=True).stdout
+
+
+def build(config: dict, store) -> dict:
+    return {
+        "operations": [],
+        "looks": {"service": (f"Is it running? One of {', '.join(SERVICES)}", service)},
+        "search_team": None,
+    }
+```
+
+- `looks` run without approval, so they must only read. Each is a description for the model and a
+  function that gets one text from the model and returns one.
+- `operations` change something. Each is an object with the members of `Operation` in
+  `devagent/operate/operations.py`, among them when it needs approval and how it is undone. No two
+  have the same name.
+- `search_team` is a function from a question to a text, or `None`. It must only return what the
+  whole team can read.
+
+The text a function gets comes from the model. Look it up in a fixed list, as above, before it
+becomes part of a command, a path or an address. What a function returns can appear in the chat, so
+it must never hold a key.
+
 ### Git publishing (M7)
 
 Set all three and every system build publishes to its own private GitLab project (created
@@ -276,7 +374,8 @@ direct pushes to `services/` are replaced by the next update (request changes th
 
 ## Configuration
 
-All knobs are environment variables (see `config.py`; template in `.env.example`).
+All knobs of the app builder are environment variables (see `config.py`; template in
+`.env.example`). The chat service has [its own file](#configuration-file).
 
 | Variable | Default | Meaning |
 |---|---|---|
