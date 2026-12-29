@@ -23,6 +23,8 @@ _API = "https://open.feishu.cn/open-apis"
 _TOKEN_EXPIRED = 99991663
 # The quoted message was recalled, lost its topic, is not visible, was deleted, or soon will be.
 _GONE = {230011, 230019, 230050, 230110, 230111}
+# Feishu's own processing updates many messages within two seconds. A later change is a person's.
+_EDITED_AFTER_MS = 2000
 _SHOWN = {"interactive": "card", "merge_forward": "forwarded chat", "img": "image"}
 # How Feishu writes a link in a text message.
 _LINK = re.compile(r"\[([^\[\]]+)\]\(((?:https?://|mailto:)[^\s()]+)\)")
@@ -45,6 +47,7 @@ def parse_event(event: dict, *, bot: str, tenant: str) -> Message | None:
     return parse_item({
         **message,
         "msg_type": message["message_type"],
+        "updated": False,                      # an event is about a message that was just sent
         "body": {"content": message.get("content")},
         "sender": {**sender, "id": (sender.get("sender_id") or {}).get("open_id")},
         "mentions": [{**mention, "id": (mention.get("id") or {}).get("open_id")}
@@ -54,7 +57,10 @@ def parse_event(event: dict, *, bot: str, tenant: str) -> Message | None:
 
 def parse_item(item: dict, *, bot: str, tenant: str) -> Message | None:
     """An item of GET /im/v1/messages. None when it is deleted or another tenant sent it, and for a
-    `system` item, a notice such as "Alex invited Sam" that nobody wrote."""
+    `system` item, a notice such as "Alex invited Sam" that nobody wrote.
+
+    `private` is False when the item has no `chat_type`.
+    """
     sender, mentions = item.get("sender") or {}, item.get("mentions") or []
     if item.get("deleted") or item.get("msg_type") == "system" or sender.get("tenant_key") != tenant:
         return None
@@ -66,16 +72,18 @@ def parse_item(item: dict, *, bot: str, tenant: str) -> Message | None:
     # In a topic the first message is the parent of all others, quoted or not.
     if item.get("thread_id") and parent == item.get("root_id"):
         parent = None
+    created, changed = int(item.get("create_time") or 0), int(item.get("update_time") or 0)
     return Message(
         id=item["message_id"],
         chat_id=item["chat_id"],
         sender=sender.get("id") or "",
         text=_text(item["msg_type"], (item.get("body") or {}).get("content"), names),
-        created=int(item.get("create_time") or 0) / 1000,
+        created=created / 1000,
         mentions=frozenset(mention["id"] for mention in mentions if mention.get("id")),
         parent=parent,
         private=item.get("chat_type") == "p2p",
         from_bot=sender.get("sender_type") != "user",
+        edited=bool(item.get("updated")) and changed - created >= _EDITED_AFTER_MS,
     )
 
 
@@ -164,12 +172,14 @@ class Feishu:
              reply_to: str | None = None) -> str:
         """Posts Markdown and gives the message's ID. The same key posts only once in an hour.
 
-        `mention` holds pairs of account ID and name. When the message in `reply_to` is gone, the
-        text is posted without quoting it.
+        `mention` holds pairs of account ID and name. Nothing in the text itself can mention anyone.
+        When the message in `reply_to` is gone, the text is posted without quoting it.
         """
         front = []
         for account, name in mention:
             front += [{"tag": "at", "user_id": account, "user_name": name}, {"tag": "text", "text": " "}]
+        # A space of no width after its "<" makes an at-tag plain text.
+        text = re.sub(r"<(?=at\b)", "<\u200b", text, flags=re.I)
         # An md element needs its line for itself, and text right after code in one element can get lost.
         lines = [[{"tag": "md", "text": block}] for block in _blocks(text)]
         content = {"zh_cn": {"content": [front, *lines] if front else lines}}
@@ -196,8 +206,8 @@ class Feishu:
     def since(self, chat_id: str, after: float) -> list[Message]:
         """What was said in a chat after this time, oldest first, at most 500 messages.
 
-        When there are more, ask again from the last one. Of a topic inside a group Feishu lists only
-        the message that started it, not the replies.
+        When there are more, ask again from the last one.
+        Replies inside a topic are missing, Feishu lists only the message that started it.
         """
         items = self._pages("/im/v1/messages", 10, container_id_type="chat", container_id=chat_id,
                             start_time=int(after), sort_type="ByCreateTimeAsc", page_size=50)

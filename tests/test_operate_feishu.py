@@ -46,7 +46,7 @@ def item(content, kind="text", mentions=(BOT,), sender=None, **fields):
         "message_id": "om_1", "chat_id": "oc_group", "chat_type": "group", "msg_type": kind,
         "create_time": "1609073151345", "update_time": "1609073151345", "deleted": False,
         "updated": False,
-        "sender": {"id": "ou_alex", "id_type": "open_id", "sender_type": "user",
+        "sender": {"id": "ou_alex", "id_type": "open_id", "is_agent": False, "sender_type": "user",
                    "tenant_key": "ours", **(sender or {})},
         "body": {"content": content if isinstance(content, str) else json.dumps(content)},
         **({"mentions": [{"key": key, "id": account, "id_type": "open_id", "name": name,
@@ -214,7 +214,21 @@ def test_a_listed_message_is_private_when_feishu_says_so():
 def test_a_notice_of_feishu_is_not_something_a_person_said():
     notice = {"template": "{from_user} invited {to_chatters} to this chat.",
               "from_user": ["Alex"], "to_chatters": ["Sam"]}
-    assert parse_item(item(notice, "system"), bot="ou_bot", tenant="ours") is None
+    said = item(notice, "system", sender={"sender_type": ""})
+    assert parse_item(said, bot="ou_bot", tenant="ours") is None
+
+
+@pytest.mark.parametrize("updated, later, edited", [
+    (True, 2000, True), (True, 60000, True), (True, 1999, False), (True, 0, False),
+    (False, 60000, False)])
+def test_a_change_of_feishu_itself_is_not_an_edit(updated, later, edited):
+    listed = item({"text": "approve 7a"}, updated=updated, update_time=str(1609073151345 + later))
+    assert parse_item(listed, bot="ou_bot", tenant="ours").edited is edited
+
+
+def test_an_event_is_never_an_edit():
+    said = event({"text": "approve 7a"}, update_time="1687343654666", updated=True)
+    assert parse_event(said, bot="ou_bot", tenant="ours").edited is False
 
 
 def test_messages_of_bots_are_marked():
@@ -327,6 +341,27 @@ def test_blocks_end_at_empty_lines_and_around_code(text, blocks):
     chat.send("oc_group", text, key="k")
     lines = sent(server.requests[0])["content"]["zh_cn"]["content"]
     assert [line[0]["text"] for line in lines] == blocks
+
+
+@pytest.mark.parametrize("tag", [
+    '<at user_id="all"></at>', '<at user_id="ou_sam">Sam</at>', '<AT user_id="ou_sam">Sam</AT>',
+    '<At\nuser_id="all"></At>', '<at id=all></at>'])
+def test_a_text_cannot_mention_anyone(tag):
+    chat, server = connect(ok(message_id="om_9"))
+    text = f"{tag} said {tag}\n\n```\n{tag}\n```"
+    chat.send("oc_group", text, key="k", mention=[("ou_alex", "Alex")])
+    mentions, *blocks = sent(server.requests[0])["content"]["zh_cn"]["content"]
+    assert mentions[0] == {"tag": "at", "user_id": "ou_alex", "user_name": "Alex"}
+    said = "\n\n".join(block["text"] for [block] in blocks)
+    assert "<at" not in said.lower()
+    assert said.replace("\u200b", "") == text              # what people see stays the same
+
+
+def test_other_tags_in_a_text_stay_as_they_are():
+    chat, server = connect(ok(message_id="om_9"))
+    text = '<attribute name="port">8080</attribute> <b>at</b> alex@example.com'
+    chat.send("oc_group", text, key="k")
+    assert sent(server.requests[0])["content"]["zh_cn"]["content"] == [[{"tag": "md", "text": text}]]
 
 
 def test_the_same_key_gives_the_same_uuid_and_another_key_another_one():
