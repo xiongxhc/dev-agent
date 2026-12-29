@@ -40,6 +40,8 @@ def refusal(command: Command, message: Message, plan: Plan | None, *, approver: 
     """
     if message.sender != approver:         # first, so that nobody else learns which plans exist
         return f"Only the approver can {command.kind} a plan."
+    if message.edited:
+        return f"An edited message cannot {command.kind} a plan, send it again as a new one."
     quoted = plan is not None and message.parent is not None and message.parent == plan.message_id
     if command.name is None and not quoted:
         return f"Say which plan: write its name after {command.kind}, or reply to the plan itself."

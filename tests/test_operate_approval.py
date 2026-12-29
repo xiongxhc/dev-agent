@@ -21,10 +21,11 @@ def plan(**changes):
     return replace(shown, **changes)
 
 
-def why(text="approve 7a", quoted=None, *, sender=SAM, shown=plan(), now=CREATED + 60, **limit):
+def why(text="approve 7a", quoted=None, *, sender=SAM, shown=plan(), now=CREATED + 60,
+        edited=False, **limit):
     """The reason it does not count, None when it does."""
     command = parse_command(text)
-    message = Message("om_1", "oc_team", sender, text, now, parent=quoted)
+    message = Message("om_1", "oc_team", sender, text, now, parent=quoted, edited=edited)
     if command is None:
         return "no command"
     return refusal(command, message, shown, approver=SAM, now=now, **limit)
@@ -65,6 +66,7 @@ def test_does_not_count(text, quoted):
 def test_each_refusal_says_what_is_wrong():
     reasons = {
         "approver": why(sender=ALEX),
+        "edited": why(edited=True),
         "which plan": why("approve"),
         "no plan 8a": why("approve 8a", shown=None),
         "quotes plan 7a": why("approve 8a", "om_7a"),
@@ -107,11 +109,19 @@ def test_covers_only_what_was_shown(change):
     assert why(shown=plan(**change))
 
 
+@pytest.mark.parametrize("shown", [plan(), plan(state="replaced"), None])
+@pytest.mark.parametrize("text, quoted", [
+    ("approve 7a", None), ("approve", "om_7a"), ("reject 7a", None), ("不同意", "om_7a")])
+def test_an_edited_message_decides_nothing(text, quoted, shown):
+    reason = why(text, quoted, shown=shown, edited=True)
+    assert reason and "edited" in reason
+
+
 def test_nobody_else_learns_whether_a_plan_exists():
     """It can come from a private chat."""
-    reasons = {why(text, sender=ALEX, shown=shown)
+    reasons = {why(text, sender=ALEX, shown=shown, edited=edited)
                for shown in (None, plan(), plan(state="done"), plan(created=0.0))
-               for text in ("approve", "approve 7a", "approve 8a")}
+               for text in ("approve", "approve 7a", "approve 8a") for edited in (False, True)}
     assert len(reasons) == 1 and None not in reasons
 
 

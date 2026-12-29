@@ -22,8 +22,9 @@ QUIET = {"quiet_until": NOW + 1}
 
 
 def decision(text, sender=ALEX, facts={}, is_filter=lambda text: text == "tasks"):
-    said = {key: facts[key] for key in ("mentions", "private", "from_bot") if key in facts}
-    known = {key: facts[key] for key in facts if key not in said}
+    on_message = ("mentions", "private", "from_bot", "edited")
+    said = {key: facts[key] for key in facts if key in on_message}
+    known = {key: facts[key] for key in facts if key not in on_message}
     view = {"bot": BOT, "approver": SAM, "enabled": True, "parent_is_bot": False, "waiting": {},
             "answered": {}}
     return decide(Message("om_1", "oc_team", sender, text, NOW, **said), View(**view | known),
@@ -39,6 +40,7 @@ def decision(text, sender=ALEX, facts={}, is_filter=lambda text: text == "tasks"
     # 2. stop
     ("stop", SAM, {}, "stop"),
     ("停 7", SAM, {"waiting": {SAM: (7,)}}, "stop"),
+    ("stop", SAM, {"edited": True}, "stop"),
     ("stop", ALEX, AT_BOT, "stop"),
     ("stop", ALEX, {}, "ignore"),
     # 3. approve, reject, resume
