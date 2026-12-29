@@ -84,8 +84,20 @@ def decision(text, sender=ALEX, facts={}, is_filter=lambda text: text == "tasks"
 ])
 def test_first_rule_that_fits(text, sender, facts, kind):
     found = decision(text, sender, facts)
-    assert (found.kind, found.tasks) == (kind, (7, 9) if kind == "answer" else ())
-    assert found.reason
+    assert found.kind == kind and found.reason
+
+
+@pytest.mark.parametrize("text, facts, kind, tasks", [
+    ("it is port 8080", AT_BOT | {"waiting": {ALEX: (7,)}}, "ask", (7,)),      # maybe the answer
+    ("it is port 8080", AT_BOT | {"waiting": {SAM: (7,)}}, "ask", ()),
+    ("it is port 8080", AT_BOT, "ask", ()),
+    ("it is port 8080", WAITED_FOR, "answer", (7, 9)),
+    ("tasks", AT_BOT | WAITED_FOR, "tasks", ()),
+    ("stop", AT_BOT | WAITED_FOR, "stop", ()),
+])
+def test_names_the_tasks_that_wait_for_the_sender(text, facts, kind, tasks):
+    found = decision(text, ALEX, facts)
+    assert (found.kind, found.tasks) == (kind, tasks)
 
 
 @pytest.mark.parametrize("facts, kind", [(AT_ALEX, "ignore"), (AT_BOT_AND_ALEX, "ask")])
@@ -136,8 +148,8 @@ def test_thirty_ordinary_messages(sender):
     assert all(d.reason for d in found)
 
 
-ASK, FOLLOWUP, IGNORE = (Decision(kind, "test") for kind in ("ask", "followup", "ignore"))
-ANSWER = Decision("answer", "test", (7,))
+ASK, FOLLOWUP, IGNORE = (Decision(kind, f"why {kind}") for kind in ("ask", "followup", "ignore"))
+ANSWER = Decision("answer", "why answer", (7,))
 
 
 def said(text, sender=ALEX, chat="oc_team", mentions=()):
@@ -184,13 +196,15 @@ def test_an_ignored_message_opens_nothing():
 
 
 @pytest.mark.parametrize("given, kept", [
-    ((FOLLOWUP, ANSWER, ASK), ASK),
-    ((ASK, ANSWER, FOLLOWUP), ASK),
+    ((FOLLOWUP, ANSWER, ASK), Decision("ask", "why ask", (7,))),
+    ((ASK, ANSWER, FOLLOWUP), Decision("ask", "why ask", (7,))),
+    ((ANSWER, Decision("ask", "why ask", (7, 9))), Decision("ask", "why ask", (7, 9))),
+    ((Decision("ask", "why ask", (9,)), ANSWER), Decision("ask", "why ask", (9, 7))),
     ((FOLLOWUP, ANSWER), ANSWER),
     ((ANSWER, FOLLOWUP, IGNORE), ANSWER),
     ((FOLLOWUP, IGNORE), FOLLOWUP),
 ])
-def test_a_batch_keeps_the_strongest_decision(given, kept):
+def test_a_batch_keeps_the_strongest_decision_and_all_tasks(given, kept):
     pause = Pause()
     for number, one in enumerate(given):
         assert pause.add(said(str(number)), one, 100)

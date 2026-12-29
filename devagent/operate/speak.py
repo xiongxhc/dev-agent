@@ -2,7 +2,7 @@
 
 import threading
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from .approval import parse_command, says
 from .records import Message
@@ -27,7 +27,7 @@ class View:
 class Decision:
     kind: str                              # one of _ORDER, or approval, stop, resume, tasks, quiet
     reason: str                            # for the log, never text from the chat
-    tasks: tuple[int, ...] = ()            # for answer: the tasks that wait for the sender
+    tasks: tuple[int, ...] = ()            # for ask and answer: the tasks that wait for the sender
 
 
 def decide(m: Message, view: View, *, is_filter: Callable[[str], bool],
@@ -58,13 +58,14 @@ def decide(m: Message, view: View, *, is_filter: Callable[[str], bool],
             return Decision("approval", reason)
         if command.kind == "resume" and addressed:
             return Decision("resume", reason)
+    tasks = view.waiting.get(m.sender, ())
     if addressed:
         if is_filter(m.text):
             return Decision("tasks", addressed)
         if says(_QUIET, m.text):
             return Decision("quiet", addressed)
-        return Decision("ask", addressed)
-    if tasks := view.waiting.get(m.sender):
+        return Decision("ask", addressed, tasks)       # it may be the awaited answer
+    if tasks:
         return Decision("answer", "a task waits for the sender", tasks)
     if others:
         return Decision("ignore", "mentions someone else")
@@ -103,7 +104,9 @@ class Pause:
             if decision.kind == "ignore" and (key not in self._open or m.mentions):
                 return False
             _, batch = self._open.get(key) or (now, Batch(*key, decision, []))
-            batch.decision = min(batch.decision, decision, key=lambda d: _ORDER.index(d.kind))
+            strongest = min(batch.decision, decision, key=lambda d: _ORDER.index(d.kind))
+            tasks = dict.fromkeys(batch.decision.tasks + decision.tasks)       # each one once
+            batch.decision = replace(strongest, tasks=tuple(tasks))
             batch.messages.append(m)
             self._open[key] = now, batch
             return True
