@@ -139,6 +139,41 @@ def test_a_wrong_value_is_one_line_and_changes_nothing(run, store, args, problem
     assert [(task.number, task.state) for task in store.tasks(private=True)] == [(1, "planned")]
 
 
+def propose(store, *states):
+    """One plan for task 1 in each of these states: 1a, 1b."""
+    for state in states:
+        plan = store.add_plan(1, asked_by="ou_alex", operations=[], files={}, base="c0")
+        store.change_plan(plan.name, state=state)
+
+
+@pytest.mark.parametrize("states, plan", [
+    (["proposed"], "1a, it is proposed"),
+    (["approved"], "1a, it is approved"),
+    (["running"], "1a, it is running"),
+    (["waiting"], "1a, it is waiting"),
+    (["waiting", "rejected"], "1a, it is waiting"),
+])
+def test_a_task_with_an_open_plan_is_not_done(run, store, states, plan):
+    run("task", "add", "Publish port 8080")
+    propose(store, *states)
+    before = store.task(1), store.history(1)
+    assert run("task", "change", "1", "--state", "done", "--next", "") == (
+        1, "", f"error: task 1 has the open plan {plan}. --state dropped takes it back\n")
+    assert (store.task(1), store.history(1)) == before
+    assert run("task", "change", "1", "--next", "Alex is on it") == (0, "", "")
+    assert run("task", "change", "1", "--state", "dropped") == (0, "", "")
+    assert store.task(1).state == "dropped"
+
+
+def test_a_task_is_done_when_its_plans_have_ended(run, store):
+    run("task", "add", "Publish port 8080")
+    propose(store, "done", "undone", "stuck", "rejected", "replaced", "expired")
+    run("task", "add", "Test the page")
+    store.add_plan(2, asked_by="ou_alex", operations=[], files={}, base="c0")
+    assert run("task", "change", "1", "--state", "done") == (0, "", "")
+    assert store.task(1).state == "done"
+
+
 def test_a_wrong_configuration_is_one_line(run, config):
     config.write_text(json.dumps({**json.loads(config.read_text()), "tenant": ""}))
     assert run("tasks") == (1, "", "error: tenant is empty\n")
