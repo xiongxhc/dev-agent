@@ -28,6 +28,10 @@ _EDITED_AFTER_MS = 2000
 # What reading an answer or a message of an undocumented shape can raise.
 _ODD = (AttributeError, KeyError, TypeError, ValueError)
 _SHOWN = {"interactive": "card", "merge_forward": "forwarded chat", "img": "image"}
+# These styles do not change what is said.
+_EMPHASIS = {"bold", "italic", "underline"}
+# A mention inside Markdown.
+_AT = re.compile(r'<at\s+user_id="([^"]*)"\s*>[^<]*</at>', re.I)
 # How Feishu writes a link in a text message.
 _LINK = re.compile(r"\[([^\[\]]+)\]\(((?:https?://|mailto:)[^\s()]+)\)")
 # Markdown code up to the same fence again, or to the end when it is never closed.
@@ -66,10 +70,11 @@ def parse_item(item: dict, *, bot: str, tenant: str) -> Message | None:
     sender, mentions = item.get("sender") or {}, item.get("mentions") or []
     if item.get("deleted") or item.get("msg_type") == "system" or sender.get("tenant_key") != tenant:
         return None
-    names = {"@_all": "everyone"}
+    names = {"@_all": "everyone", "all": "everyone"}
     for mention in mentions:
         key = mention.get("key")
-        names[key] = "" if mention.get("id") == bot else mention.get("name") or key
+        name = "" if mention.get("id") == bot else mention.get("name") or key
+        names[key] = names[mention.get("id")] = name       # Markdown mentions by ID, all else by key
     parent = item.get("parent_id") or None
     # In a topic the first message is the parent of all others, quoted or not.
     if item.get("thread_id") and parent == item.get("root_id"):
@@ -97,7 +102,7 @@ def _whole(text: str) -> str:
 def _text(kind: str, content: str | None, names: dict[str, str]) -> str:
     """What a message says, or a short bracket for what is not text or cannot be read.
 
-    `names` maps the key of a mention to what stands in its place.
+    `names` maps the key and the ID of a mention to what stands in its place.
     """
     detail = None
     try:
@@ -118,27 +123,43 @@ def _text(kind: str, content: str | None, names: dict[str, str]) -> str:
 def _post_text(post: dict, names: dict[str, str]) -> str:
     if "content" not in post:
         post = next(iter(post.values()), {})   # a locale around it
-    lines = ["".join(_element(element, names) for element in line) for line in post["content"]]
-    return "\n".join([post.get("title") or "", *lines]).strip().replace("\0", "")
+    # In `content` a quote or a list is plain text. `content_v2` keeps the Markdown.
+    lines = ["".join(_element(element, names) for element in line)
+             for line in post.get("content_v2") or post["content"]]
+    return "\n".join([post.get("title") or "", *lines]).strip()
 
 
 def _element(element: dict, names: dict[str, str]) -> str:
-    """What one element in a line of a post says."""
-    tag, text = element.get("tag"), element.get("text") or ""
+    """What one element in a line of a post says.
+
+    Only words without a marking style come out plain. A command counts when it is the whole text, so
+    code, crossed out words and quotes must not read like something the sender says.
+    """
+    tag, text = element.get("tag") or "unknown", element.get("text") or ""
     if tag == "at":
         key = element.get("user_id") or ""
         return names.get(key, element.get("user_name") or key)
-    if tag == "a":
-        return _link(text, element.get("href") or "")
+    if tag == "md":
+        return _AT.sub(lambda at: names.get(at[1], at[1]), text) + "\n"        # a block of its own
     if tag == "code_block":
-        return f"\0{text}\0"                   # strip() stops here, so code keeps its indentation
-    if "text" in element:
-        return text
-    return f"[{element.get('emoji_type') or _SHOWN.get(tag, tag)}]"
+        fence = "```"
+        while fence in text:
+            fence += "`"
+        return f"{fence}{(element.get('language') or '').lower()}\n{text}\n{fence}"
+    if tag not in ("text", "a"):
+        shown = element.get("emoji_type") or _SHOWN.get(tag, tag)
+        return f"[{shown}: {text}]" if text else f"[{shown}]"
+    if tag == "a":
+        text = _link(text, element.get("href") or "")
+    styles = set(element.get("style") or ()) - _EMPHASIS
+    if styles - {"lineThrough"}:
+        text = f"`{text}`"
+    return f"~~{text}~~" if "lineThrough" in styles else text
 
 
 def _link(text: str, address: str) -> str:
-    return f"{text} ({address})" if text and address and text != address else text or address
+    """The words of a link and its address. Only a real address stands alone."""
+    return address if text in ("", address) and "://" in address else f"{text} ({address})"
 
 
 def _blocks(text: str) -> list[str]:
@@ -272,20 +293,25 @@ class Feishu:
             log.info("The reaction on message %s stays: %s", message_id, error)
 
     def listen(self, on_message: Callable[[Message], None]) -> None:
-        """Passes on every message and does not return. `on_message` has to return at once."""
+        """Passes on every message and does not return. `on_message` has to return within 3 seconds,
+        otherwise Feishu sends the message again. It does so as well when `on_message` raises."""
         import lark_oapi as lark               # takes seconds to load
 
         def receive(data) -> None:
-            # Feishu sends an event again when this raises or takes more than 3 seconds.
             message_id = None
             try:
                 message_id = data.event.message.message_id
                 event = json.loads(lark.JSON.marshal(data))
                 message = parse_event(event, bot=self.bot, tenant=self.tenant)
-                if message:
+            except Exception:                  # sent again it would be the same
+                log.exception("Message %s cannot be parsed", message_id)
+                return
+            if message:
+                try:
                     on_message(message)
-            except Exception:
-                log.exception("Message %s was not handled", message_id)
+                except Exception:
+                    log.exception("Message %s was not handled", message_id)
+                    raise                      # the SDK answers 500 then, and Feishu sends it again
 
         events = (lark.EventDispatcherHandler.builder("", "")
                   .register_p2_im_message_receive_v1(receive).build())

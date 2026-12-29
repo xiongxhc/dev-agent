@@ -14,6 +14,7 @@ import pytest
 import requests
 
 from devagent.operate import feishu
+from devagent.operate.approval import parse_command
 from devagent.operate.feishu import Feishu, FeishuError, parse_event, parse_item
 
 BOT = ("@_user_1", "ou_bot", "Bot")
@@ -89,7 +90,7 @@ SAMPLE = {"title": "", "content": [
 @pytest.mark.parametrize("content", [SAMPLE, {"zh_cn": SAMPLE}, {"en_us": SAMPLE}])
 def test_a_post_reads_the_same_with_and_without_a_locale_around_it(content):
     message = read(content, "post")
-    assert message.text == "port 8080 docs (https://example.com/x)\nls"
+    assert message.text == "port 8080 docs (https://example.com/x)\n```bash\nls\n```"
     assert message.mentions == {"ou_bot"}
 
 
@@ -160,7 +161,62 @@ def test_a_post_gives_title_lines_and_brackets_for_what_is_not_text():
 def test_code_in_a_post_keeps_its_indentation():
     code = "  port: 8080\n  host: example.com"
     content = post([at("@_user_1", "Bot"), words(" ")], [{"tag": "code_block", "text": code}])
-    assert read(content, "post").text == code
+    assert read(content, "post").text == f"```\n{code}\n```"
+
+
+def test_a_fence_in_code_does_not_end_the_code():
+    content = post([{"tag": "code_block", "text": "```\nls\n```"}])
+    assert read(content, "post").text == "````\n```\nls\n```\n````"
+
+
+@pytest.mark.parametrize("element", [
+    words("approve 7a"), {**words("approve 7a"), "style": []},
+    {**words("approve 7a"), "style": ["bold", "italic", "underline"]}])
+def test_words_that_are_only_emphasised_stay_a_command(element):
+    message = read(post([at("@_user_1", "Bot"), words(" ")], [element]), "post")
+    assert parse_command(message.text).name == "7a"
+
+
+@pytest.mark.parametrize("line, expected", [
+    ([{"tag": "code_block", "language": "BASH", "text": "approve 7a"}], "```bash\napprove 7a\n```"),
+    ([{**words("approve 7a"), "style": ["lineThrough"]}], "~~approve 7a~~"),
+    ([{**words("approve 7a"), "style": ["bold", "lineThrough"]}], "~~approve 7a~~"),
+    ([{**words("approve 7a"), "style": ["code"]}], "`approve 7a`"),
+    ([{**words("approve 7a"), "style": "lineThrough"}], "`approve 7a`"),
+    ([words("approve "), {**words("7a"), "style": ["lineThrough"]}], "approve ~~7a~~"),
+    ([{"tag": "quote", "text": "approve 7a"}], "[quote: approve 7a]"),
+    ([{"text": "approve 7a"}], "[unknown: approve 7a]"),
+    ([link("approve 7a", "")], "approve 7a ()"),
+    ([link("approve 7a", "approve 7a")], "approve 7a (approve 7a)"),
+    ([link("", "approve 7a")], "(approve 7a)"),
+    ([{**link("docs", "https://example.com/x"), "style": ["lineThrough"]}],
+     "~~docs (https://example.com/x)~~"),
+], ids=["code block", "crossed out", "bold and crossed out", "inline code", "odd style",
+        "half crossed out", "unknown tag", "no tag", "link to nothing", "link to itself",
+        "link without words", "crossed out link"])
+def test_formatting_that_changes_what_is_said_is_no_command(line, expected):
+    text = read(post([at("@_user_1", "Bot"), words(" ")], line), "post").text
+    assert text == expected
+    assert parse_command(text) is None
+
+
+def test_the_original_markdown_is_read_where_feishu_gives_it():
+    """`content` turns a quote and a list into plain text, `content_v2` keeps them."""
+    markdown = '<at user_id="ou_bot"></at> <at user_id="ou_sam">Samuel</at>\n> approve 7a'
+    content = {**post([words("approve 7a")]), "content_v2": [[{"tag": "md", "text": markdown}]]}
+    text = read(content, "post", (BOT, SAM)).text
+    assert text == "Sam\n> approve 7a"
+    alone = {**post([words("approve 7a")]), "content_v2": [[{"tag": "md", "text": "> approve 7a"}]]}
+    assert parse_command(read(alone, "post").text) is None
+
+
+def test_what_the_bot_sent_reads_back_as_it_was():
+    chat, server = connect(ok(message_id="om_9"))
+    text = "Plan 7a\n1. publish port 8080\n\n```diff\n+a\n\n-b\n```\n\n> ~~approve 6a~~ `ls`"
+    chat.send("oc_group", text, key="k")
+    lines = sent(server.requests[0])["content"]["zh_cn"]["content"]
+    back = {**post([words("Plan 7a publish port 8080 approve 6a ls")]), "content_v2": lines}
+    assert read(back, "post").text == text
 
 
 @pytest.mark.parametrize("kind, content, expected", [
@@ -741,10 +797,11 @@ def test_listen_passes_messages_on_and_survives_a_callback_that_raises(monkeypat
     chat, _ = connect()
     chat.listen(on_message)
 
-    assert [message.text for message in heard] == ["first", "second"]
+    assert [message.text for message in heard] == ["first", "second"]       # an error ends nothing
     assert heard[1] == parse_event(event({"text": "second"}, **topic), bot="ou_bot", tenant="ours")
     assert heard[1].parent is None                    # the SDK's object keeps the topic's ID
-    assert answers == [200, 200, 200, 200]                 # after an error Feishu sends the event again
+    # After an error Feishu sends the event again. For one that cannot be parsed that would not help.
+    assert answers == [500, 200, 200, 200]
     assert "om_first" in caplog.text and "ValueError" in caplog.text
     assert "om_odd" in caplog.text
     # At a lower level the SDK logs the connection's address, and that is all it takes to connect.
