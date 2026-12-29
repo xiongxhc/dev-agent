@@ -80,17 +80,20 @@ def test_a_message_reads_back_as_it_came_in(store):
     asked = message("om_1", text="approve 7a'); --", mentions=frozenset({"ou_sam", "ou_alex"}),
                     parent="om_0", private=True)
     answer = message("om_2", sender="ou_bot", created=901.5, from_bot=True)
+    changed = message("om_3", created=902.0, edited=True)
     assert store.add_message(asked) is True
     assert store.add_message(answer) is True
+    assert store.add_message(changed) is True
     assert store.message("om_1") == asked
-    assert store.recent("oc_group") == [asked, answer]
-    assert store.message("om_3") is None
+    assert store.message("om_3") == changed
+    assert store.recent("oc_group") == [asked, answer, changed]
+    assert store.message("om_4") is None
 
 
 def test_a_repeated_message_is_stored_once_and_keeps_the_first_text(store):
     store.add_message(message(text="approve 7a"))
-    assert store.add_message(message(text="approve 7b")) is False
-    assert [m.text for m in store.recent("oc_group")] == ["approve 7a"]
+    assert store.add_message(message(text="approve 7b", edited=True)) is False
+    assert [(m.text, m.edited) for m in store.recent("oc_group")] == [("approve 7a", False)]
 
 
 def test_recent_gives_the_newest_messages_oldest_first(store):

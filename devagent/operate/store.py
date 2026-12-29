@@ -23,7 +23,7 @@ _SCHEMA = """
 CREATE TABLE IF NOT EXISTS messages (
     id TEXT PRIMARY KEY, chat_id TEXT NOT NULL, sender TEXT NOT NULL, text TEXT NOT NULL,
     created REAL NOT NULL, mentions TEXT NOT NULL, parent TEXT, private INTEGER NOT NULL,
-    from_bot INTEGER NOT NULL, kind TEXT NOT NULL, reason TEXT NOT NULL
+    from_bot INTEGER NOT NULL, edited INTEGER NOT NULL, kind TEXT NOT NULL, reason TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS messages_by_time ON messages (chat_id, created);
 CREATE TABLE IF NOT EXISTS tasks (
@@ -67,7 +67,7 @@ def _check(names, allowed: tuple[str, ...], kind: str) -> None:
 def _message(row) -> Message:
     return Message(row["id"], row["chat_id"], row["sender"], row["text"], row["created"],
                    frozenset(json.loads(row["mentions"])), row["parent"], bool(row["private"]),
-                   bool(row["from_bot"]))
+                   bool(row["from_bot"]), bool(row["edited"]))
 
 
 def _task(row) -> Task:
@@ -138,10 +138,10 @@ class Store:
         the bot spoke or stayed silent, for a person who looks it up."""
         return self._run(
             "INSERT INTO messages (id, chat_id, sender, text, created, mentions, parent, private, "
-            "from_bot, kind, reason) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+            "from_bot, edited, kind, reason) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
             "ON CONFLICT (id) DO NOTHING",
             m.id, m.chat_id, m.sender, m.text, m.created, json.dumps(sorted(m.mentions)), m.parent,
-            m.private, m.from_bot, kind, reason).rowcount == 1
+            m.private, m.from_bot, m.edited, kind, reason).rowcount == 1
 
     def message(self, id: str) -> Message | None:
         return self._one(_message, "SELECT * FROM messages WHERE id = ?", id)
