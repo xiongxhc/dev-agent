@@ -161,9 +161,19 @@ def _read(shape, value, key: str):
     return found
 
 
+def _once(pairs: list[tuple[str, object]]) -> dict:
+    """An object of the file. Of two equal keys the last one would win without a word."""
+    found = {}
+    for name, value in pairs:
+        if name in found:
+            raise ConfigError(f"{name} is there twice")
+        found[name] = value
+    return found
+
+
 def load(path) -> Config:
     try:
-        raw = json.loads(Path(path).read_text(encoding="utf-8"))
+        raw = json.loads(Path(path).read_text(encoding="utf-8"), object_pairs_hook=_once)
     except (OSError, ValueError) as error:
         raise ConfigError(f"the file cannot be read: {error}") from None
     found = _read(_FILE, raw, "")

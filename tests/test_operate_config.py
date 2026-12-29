@@ -141,6 +141,22 @@ def test_a_wrong_type(error, key, value, kind):
     assert error((key, value)) == f"{key} must be {kind}"
 
 
+@pytest.mark.parametrize("part, name", [
+    ('"tenant": "tenant_1"', "tenant"),
+    ('"id": "ou_sam"', "id"),
+    ('"oc_team": "Team"', "oc_team"),
+    ('"editable": ["services/web/"]', "editable"),
+    ('"services/web/": ["tests", "lint"]', "services/web/"),
+])
+def test_a_key_that_is_there_twice(tmp_path, part, name):
+    path, text = tmp_path / "config.json", json.dumps(FULL)
+    assert text.count(part) == 1
+    path.write_text(text.replace(part, f"{part}, {part}"))
+    with pytest.raises(ConfigError) as caught:
+        load(path)
+    assert str(caught.value) == f"{name} is there twice"
+
+
 def test_the_file_is_one_object(read):
     with pytest.raises(ConfigError, match="^the file must be an object$"):
         read([FULL])
