@@ -327,9 +327,16 @@ def service(name: str) -> str:
                           capture_output=True, text=True).stdout
 
 
+class Restart:
+    name = "restart_service"
+    about = f"Restarts a service that is running. service: one of {', '.join(SERVICES)}."
+    approval, stage, limit = "unless_approver", 2, 60
+    # its methods follow here: describe, check, before, run, verify, undo
+
+
 def build(config: dict, store) -> dict:
     return {
-        "operations": [],
+        "operations": [Restart()],
         "looks": {"service": (f"Is it running? One of {', '.join(SERVICES)}", service)},
         "search_team": None,
     }
@@ -338,14 +345,15 @@ def build(config: dict, store) -> dict:
 - `looks` run without approval, so they must only read. Each is a description for the model and a
   function that gets one text from the model and returns one.
 - `operations` change something. Each is an object with the members of `Operation` in
-  `devagent/operate/operations.py`, among them when it needs approval and how it is undone. No two
+  `devagent/operate/operations.py`, among them when it needs approval and how it is undone. Its
+  `about` tells the model in one or two sentences what it does and which arguments it takes. No two
   have the same name.
 - `search_team` is a function from a question to a text, or `None`. It must only return what the
   whole team can read.
 
-The text a function gets comes from the model. Look it up in a fixed list, as above, before it
-becomes part of a command, a path or an address. What a function returns can appear in the chat, so
-it must never hold a key.
+What a function or an operation is asked for comes from the model. Look it up in a fixed list, as
+above, before it becomes part of a command, a path or an address. What either returns can appear in
+the chat, so it must never hold a key.
 
 #### Task list on the command line
 

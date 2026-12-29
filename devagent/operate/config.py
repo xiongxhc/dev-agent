@@ -210,11 +210,20 @@ class Extensions:
     search_team: Callable[[str], str] | None
 
 
+def _member(operation, member: str, key: str) -> str:
+    if not hasattr(operation, member):
+        raise ConfigError(f"{key}.{member} is missing")
+    return _text(getattr(operation, member), f"{key}.{member}")
+
+
 def _operations(value, key: str) -> list:
-    names = [operation.name for operation in _typed(list, value, key)]
-    for name in names:
-        if names.count(name) > 1:
+    names = []
+    for i, operation in enumerate(_typed(list, value, key)):
+        name = _member(operation, "name", f"{key}[{i}]")
+        _member(operation, "about", f"{key}.{name}")
+        if name in names:
             raise ConfigError(f"{key} has {name} twice")
+        names.append(name)
     return value
 
 

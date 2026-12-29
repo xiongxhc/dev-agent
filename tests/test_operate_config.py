@@ -290,6 +290,7 @@ def test_exactly_one_repository_can_be_edited(error, changes):
 PARTS = """
 class Restart:
     name = "restart_service"
+    about = "Restarts the web service."
 
 def look(argument):
     return f"looked at {argument}"
@@ -346,6 +347,12 @@ def test_the_file_can_hold_a_dataclass(extend):
     ('"search_team"', '"search_team": None, "search"', ".search is not known"),
     ("[Restart()]", "Restart()", ".operations must be a list"),
     ("[Restart()]", "[Restart(), Restart()]", ".operations has restart_service twice"),
+    ("[Restart()]", "[Restart(), look]", ".operations[1].name is missing"),
+    ('"restart_service"', "7", ".operations[0].name must be text"),
+    ('"restart_service"', '" "', ".operations[0].name is empty"),
+    ("    about", "    text", ".operations.restart_service.about is missing"),
+    ('"Restarts the web service."', "None", ".operations.restart_service.about must be text"),
+    ('"Restarts the web service."', '""', ".operations.restart_service.about is empty"),
     ('{"port": ("Open?", look)}', "[look]", ".looks must be an object"),
     ('("Open?", look)', "look", ".looks.port must be a description and a function"),
     ('("Open?", look)', "(look, look)", ".looks.port must be a description and a function"),
@@ -377,5 +384,8 @@ def test_the_examples_of_the_readme_load(tmp_path, monkeypatch):
     config = load(tmp_path / "config.json")
     assert config.raw.keys() == FULL.keys()
     assert config.limits == Limits()
-    _, look = load_extensions(tmp_path / "extensions.py", config.raw, None).looks["service"]
+    found = load_extensions(tmp_path / "extensions.py", config.raw, None)
+    assert [operation.about for operation in found.operations] == [
+        "Restarts a service that is running. service: one of web, worker."]
+    _, look = found.looks["service"]
     assert look("web; reboot") == "There is no such service. Known: web, worker"
