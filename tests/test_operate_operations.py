@@ -433,7 +433,7 @@ def test_nothing_before_a_merge_is_undone_when_the_merge_cannot_be(store, log):
     assert carry_out(plan, known, store) == Outcome(
         "stuck", "Change merge: the merged files differ\nStill open: Change merge (it is merged); "
                  "Change web (left as it is because of the merge); "
-                 "Change open (left as it is because of the merge)")
+                 "Change open (see the merge)")
     assert [line for line in log if line.startswith("undo")] == ["undo merge"]
 
 
@@ -479,18 +479,29 @@ def test_an_undo_that_cannot_be_noted_does_not_start(store, log, monkeypatch):
     known["tell"].check = lambda plan, args: fill_the_disk(store, monkeypatch)
     state, text = carry_out(plan, known, store)
     assert state == "stuck" and "unexpected OperationalError" in text
-    assert text.endswith("Nothing was undone, because it cannot be noted") and log[-1] == "before tell"
+    assert text.endswith("Nothing was undone, because it cannot be noted\nStill in place: Change web")
+    assert log[-1] == "before tell"
     monkeypatch.undo()                                       # there is room again
     del known["tell"].check
     assert carry_out(plan, known, store).state == "done"
     assert "undo web" not in log and log.count("run web") == log.count("run tell") == 1
 
 
+def test_a_failure_that_cannot_be_noted_before_anything_started(store, log, monkeypatch):
+    known = registry(Fake("web", log, check=Rejected("the file has changed")))
+    fill_the_disk(store, monkeypatch)
+    assert carry_out(make_plan(store, "web"), known, store) == Outcome(
+        "stuck", "Change web: the file has changed\nNothing was undone, because it cannot be noted\n"
+                 "Nothing had changed yet")
+
+
 def test_an_undo_that_could_not_be_noted_happens_when_there_is_room_again(store, log, monkeypatch):
     plan = make_plan(store, "web", "api")
     known = registry(Fake("web", log), Fake("api", log, verify=Failed("nothing answers")))
     known["api"].run = lambda plan, args: fill_the_disk(store, monkeypatch)
-    assert carry_out(plan, known, store).state == "stuck" and "undo api" not in log
+    state, text = carry_out(plan, known, store)
+    assert state == "stuck" and text.endswith("\nStill in place: Change api; Change web")
+    assert "undo api" not in log
     monkeypatch.undo()
     assert carry_out(plan, known, store) == Outcome(
         "undone", "Change api: nothing answers\nUndone: Change api; Change web")
@@ -1137,8 +1148,28 @@ def test_stop_after_the_merge_undoes_nothing_even_if_the_list_is_old(store, gith
     passed(github)
     github.halfway = True
     state, text = carry_out(plan, known, store, clock=clock, stopped=lambda: "merged" in github.log)
-    assert state == "stuck" and "the approved files are on the main branch" in text
-    assert "undo web" not in log
+    assert state == "stuck" and "undo web" not in log and github.pull.state == "closed"
+    assert text.endswith(
+        "Still open: Merge the pull request (has to pass: tests) (the approved files are on the main branch, "
+        "the pull request is closed now); Change web (left as it is because of the merge); "
+        'Open the pull request "Open port 8080" (has to pass: tests) (see the merge)')
+
+
+@pytest.mark.parametrize("landed, path, state", [(True, WEB, "stuck"), (False, WEB, "stuck"),
+                                                 (False, OTHER, "undone")])
+def test_a_file_that_changed_on_main_may_hide_a_merge(store, github, known, log, clock, landed, path, state):
+    plan = opened(store, github, known, clock, "web", MERGE)
+    passed(github)
+    github.fails["merge"] = LOST
+    assert carry_out(plan, known, store, clock=clock).state == "waiting"
+    if landed:
+        github.landed()
+    github.main = github.commit(github.main, **{path: "newer"})
+    clock.now += 600
+    outcome, text = carry_out(plan, known, store, clock=clock)
+    assert outcome == state and ("undo web" in log) == (state == "undone")
+    assert ("the main branch has changed, look whether it was merged" in text) == (state == "stuck")
+    assert ("Nothing was merged" in text) == (state == "undone")
 
 
 def test_no_merge_can_follow_once_the_undo_has_looked(store, github, known, log, clock):
@@ -1149,7 +1180,7 @@ def test_no_merge_can_follow_once_the_undo_has_looked(store, github, known, log,
     states = []
     github.head = lambda: (states.append(github.pull.state), github.main)[1]
     assert carry_out(plan, known, store, clock=clock, stopped=lambda: True).state == "undone"
-    assert states == ["closed"]                              # closed first, looked at main after that
+    assert set(states) == {"closed"}                         # closed first, looked at main after that
 
 
 def test_a_merge_github_refuses_undoes_the_plan(store, github, known, log, clock):

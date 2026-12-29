@@ -107,11 +107,13 @@ def _known(name, registry: dict[str, Operation]) -> Operation:
     return registry[name]
 
 
-def _line(operation: Operation, plan: Plan, args: dict) -> str:
+def _line(plan: Plan, registry: dict[str, Operation], index: int) -> str:
+    """A step as the plan message shows it."""
+    name, args = plan.operations[index]["name"], plan.operations[index]["args"]
     try:
-        return operation.describe(plan, args)
+        return registry[name].describe(plan, args)
     except Exception:       # a text is never the reason why something stays as it is
-        return operation.name
+        return name
 
 
 def _reason(error: Exception) -> str:
@@ -142,8 +144,11 @@ def carry_out(plan: Plan, registry: dict[str, Operation], store: Store, *,
                 try:
                     store.set(key, reason)
                 except Exception:
-                    return Outcome("stuck", f"{reason}\nNothing was undone, because it cannot be "
-                                            "noted")
+                    kept = [_line(plan, registry, index) for index in store.steps(plan.name)]
+                    return Outcome("stuck", "\n".join([
+                        reason, "Nothing was undone, because it cannot be noted",
+                        f"Still in place: {'; '.join(reversed(kept))}" if kept
+                        else "Nothing had changed yet"]))
         return _undo(plan, registry, store, reason)
 
 
@@ -154,7 +159,7 @@ def _go_on(plan: Plan, registry, store: Store, clock, stopped) -> Outcome:
 
     lines = []
     for index, (operation, args) in enumerate(_operations(plan, registry)):
-        line, step = _line(operation, plan, args), store.steps(plan.name).get(index)
+        line, step = _line(plan, registry, index), store.steps(plan.name).get(index)
         if step is None or step.state != "done":
             try:
                 if step is None:
@@ -193,13 +198,13 @@ def _undo(plan: Plan, registry, store: Store, reason: str) -> Outcome:
     undone, still_open, merged, not_merged = [], [], False, False
     for index, step in sorted(steps.items(), reverse=True):
         name, args = plan.operations[index]["name"], plan.operations[index]["args"]
-        line = name
+        line = _line(plan, registry, index)
         try:
             operation = _known(name, registry)
-            line = _line(operation, plan, args)
             if step.state != "undone":
-                if merged:
-                    raise Failed("left as it is because of the merge")
+                if merged:      # its undo may have closed the pull request already
+                    raise Failed("see the merge" if operation.stage == 1
+                                 else "left as it is because of the merge")
                 operation.undo(plan, args, step.before)
                 store.undo_step(plan.name, index, reason)
             if name in merges:
@@ -464,8 +469,12 @@ class MergePullRequest(_PullRequest):
 
     def undo(self, plan: Plan, args: dict, before: dict) -> None:
         self.github.close(self._branch(plan))       # first, so that no merge can follow
+        closed = "the pull request is closed now"
         if self._landed(plan):
-            raise Failed("the approved files are on the main branch")
+            raise Failed(f"the approved files are on the main branch, {closed}")
+        # Somebody can have written over what was merged, then only the change itself shows.
+        if self.github.differs(plan.base, self.github.head(), plan.files):
+            raise Failed(f"the main branch has changed, look whether it was merged, {closed}")
 
     def _landed(self, plan: Plan) -> bool:
         """GitHub can answer a merge with an error, carry it out and leave the pull request open.
