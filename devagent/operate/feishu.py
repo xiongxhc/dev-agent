@@ -76,7 +76,8 @@ def parse_item(item: dict, *, bot: str, tenant: str) -> Message | None:
     names = {"@_all": "@everyone", "all": "@everyone"}
     for mention in mentions:
         key, name = mention.get("key"), mention.get("name")
-        shown = "" if mention.get("id") == bot else f"@{name}" if name else key
+        # The bot's own mention goes, but the words around it do not grow together.
+        shown = " " if mention.get("id") == bot else f"@{name}" if name else key
         names[key] = names[mention.get("id")] = shown      # Markdown mentions by ID, all else by key
     parent = item.get("parent_id") or None
     # In a topic the first message is the parent of all others, quoted or not.
@@ -157,7 +158,7 @@ def _element(element: dict, names: dict[str, str]) -> str:
         return f"[{shown}: {text}]" if text else f"[{shown}]"
     if tag == "a":
         text = _link(text, element.get("href") or "")
-    styles = set(element.get("style") or ()) - _EMPHASIS
+    styles = set(element.get("style") or ()) - _EMPHASIS if text.strip() else set()
     if styles - {"lineThrough"}:
         text = f"`{text}`"
     return f"~~{text}~~" if "lineThrough" in styles else text

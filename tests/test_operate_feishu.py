@@ -216,6 +216,26 @@ def test_someone_named_like_a_command_gives_none(name):
         assert parse_command(text) is None
 
 
+@pytest.mark.parametrize("before, after", [("approve 7", "a"), ("不", "同意 7a")])
+def test_the_mention_of_the_bot_does_not_join_the_words_around_it(before, after):
+    line = [words(before), at("@_user_1", "Bot"), words(after)]
+    markdown = {**post(line), "content_v2": [
+        [{"tag": "md", "text": f'{before}<at user_id="ou_bot"></at>{after}'}]]}
+    for content, kind in (({"text": f"{before}@_user_1{after}"}, "text"), (post(line), "post"),
+                          (markdown, "post")):
+        text = read(content, kind).text
+        assert text == f"{before} {after}"
+        assert parse_command(text) is None
+
+
+@pytest.mark.parametrize("style", ["lineThrough", "code"])
+def test_a_blank_with_a_style_changes_nothing(style):
+    blank = {**words(" "), "style": [style]}
+    text = read(post([words("approve"), blank, words("7a"), blank]), "post").text
+    assert text == "approve 7a"
+    assert parse_command(text).name == "7a"
+
+
 def test_a_title_is_no_command():
     text = read(post([], title="approve 7a"), "post").text
     assert text == "# approve 7a"
