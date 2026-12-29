@@ -74,12 +74,12 @@ def parse_item(item: dict, *, bot: str, tenant: str) -> Message | None:
     # In a topic the first message is the parent of all others, quoted or not.
     if item.get("thread_id") and parent == item.get("root_id"):
         parent = None
-    created, changed = int(item.get("create_time") or 0), int(item.get("update_time") or 0)
+    created, changed = int(item["create_time"]), int(item.get("update_time") or 0)
     return Message(
         id=item["message_id"],
         chat_id=item["chat_id"],
         sender=sender.get("id") or "",
-        text=_text(item["msg_type"], (item.get("body") or {}).get("content"), names),
+        text=_whole(_text(item["msg_type"], (item.get("body") or {}).get("content"), names)),
         created=created / 1000,
         mentions=frozenset(mention["id"] for mention in mentions if mention.get("id")),
         parent=parent,
@@ -87,6 +87,11 @@ def parse_item(item: dict, *, bot: str, tenant: str) -> Message | None:
         from_bot=sender.get("sender_type") != "user",
         edited=bool(item.get("updated")) and changed - created >= _EDITED_AFTER_MS,
     )
+
+
+def _whole(text: str) -> str:
+    """The text with a mark in place of half an emoji, which cannot be stored or sent."""
+    return re.sub(r"[\ud800-\udfff]", "\ufffd", text)
 
 
 def _text(kind: str, content: str | None, names: dict[str, str]) -> str:
@@ -238,7 +243,8 @@ class Feishu:
             try:
                 people = self._pages(f"/im/v1/chats/{_id(chat_id)}/members",
                                      member_id_type="open_id", page_size=100)
-                names = {person["member_id"]: person["name"] for person in people if person.get("name")}
+                names = {person["member_id"]: _whole(person["name"])
+                         for person in people if person.get("name")}
             except (FeishuError, *_ODD) as error:
                 log.warning("The names in chat %s cannot be read: %r", chat_id, error)
                 return {}

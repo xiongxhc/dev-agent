@@ -135,6 +135,14 @@ def test_a_mention_may_touch_the_text_after_it():
     assert read({"text": "@_user_2昨天做了什么？"}, "text", (SAM,)).text == "Sam昨天做了什么？"
 
 
+def test_half_an_emoji_is_replaced_because_it_cannot_be_stored():
+    sam = ("@_user_2", "ou_sam", "Sam \ude00")
+    assert read({"text": "hi \ud83d"}).text == "hi \ufffd"
+    assert read({"text": "@_user_2 \U0001f600"}, "text", (sam,)).text == "Sam \ufffd \U0001f600"
+    chat, _ = connect(ok(items=[{"member_id": "ou_sam", "name": "Sam \ud83d"}]))
+    assert chat.names("oc_group") == {"ou_sam": "Sam \ufffd"}
+
+
 def test_a_mention_of_everyone_is_not_a_person():
     message = read({"text": "@_all port 8080"}, "text", (("@_all", "", "All"),))
     assert (message.text, message.mentions) == ("All port 8080", frozenset())
@@ -585,7 +593,7 @@ def test_since_does_not_read_for_ever(caplog):
     assert "100 pages" in caplog.text
 
 
-# Important 1: answers of a shape that Feishu does not document
+# Answers of a shape that Feishu does not document
 
 def without(name):
     listed = item({"text": "quiet words"}, message_id="om_bad")
@@ -621,17 +629,15 @@ def test_since_raises_feishu_error_for_an_odd_answer(answer):
 
 
 @pytest.mark.parametrize("bad", [
-    without("chat_id"), without("msg_type"),
+    without("chat_id"), without("msg_type"), without("create_time"),
     item({"text": "quiet words"}, message_id="om_bad", create_time="soon")],
-    ids=["without chat_id", "without msg_type", "odd time"])
+    ids=["without chat_id", "without msg_type", "without create_time", "odd time"])
 def test_since_logs_and_skips_an_item_it_cannot_parse(bad, caplog):
     good = [item({"text": name}, message_id=name) for name in ("a", "b")]
     chat, _ = connect(ok(items=[good[0], bad, None, good[1]]))
     assert [message.id for message in chat.since("oc_group", 0)] == ["a", "b"]
     assert "om_bad" in caplog.text and "words" not in caplog.text
 
-
-# Minor 5
 
 @pytest.mark.parametrize("value", ["", ".", ".."])
 def test_an_id_that_would_lead_to_another_path_is_refused(value):
