@@ -25,6 +25,8 @@ _TOKEN_EXPIRED = 99991663
 _GONE = {230011, 230019, 230050, 230110, 230111}
 # Feishu's own processing updates many messages within two seconds. A later change is a person's.
 _EDITED_AFTER_MS = 2000
+# What reading an answer or a message of an undocumented shape can raise.
+_ODD = (AttributeError, KeyError, TypeError, ValueError)
 _SHOWN = {"interactive": "card", "merge_forward": "forwarded chat", "img": "image"}
 # How Feishu writes a link in a text message.
 _LINK = re.compile(r"\[([^\[\]]+)\]\(((?:https?://|mailto:)[^\s()]+)\)")
@@ -102,7 +104,7 @@ def _text(kind: str, content: str | None, names: dict[str, str]) -> str:
         if kind == "post":
             return _post_text(content, names)
         detail = content.get("file_name") or content.get("title")
-    except (AttributeError, KeyError, TypeError, ValueError):
+    except _ODD:
         pass
     kind = _SHOWN.get(kind, kind)
     return f"[{kind}: {detail}]" if detail else f"[{kind}]"
@@ -145,8 +147,18 @@ def _blocks(text: str) -> list[str]:
 
 
 def _id(value: str) -> str:
-    """An ID as one part of a path, whatever is in it."""
+    """An ID as one part of a path. One that would lead to another path is refused."""
+    if value in ("", ".", ".."):
+        raise FeishuError(f"{value!r} is not an ID")
     return quote(value, safe="")
+
+
+def _page(answer: dict) -> tuple[list[dict], str | None]:
+    """The items on one page of a list, and the token of the next page if there is one."""
+    data = answer["data"]
+    if data.get("has_more") and not data.get("page_token"):
+        raise KeyError("page_token")           # without it the same page would come again
+    return data.get("items") or [], data["page_token"] if data.get("has_more") else None
 
 
 class Feishu:
@@ -194,36 +206,41 @@ class Feishu:
     def message(self, message_id: str) -> Message | None:
         """One message, for example a quoted one. None when it is deleted or not readable."""
         try:
-            items = self._call("GET", f"/im/v1/messages/{_id(message_id)}",
-                               lambda answer: answer["data"]["items"])
+            # A forwarded chat comes together with the messages in it.
+            found = self._call("GET", f"/im/v1/messages/{_id(message_id)}", lambda answer: [
+                item for item in answer["data"]["items"] if item.get("message_id") == message_id])
         except FeishuError as error:
             log.warning("Message %s cannot be read: %s", message_id, error)
             return None
-        # A forwarded chat comes together with the messages in it.
-        item = next((item for item in items if item["message_id"] == message_id), None)
-        return item and parse_item(item, bot=self.bot, tenant=self.tenant)
+        return self._read(found[0]) if found else None
 
     def since(self, chat_id: str, after: float) -> list[Message]:
         """What was said in a chat after this time, oldest first, at most 500 messages.
 
-        When there are more, ask again from the last one.
+        When there are more, that is logged. Ask again from the last one.
         Replies inside a topic are missing, Feishu lists only the message that started it.
         """
-        items = self._pages("/im/v1/messages", 10, container_id_type="chat", container_id=chat_id,
-                            start_time=int(after), sort_type="ByCreateTimeAsc", page_size=50)
-        messages = [parse_item(item, bot=self.bot, tenant=self.tenant) for item in items]
-        return [message for message in messages if message and message.created > after]
+        messages: list[Message] = []
+        for item in self._pages("/im/v1/messages", container_id_type="chat", container_id=chat_id,
+                                start_time=int(after), sort_type="ByCreateTimeAsc", page_size=50):
+            message = self._read(item)
+            if message and message.created > after:
+                if len(messages) == 500:
+                    log.warning("Chat %s has more than 500 new messages", chat_id)
+                    break
+                messages.append(message)
+        return messages
 
     def names(self, chat_id: str) -> dict[str, str]:
         """Account ID -> shown name, kept for ten minutes. Empty when they are not readable."""
         until, names = self._names.get(chat_id, (0.0, {}))
         if time.monotonic() >= until:
             try:
-                people = self._pages(f"/im/v1/chats/{_id(chat_id)}/members", 100,
+                people = self._pages(f"/im/v1/chats/{_id(chat_id)}/members",
                                      member_id_type="open_id", page_size=100)
                 names = {person["member_id"]: person["name"] for person in people if person.get("name")}
-            except FeishuError as error:
-                log.warning("The names in chat %s cannot be read: %s", chat_id, error)
+            except (FeishuError, *_ODD) as error:
+                log.warning("The names in chat %s cannot be read: %r", chat_id, error)
                 return {}
             self._names[chat_id] = (time.monotonic() + 600, names)
         return dict(names)
@@ -254,14 +271,15 @@ class Feishu:
 
         def receive(data) -> None:
             # Feishu sends an event again when this raises or takes more than 3 seconds.
-            message = None
+            message_id = None
             try:
+                message_id = data.event.message.message_id
                 event = json.loads(lark.JSON.marshal(data))
                 message = parse_event(event, bot=self.bot, tenant=self.tenant)
                 if message:
                     on_message(message)
             except Exception:
-                log.exception("Message %s was not handled", message and message.id)
+                log.exception("Message %s was not handled", message_id)
 
         events = (lark.EventDispatcherHandler.builder("", "")
                   .register_p2_im_message_receive_v1(receive).build())
@@ -285,14 +303,24 @@ class Feishu:
         return self._call("POST", "/im/v1/messages", sent, params={"receive_id_type": "chat_id"},
                           json={"receive_id": chat_id, **body})
 
-    def _pages(self, path: str, limit: int, **params) -> Iterator[dict]:
-        """The items of a list, from at most `limit` pages."""
-        for _ in range(limit):
-            data = self._call("GET", path, lambda answer: answer["data"], params=params)
-            yield from data.get("items") or []
-            if not data.get("has_more"):
+    def _read(self, item: dict) -> Message | None:
+        """A listed message. One that cannot be parsed is logged and left out."""
+        try:
+            return parse_item(item, bot=self.bot, tenant=self.tenant)
+        except Exception as error:
+            message_id = item.get("message_id") if isinstance(item, dict) else None
+            log.warning("Message %s cannot be parsed (%s)", message_id, type(error).__name__)
+            return None
+
+    def _pages(self, path: str, **params) -> Iterator[dict]:
+        """The items of a list, page by page."""
+        for _ in range(100):                   # an end, in case Feishu never names a last page
+            items, token = self._call("GET", path, _page, params=params)
+            yield from items
+            if not token:
                 return
-            params = {**params, "page_token": data.get("page_token")}
+            params = {**params, "page_token": token}
+        log.warning("%s %s has more than 100 pages", path, params.get("container_id", ""))
 
     def _call(self, method: str, path: str, pick: Callable, **kwargs):
         """A request with the app's token. A token that Feishu no longer takes is renewed once."""
@@ -330,7 +358,9 @@ class Feishu:
             code = int(answer["code"])
             if code == 0:
                 return pick(answer)
-        except (OSError, ValueError, KeyError, TypeError) as error:   # OSError: all errors of requests
-            raise FeishuError(f"Feishu gave no usable answer to {method} {path} "
-                              f"({type(error).__name__})") from None
-        raise FeishuError(f"Feishu refused {method} {path} with code {code}", code)
+            failure = f"Feishu refused {method} {path} with code {code}"
+        except (OSError, *_ODD) as error:      # OSError: all errors of requests
+            code = None
+            failure = f"Feishu gave no usable answer to {method} {path} ({type(error).__name__})"
+        # Not raised above: there the error would keep the exception, with the request and the answer.
+        raise FeishuError(failure, code)

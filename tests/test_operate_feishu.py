@@ -236,6 +236,8 @@ def test_messages_of_bots_are_marked():
     listed = item({"text": "done"}, sender={"id": "cli_app", "sender_type": "app"})
     assert parse_event(said, bot="ou_bot", tenant="ours").from_bot
     assert parse_item(listed, bot="ou_bot", tenant="ours").from_bot
+    nobody = item({"text": "done"}, sender={"id": None})
+    assert parse_item(nobody, bot="ou_bot", tenant="ours").sender == ""
 
 
 @pytest.mark.parametrize("tenant", ["theirs", "", None])
@@ -439,6 +441,7 @@ def test_an_error_never_contains_the_token_or_the_answer(failure):
     with pytest.raises(FeishuError) as caught:
         chat.send("oc_group", "hi", key="k")
     assert "secret" not in "".join(traceback.format_exception(caught.value)) + repr(caught.value)
+    assert caught.value.__context__ is None           # it would hold the request and the answer
 
 
 @pytest.mark.parametrize("failure", [
@@ -449,6 +452,7 @@ def test_a_failed_login_never_shows_the_secret(failure):
     with pytest.raises(FeishuError) as caught:
         chat.verify()
     assert "app-secret" not in "".join(traceback.format_exception(caught.value)) + repr(caught.value)
+    assert caught.value.__context__ is None
     assert server.requests == []
 
 
@@ -518,10 +522,10 @@ def test_a_login_stored_on_the_machine_does_not_replace_the_token(monkeypatch, t
 
 def test_message_reads_a_quoted_message():
     inner = item({"text": "inside"}, message_id="om_2", upper_message_id="om_1")
-    chat, server = connect(ok(items=[item({"text": "@_user_1 port 8080"})]),
+    chat, server = connect(ok(items=[item({"text": "@_user_1 port 8080"}, message_id="om/1")]),
                            ok(items=[inner, item({"content": "x"}, "merge_forward")]))
-    assert chat.message("om_1").text == "port 8080"
-    assert target(server.requests[0]) == ("GET", "/im/v1/messages/om_1", {})
+    assert chat.message("om/1").text == "port 8080"
+    assert target(server.requests[0]) == ("GET", "/im/v1/messages/om%2F1", {})
     assert chat.message("om_1").text == "[forwarded chat]"
 
 
@@ -555,11 +559,91 @@ def test_since_follows_the_pages_and_leaves_out_what_is_not_newer():
     assert target(second) == ("GET", "/im/v1/messages", {**query, "page_token": "p2"})
 
 
-def test_since_stops_at_500_messages():
-    page = ok(has_more=True, page_token="next", items=[item({"text": "hi"})] * 50)
-    chat, server = connect(*[page] * 11)
+def page(content, count=50, more=True, **fields):
+    return ok(has_more=more, page_token="next", items=[item({"text": content}, **fields)] * count)
+
+
+def test_since_stops_at_500_messages_and_says_when_there_are_more(caplog):
+    chat, _ = connect(*[page("hi")] * 9, page("hi", more=False))
     assert len(chat.since("oc_group", 0)) == 500
-    assert len(server.requests) == 10
+    assert caplog.text == ""
+    chat, _ = connect(*[page("hi")] * 11)
+    assert len(chat.since("oc_group", 0)) == 500
+    assert "oc_group" in caplog.text and "500" in caplog.text
+
+
+def test_since_finds_a_message_behind_500_that_are_not_ours():
+    theirs = page("hi", sender={"tenant_key": "theirs"})
+    chat, _ = connect(*[theirs] * 10, page("approve 7a", 1, more=False))
+    assert [message.text for message in chat.since("oc_group", 0)] == ["approve 7a"]
+
+
+def test_since_does_not_read_for_ever(caplog):
+    chat, server = connect(*[page("hi", 0)] * 101)
+    assert chat.since("oc_group", 0) == []
+    assert len(server.requests) == 100
+    assert "100 pages" in caplog.text
+
+
+# Important 1: answers of a shape that Feishu does not document
+
+def without(name):
+    listed = item({"text": "quiet words"}, message_id="om_bad")
+    del listed[name]
+    return listed
+
+
+@pytest.mark.parametrize("answer", [ok(items=None), ok(items=[without("chat_id")])],
+                         ids=["no items", "item without chat_id"])
+def test_message_takes_an_odd_answer_as_not_readable(answer, caplog):
+    chat, _ = connect(answer)
+    assert chat.message("om_bad") is None
+    assert "om_bad" in caplog.text and "words" not in caplog.text
+
+
+@pytest.mark.parametrize("answer", [{"code": 0, "data": None}, ok(items=[{"name": "Sam"}])],
+                         ids=["no data", "member without member_id"])
+def test_names_takes_an_odd_answer_as_not_readable(answer, caplog):
+    chat, _ = connect(answer)
+    assert chat.names("oc_group") == {}
+    assert "oc_group" in caplog.text
+
+
+@pytest.mark.parametrize("answer", [
+    {"code": 0, "data": None}, ok(has_more=True, items=[item({"text": "hi"})]),
+    ok(has_more=True, page_token="", items=[item({"text": "hi"})])],
+    ids=["no data", "more without page_token", "more with an empty page_token"])
+def test_since_raises_feishu_error_for_an_odd_answer(answer):
+    chat, server = connect(answer)
+    with pytest.raises(FeishuError):
+        chat.since("oc_group", 0)
+    assert len(server.requests) == 1
+
+
+@pytest.mark.parametrize("bad", [
+    without("chat_id"), without("msg_type"),
+    item({"text": "quiet words"}, message_id="om_bad", create_time="soon")],
+    ids=["without chat_id", "without msg_type", "odd time"])
+def test_since_logs_and_skips_an_item_it_cannot_parse(bad, caplog):
+    good = [item({"text": name}, message_id=name) for name in ("a", "b")]
+    chat, _ = connect(ok(items=[good[0], bad, None, good[1]]))
+    assert [message.id for message in chat.since("oc_group", 0)] == ["a", "b"]
+    assert "om_bad" in caplog.text and "words" not in caplog.text
+
+
+# Minor 5
+
+@pytest.mark.parametrize("value", ["", ".", ".."])
+def test_an_id_that_would_lead_to_another_path_is_refused(value):
+    chat, server = connect()
+    assert chat.message(value) is None
+    assert chat.names(value) == {}
+    assert chat.react(value) is None
+    assert chat.unreact("om_1", value) is None
+    if value:                                         # an empty one means: quote nothing
+        with pytest.raises(FeishuError):
+            chat.send("oc_group", "hi", key="k", reply_to=value)
+    assert server.requests == []
 
 
 def test_since_without_messages_and_since_that_is_refused():
@@ -575,16 +659,16 @@ def test_names_are_read_from_all_pages_and_kept_ten_minutes(monkeypatch):
     alex, sam = ({"member_id": f"ou_{name.lower()}", "name": name} for name in ("Alex", "Sam"))
     chat, server = connect(ok(has_more=True, page_token="p2", items=[alex]),
                            ok(has_more=False, items=[sam]), ok(has_more=False, items=[sam]))
-    names = chat.names("oc_group")
+    names = chat.names("oc/1")
     assert names == {"ou_alex": "Alex", "ou_sam": "Sam"}
     query = {"member_id_type": "open_id", "page_size": "100"}
-    assert target(server.requests[0]) == ("GET", "/im/v1/chats/oc_group/members", query)
+    assert target(server.requests[0]) == ("GET", "/im/v1/chats/oc%2F1/members", query)
     assert target(server.requests[1])[2] == {**query, "page_token": "p2"}
     names.clear()
     now[0] += 599
-    assert chat.names("oc_group") == {"ou_alex": "Alex", "ou_sam": "Sam"}
+    assert chat.names("oc/1") == {"ou_alex": "Alex", "ou_sam": "Sam"}
     now[0] += 2
-    assert chat.names("oc_group") == {"ou_sam": "Sam"}
+    assert chat.names("oc/1") == {"ou_sam": "Sam"}
 
 
 def test_names_that_cannot_be_read_are_empty_and_asked_for_again(caplog):
@@ -636,6 +720,7 @@ def test_listen_passes_messages_on_and_survives_a_callback_that_raises(monkeypat
         def start(self):
             for said in (event({"text": "@_user_1 first"}, message_id="om_first"),
                          event({"text": "theirs"}, sender={"tenant_key": "theirs"}),
+                         event({"text": "odd"}, message_id="om_odd", message_type=None),
                          event({"text": "second"}, **topic)):
                 request = RawRequest()
                 request.body = json.dumps(said).encode()
@@ -653,8 +738,9 @@ def test_listen_passes_messages_on_and_survives_a_callback_that_raises(monkeypat
     assert [message.text for message in heard] == ["first", "second"]
     assert heard[1] == parse_event(event({"text": "second"}, **topic), bot="ou_bot", tenant="ours")
     assert heard[1].parent is None                    # the SDK's object keeps the topic's ID
-    assert answers == [200, 200, 200]                 # after an error Feishu sends the event again
+    assert answers == [200, 200, 200, 200]                 # after an error Feishu sends the event again
     assert "om_first" in caplog.text and "ValueError" in caplog.text
+    assert "om_odd" in caplog.text
     # At a lower level the SDK logs the connection's address, and that is all it takes to connect.
     assert started == [("cli_app", "app-secret", lark_oapi.LogLevel.ERROR)]
 
