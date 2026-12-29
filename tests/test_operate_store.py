@@ -1,0 +1,512 @@
+"""What the chat service remembers, always in a real SQLite file."""
+
+import signal
+import sqlite3
+import subprocess
+import sys
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+
+import pytest
+
+from devagent.operate.records import (STATES, Message, Plan, Session, Step, Task, Wait,
+                                      plan_digest)
+from devagent.operate.store import Store
+from devagent.operate.tasklist import parse_filter
+
+
+class Clock:
+    now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+class SlowClock:
+    """Once `slow` is set it holds up a change in the middle, so that someone else can come in."""
+
+    def __init__(self, error: Exception | None = None):
+        self.slow, self.inside, self.error = threading.Event(), threading.Event(), error
+
+    def __call__(self) -> float:
+        if self.slow.is_set():
+            self.inside.set()
+            time.sleep(0.1)
+            if self.error:
+                raise self.error
+        return 1000.0
+
+
+@pytest.fixture
+def clock():
+    return Clock()
+
+
+@pytest.fixture
+def path(tmp_path):
+    return tmp_path / "operate.db"
+
+
+@pytest.fixture
+def store(path, clock):
+    with closing(Store(path, clock)) as opened:
+        yield opened
+
+
+def message(id="om_1", **fields):
+    return Message(**{"id": id, "chat_id": "oc_group", "sender": "ou_alex", "text": "hello",
+                      "created": 900.0, **fields})
+
+
+def add(store, what="Publish port 8080", **fields):
+    return store.add_task(what, **{"who": "Helper", "asked_by": "ou_alex", "chat_id": "oc_group",
+                                   "message_id": "om_1", "by": "ou_alex", **fields})
+
+
+def propose(store, task=1, **fields):
+    return store.add_plan(task, **{"asked_by": "ou_alex", "operations": [], "files": {},
+                                   "base": "c0", **fields})
+
+
+def numbers(tasks):
+    return [task.number for task in tasks]
+
+
+# messages
+
+def test_a_message_reads_back_as_it_came_in(store):
+    asked = message("om_1", text="approve 7a'); --", mentions=frozenset({"ou_sam", "ou_alex"}),
+                    parent="om_0", private=True)
+    answer = message("om_2", sender="ou_bot", created=901.5, from_bot=True)
+    assert store.add_message(asked) is True
+    assert store.add_message(answer) is True
+    assert store.message("om_1") == asked
+    assert store.recent("oc_group") == [asked, answer]
+    assert store.message("om_3") is None
+
+
+def test_a_repeated_message_is_stored_once_and_keeps_the_first_text(store):
+    store.add_message(message(text="approve 7a"))
+    assert store.add_message(message(text="approve 7b")) is False
+    assert [m.text for m in store.recent("oc_group")] == ["approve 7a"]
+
+
+def test_recent_gives_the_newest_messages_oldest_first(store):
+    for id, created in [("om_3", 3.0), ("om_1", 1.0), ("om_2", 2.0), ("om_5", 4.0), ("om_4", 4.0)]:
+        store.add_message(message(id, created=created))
+    store.add_message(message("om_6", chat_id="oc_other", created=6.0))
+
+    def ids(**arguments):
+        return [m.id for m in store.recent("oc_group", **arguments)]
+
+    assert ids() == ["om_1", "om_2", "om_3", "om_5", "om_4"]      # same time: as they came in
+    assert ids(limit=2) == ["om_5", "om_4"]
+    assert ids(after=3.0) == ["om_5", "om_4"]
+    assert store.last_time("oc_group") == 4.0
+    assert store.last_time("oc_empty") == 0.0
+
+
+def test_prune_removes_old_messages_and_no_task(store):
+    add(store)                                                      # at 1000.0, older than both
+    store.add_message(message("om_1", created=1999.0))
+    store.add_message(message("om_2", created=2000.0))
+    assert store.prune(2000.0) == 1
+    assert store.message("om_1") is None
+    assert store.message("om_2") is not None
+    assert numbers(store.tasks(private=False)) == [1]
+
+
+def test_why_the_bot_spoke_or_stayed_silent_can_be_looked_up(store, path):
+    store.add_message(message(), kind="ignore", reason="it mentions someone else")
+    with closing(sqlite3.connect(path)) as db:
+        assert db.execute("SELECT id, kind, reason FROM messages").fetchall() == [
+            ("om_1", "ignore", "it mentions someone else")]
+
+
+# tasks
+
+def test_a_task_reads_back_as_it_was_added(store):
+    task = store.add_task("Publish port 8080", who="Helper", asked_by="ou_alex", chat_id="oc_group",
+                          message_id="om_1", by="ou_sam", topic="Voice calls", state="waiting",
+                          next="backend address from Sam", private=True)
+    assert task == Task(1, "Publish port 8080", "Voice calls", "Helper", "waiting",
+                        "backend address from Sam", "oc_group", "om_1", True, "ou_alex", 1000.0)
+    assert store.task(1) == task
+    assert store.task(1).private is True
+    assert store.task(2) is None
+    assert store.task(10 ** 20) is None                             # a number from the chat
+
+
+def test_a_task_number_is_never_used_again(store, path):
+    add(store)
+    store.change_task(1, by="ou_alex", state="dropped")
+    assert add(store).number == 2
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("DELETE FROM tasks WHERE number = 2")            # by hand, its plans stay
+    assert add(store).number == 3
+
+
+def test_private_tasks_are_left_out_unless_asked_for(store):
+    add(store, "Publish port 8080")
+    add(store, "Move the port", private=True)
+    assert numbers(store.tasks(private=False)) == [1]
+    assert numbers(store.tasks(private=True)) == [1, 2]
+    assert numbers(store.tasks(private=False, state="planned")) == [1]
+    assert numbers(store.tasks(private=False, word="port")) == [1]
+    assert numbers(store.tasks(private=True, word="port")) == [1, 2]
+
+
+def test_tasks_are_the_open_ones_unless_a_state_is_given(store):
+    for state in STATES:
+        add(store, state=state)
+    assert [task.state for task in store.tasks(private=False)] == [
+        "planned", "working", "needs approval", "waiting"]
+    assert [task.state for task in store.tasks(private=False, state="done")] == ["done"]
+
+
+@pytest.mark.parametrize("text, found", [
+    ("tasks", [1, 2, 3]),
+    ("tasks ALEX", [1]),                                            # who, not who asked
+    ("tasks café screens", [2]),
+    ("tasks 8080", [3]),
+    ("tasks waiting", [3]),
+    ("tasks por_", []),                                             # no wildcards
+])
+def test_the_list_can_be_narrowed_with_a_message(store, text, found):
+    add(store, "Test settings", who="Alex")
+    add(store, "Test settings", topic="CAFÉ screens")
+    add(store, "Publish port 8080", state="waiting")
+    assert numbers(store.tasks(private=False, **parse_filter(text))) == found
+
+
+def test_every_change_keeps_who_made_it_and_when(store, clock):
+    add(store, by="ou_alex")
+    clock.now = 1010.0
+    changed = store.change_task(1, by="ou_sam", state="waiting", next="backend address from Sam")
+    assert (changed.state, changed.next, changed.updated) == (
+        "waiting", "backend address from Sam", 1010.0)
+    assert store.task(1) == changed
+    clock.now = 1020.0
+    store.change_task(1, by="Another session", what="Publish port 8080 again")
+    assert store.history(1) == [
+        (1000.0, "ou_alex", "added"),
+        (1010.0, "ou_sam", "state: 'planned' -> 'waiting', next: '' -> 'backend address from Sam'"),
+        (1020.0, "Another session", "what: 'Publish port 8080' -> 'Publish port 8080 again'"),
+    ]
+
+
+def test_a_change_to_the_same_values_is_no_change(store, clock):
+    before = add(store)
+    clock.now = 1010.0
+    assert store.change_task(1, by="ou_sam", what="Publish port 8080", state="planned") == before
+    assert len(store.history(1)) == 1
+
+
+@pytest.mark.parametrize("number, fields", [
+    (1, {"next": "x", "state": "finished"}),
+    (1, {"next": "x", "asked_by": "ou_sam"}),
+    (1, {"next": "x", "private": True}),
+    (1, {"state = 'done' --": "x"}),
+    (2, {"state": "done"}),
+    (10 ** 20, {"state": "done"}),
+])
+def test_a_change_with_an_unknown_field_state_or_number_is_refused(store, number, fields):
+    before = add(store)
+    with pytest.raises(ValueError):
+        store.change_task(number, by="ou_alex", **fields)
+    assert store.task(1) == before
+    assert len(store.history(1)) == 1
+
+
+def test_a_task_with_an_unknown_state_is_not_added(store):
+    with pytest.raises(ValueError):
+        add(store, state="finished")
+    assert store.task(1) is None
+
+
+# waits
+
+def test_waits_names_the_open_waits_of_a_chat_by_person(store, clock):
+    store.add_wait(2, "ou_sam", "oc_group", "a test", 2000.0)
+    store.add_wait(1, "ou_sam", "oc_group", "the backend address", 2000.0)
+    store.add_wait(3, "ou_alex", "oc_group", "a decision", 3000.0)
+    store.add_wait(4, "ou_sam", "oc_other", "a date", 3000.0)
+    clock.now = 2000.0
+    assert store.waits("oc_group") == {"ou_sam": (1, 2), "ou_alex": (3,)}
+    clock.now = 2000.5
+    assert store.waits("oc_group") == {"ou_alex": (3,)}
+
+
+def test_only_the_first_answer_to_a_wait_counts(store):
+    store.add_wait(1, "ou_sam", "oc_group", "the backend address", 2000.0)
+    assert store.wait(1) == Wait(1, "ou_sam", "oc_group", "the backend address", 2000.0)
+    assert store.answer_wait(1, "om_5") is True
+    assert store.answer_wait(1, "om_6") is False
+    assert store.wait(1) == Wait(1, "ou_sam", "oc_group", "the backend address", 2000.0, "om_5")
+    assert store.waits("oc_group") == {}
+
+
+def test_without_a_wait_there_is_nothing_to_answer(store):
+    assert store.wait(1) is None
+    assert store.answer_wait(1, "om_5") is False
+
+
+def test_a_new_wait_replaces_the_one_before(store):
+    store.add_wait(1, "ou_sam", "oc_group", "the backend address", 2000.0)
+    store.answer_wait(1, "om_5")
+    store.add_wait(1, "ou_alex", "oc_group", "a decision", 3000.0)
+    assert store.wait(1) == Wait(1, "ou_alex", "oc_group", "a decision", 3000.0)
+    assert store.waits("oc_group") == {"ou_alex": (1,)}
+
+
+@pytest.mark.parametrize("state", ["done", "dropped"])
+def test_a_closed_task_waits_for_nobody(store, state):
+    add(store)
+    store.add_wait(1, "ou_sam", "oc_group", "the backend address", 2000.0)
+    assert store.waits("oc_group") == {"ou_sam": (1,)}
+    store.change_task(1, by="ou_alex", state=state)
+    assert store.waits("oc_group") == {}
+
+
+# plans and their steps
+
+def test_a_new_plan_takes_the_next_letter_and_replaces_the_open_one(store):
+    assert propose(store, 7).name == "7a"
+    assert store.plan("7a").state == "proposed"
+    assert propose(store, 7).name == "7b"
+    assert store.plan("7a").state == "replaced"
+    assert store.newest_plan(7) == store.plan("7b")
+    assert store.plan("7b").state == "proposed"
+    assert store.newest_plan(8) is None
+    assert store.plan("8a") is None
+
+
+def test_a_new_plan_leaves_decided_plans_and_other_tasks_alone(store):
+    propose(store, 7)
+    propose(store, 8)
+    store.change_plan("7a", state="approved")
+    propose(store, 7)
+    assert [store.plan(name).state for name in ("7a", "7b", "8a")] == [
+        "approved", "proposed", "proposed"]
+
+
+def test_after_the_last_letter_there_is_no_further_plan(store):
+    names = [propose(store, 7).name for _ in range(26)]
+    assert (names[0], names[25]) == ("7a", "7z")
+    with pytest.raises(ValueError):
+        propose(store, 7)
+    assert store.plan("7z").state == "proposed"
+
+
+def test_a_plan_and_its_steps_read_back_equal_after_reopening(path, clock):
+    operations = [{"name": "publish_port", "args": {"port": "8080"}},
+                  {"name": "message_group", "args": {"group": "Web", "text": "端口 \"8080\"\n已开放"}}]
+    files = {"services/web.service": "port = 8080\n", "notes/端口.md": ""}
+    with closing(Store(path, clock)) as store:
+        plan = store.add_plan(7, asked_by="ou_alex", operations=operations, files=files, base="c0")
+        store.start_step("7a", 0, {"open": False, "ports": [8080], "unit": None})
+        clock.now = 1010.0
+        store.start_step("7a", 1, {})
+        store.start_step("7a", 2, {"text": "旧"})
+        store.finish_step("7a", 0, "port 8080 answers")
+        store.undo_step("7a", 1, "taken back")
+        store.start_step("7b", 0, {})
+    with closing(Store(path, clock)) as store:
+        assert store.plan("7a") == plan == Plan(
+            name="7a", task=7, asked_by="ou_alex", operations=tuple(operations), files=files,
+            base="c0", digest=plan_digest("7a", operations, files, "c0"), state="proposed",
+            created=1000.0, message_id=None)
+        assert store.steps("7a") == {
+            0: Step(0, "done", {"open": False, "ports": [8080], "unit": None},
+                    "port 8080 answers", 1000.0),
+            1: Step(1, "undone", {}, "taken back", 1010.0),
+            2: Step(2, "started", {"text": "旧"}, "", 1010.0)}
+        assert store.steps("8a") == {}
+
+
+def test_a_plan_is_found_by_its_message_and_by_its_state(store):
+    propose(store, 7)
+    propose(store, 8)
+    shown = store.change_plan("7a", message_id="om_9")
+    assert (shown.message_id, shown.state) == ("om_9", "proposed")
+    assert store.plan_for_message("om_9") == shown
+    assert store.plan_for_message("om_8") is None
+    assert store.plan_for_message(None) is None                     # a message that quotes nothing
+    assert [plan.name for plan in store.plans("proposed")] == ["7a", "8a"]
+    approved = store.change_plan("7a", state="approved")
+    assert (approved.message_id, approved.state) == ("om_9", "approved")
+    assert store.plans("approved") == [approved]
+    assert [plan.name for plan in store.plans("proposed")] == ["8a"]
+
+
+@pytest.mark.parametrize("name, state", [("7a", "finished"), ("7b", "approved")])
+def test_a_plan_change_with_an_unknown_state_or_name_is_refused(store, name, state):
+    before = propose(store, 7)
+    with pytest.raises(ValueError):
+        store.change_plan(name, state=state)
+    assert store.plan("7a") == before
+
+
+def test_a_step_starts_only_once(store):
+    store.start_step("7a", 0, {"open": False})
+    with pytest.raises(ValueError):
+        store.start_step("7a", 0, {"open": True})
+    assert store.steps("7a")[0].before == {"open": False}
+
+
+def test_a_step_that_never_started_cannot_end(store):
+    with pytest.raises(ValueError):
+        store.finish_step("7a", 0, "port 8080 answers")
+    with pytest.raises(ValueError):
+        store.undo_step("7a", 0, "taken back")
+    assert store.steps("7a") == {}
+
+
+# model sessions
+
+def test_a_session_can_start_without_a_task_and_get_one_later(store):
+    first = store.add_session("oc_group", task=7)
+    question = store.add_session("oc_group")
+    assert (first, question) == (Session(1, "oc_group", 7), Session(2, "oc_group"))
+    assert store.session_for_task(7) == first
+    changed = store.change_session(2, task=7, codex="codex-1", turns=3, base="c0")
+    assert changed == Session(2, "oc_group", 7, "codex-1", 3, "c0")
+    assert store.session(2) == store.session_for_task(7) == changed
+    assert store.change_session(2, codex=None) == Session(2, "oc_group", 7, None, 3, "c0")
+    assert store.session(1) == first
+    assert store.session(3) is None
+    assert store.session_for_task(8) is None
+
+
+@pytest.mark.parametrize("id, fields", [
+    (1, {"turns": 1, "chat_id": "oc_other"}),
+    (2, {"turns": 1}),
+])
+def test_a_session_change_with_an_unknown_field_or_number_is_refused(store, id, fields):
+    before = store.add_session("oc_group")
+    with pytest.raises(ValueError):
+        store.change_session(id, **fields)
+    assert store.session(1) == before
+
+
+# messages the bot sent, small values
+
+def test_a_sent_message_is_known_by_its_key_and_by_its_id(store):
+    assert store.sent("om_1 answer") is None
+    store.mark_sent("om_1 answer", "om_2", 5)
+    store.mark_sent("om_3 list", "om_4", None)
+    assert store.sent("om_1 answer") == "om_2"
+    assert store.session_of_sent("om_2") == 5
+    assert store.session_of_sent("om_4") is None
+    assert store.session_of_sent("om_1") is None
+    assert store.is_ours("om_4") is True
+    assert store.is_ours("om_1") is False
+
+
+def test_small_values_are_kept_as_json(path):
+    with closing(Store(path)) as store:
+        assert store.get("halted") is None
+        assert store.get("turns", 0) == 0
+        store.set("halted", True)
+        store.set("halted", False)
+        store.set("turns", {"2026-01-31": 3})
+    with closing(Store(path)) as store:
+        assert store.get("halted", True) is False
+        assert store.get("turns") == {"2026-01-31": 3}
+
+
+# several threads, another process, a crash
+
+@pytest.mark.parametrize("stores", [1, 2])
+def test_two_threads_adding_at_the_same_time_get_different_numbers(path, stores):
+    """The threads of the service share one store, the command line opens a second one."""
+    opened = [Store(path) for _ in range(stores)]
+    together = threading.Barrier(2, timeout=5)
+
+    def work(store):
+        together.wait()
+        return [(add(store).number, propose(store, 7).name) for _ in range(13)]
+
+    with ThreadPoolExecutor(2) as pool:
+        added = [pair for pairs in pool.map(work, (opened[0], opened[-1])) for pair in pairs]
+    for store in opened:
+        store.close()
+    assert sorted(number for number, _ in added) == list(range(1, 27))
+    assert "".join(sorted(name[1] for _, name in added)) == "abcdefghijklmnopqrstuvwxyz"
+
+
+def test_a_reader_never_sees_half_a_change(path):
+    clock = SlowClock()
+    with closing(Store(path, clock)) as store, ThreadPoolExecutor(1) as pool:
+        propose(store, 7)
+        clock.slow.set()
+        second = pool.submit(propose, store, 7)
+        assert clock.inside.wait(5)                                 # 7a is replaced, no 7b yet
+        assert [plan.name for plan in store.plans("proposed")] == ["7b"]
+        assert second.result().name == "7b"
+
+
+def test_a_change_that_fails_takes_no_message_of_another_thread_with_it(path):
+    clock = SlowClock(error=OSError("the clock stopped"))
+    with closing(Store(path, clock)) as store, ThreadPoolExecutor(1) as pool:
+        propose(store, 7)
+        clock.slow.set()
+        second = pool.submit(propose, store, 7)
+        assert clock.inside.wait(5)
+        assert store.add_message(message()) is True
+        assert second.exception() is clock.error
+        assert store.message("om_1") == message()
+        assert store.plan("7a").state == "proposed"
+
+
+def test_a_change_from_the_command_line_at_the_same_moment_is_not_lost(path):
+    clock = SlowClock()
+    with (closing(Store(path, clock)) as service, closing(Store(path)) as command_line,
+          ThreadPoolExecutor(1) as pool):
+        add(service)
+        clock.slow.set()
+        first = pool.submit(service.change_task, 1, by="ou_alex", state="working")
+        assert clock.inside.wait(5)                                 # it has read, not yet written
+        command_line.change_task(1, by="ou_sam", next="backend address from Sam")
+        first.result()
+        task = service.task(1)
+        assert (task.state, task.next) == ("working", "backend address from Sam")
+        assert [who for _, who, _ in service.history(1)] == ["ou_alex", "ou_alex", "ou_sam"]
+
+
+def test_a_new_file_can_be_opened_while_another_process_is_creating_it(path):
+    with closing(sqlite3.connect(path, isolation_level=None, check_same_thread=False)) as other:
+        other.execute("BEGIN IMMEDIATE")
+        done = threading.Timer(0.1, other.execute, ["COMMIT"])
+        done.start()
+        with closing(Store(path)) as store:
+            assert add(store).number == 1
+        done.join()
+
+
+def test_someone_reading_the_file_does_not_hold_up_a_change(store, path):
+    add(store)
+    with closing(sqlite3.connect(path, isolation_level=None)) as reader:
+        reader.execute("BEGIN")
+        assert reader.execute("SELECT count(*) FROM tasks").fetchone() == (1,)
+        assert add(store).number == 2
+
+
+def test_a_crash_in_the_middle_of_a_change_leaves_what_was_there(path):
+    crash = """
+import os, signal, sys
+from devagent.operate.store import Store
+store = Store(sys.argv[1], clock=lambda: os.kill(os.getpid(), signal.SIGKILL))
+store.add_plan(7, asked_by="ou_alex", operations=[], files={}, base="c0")
+"""
+    with closing(Store(path)) as store:
+        propose(store, 7)
+    killed = subprocess.run([sys.executable, "-c", crash, str(path)],
+                            capture_output=True, text=True)
+    assert killed.returncode == -signal.SIGKILL, killed.stderr
+    with closing(Store(path)) as store:
+        assert [plan.name for plan in store.plans("proposed")] == ["7a"]
+        assert store.plan("7b") is None
+        assert propose(store, 7).name == "7b"
