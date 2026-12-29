@@ -165,6 +165,34 @@ def test_each_step_runs_once_in_order_and_gives_its_result(store, log):
     assert carry_out(plan, known, store) == outcome and log == []
 
 
+def test_a_plan_that_is_held_ends_its_step_and_starts_no_other(store, log):
+    plan, why = make_plan(store, "open", "web"), []
+    known = registry(Fake("open", log, stage=1), Fake("web", log))
+    run = known["open"].run
+    known["open"].run = lambda *args: (run(*args), why.append("plan 1b waits for approval"))
+    for _ in range(2):
+        assert carry_out(plan, known, store, held=lambda: "".join(why)) == Outcome(
+            "waiting", "plan 1b waits for approval")
+    assert log == ["check open", "before open", "run open", "verify open"]
+    assert [step.state for step in store.steps(plan.name).values()] == ["done"]
+    why.clear()
+    assert carry_out(plan, known, store, held=lambda: "").state == "done" and "run web" in log
+
+
+def test_a_stop_takes_back_a_plan_that_is_held(store, log):
+    plan, known = make_plan(store, "open", "web"), registry(Fake("open", log, stage=1), Fake("web", log))
+    carry_out(plan, known, store, held=lambda: "plan 1b waits for approval" if "run open" in log else "")
+    assert carry_out(plan, known, store, held=lambda: "still", stopped=lambda: True).state == "undone"
+    assert log[-1] == "undo open"
+
+
+def test_a_step_that_fails_while_its_plan_is_held_is_taken_back(store, log):
+    plan, known = make_plan(store, "open", "web"), registry(
+        Fake("open", log, stage=1, verify=Failed("the tests failed")), Fake("web", log))
+    held = lambda: "plan 1b waits for approval" if "run open" in log else ""
+    assert carry_out(plan, known, store, held=held).state == "undone"
+
+
 @pytest.mark.parametrize("operations", [["web", "other"], ["web", "open"], ["web", {"name": "web"}]],
                          ids=["unknown", "order", "arguments"])
 def test_a_plan_that_was_never_checked_starts_nothing(store, log, operations):
@@ -648,6 +676,18 @@ def test_a_message_goes_once_to_the_named_group_and_the_plan_shows_it(store, sen
     for _ in range(2):
         assert carry_out(plan, known, store) == Outcome("done", "Tell the group Web: Port 8080 is open: sent")
     assert [entry[:2] for entry in sent] == [("oc_web", "Port 8080 is open")]
+
+
+@pytest.mark.parametrize("text, account", [
+    ("Please ask ou_alex before you restart", "ou_alex"), ("\u95eeou_alex\u786e\u8ba4", "ou_alex"),
+    ("Please ask Alex, thank you_all", None)])
+def test_a_message_names_people_and_no_accounts(store, text, account):
+    """An ID becomes a name only for the members of a chat. That group would read "someone"."""
+    plan = make_plan(store, {"name": "message_group", "args": {"group": "Web", "text": text}})
+    if account is None:
+        return check_plan(plan, registry(message_group([])))
+    with pytest.raises(Rejected, match=f"name instead of {account}$"):
+        check_plan(plan, registry(message_group([])))
 
 
 def test_two_messages_of_one_plan_have_different_keys(store, sent):

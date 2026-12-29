@@ -22,13 +22,14 @@ def plan(**changes):
 
 
 def why(text="approve 7a", quoted=None, *, sender=SAM, shown=plan(), now=CREATED + 60,
-        edited=False, **limit):
+        written=None, shown_at=CREATED + 5, edited=False, **limit):
     """The reason it does not count, None when it does."""
     command = parse_command(text)
-    message = Message("om_1", "oc_team", sender, text, now, parent=quoted, edited=edited)
+    message = Message("om_1", "oc_team", sender, text, now if written is None else written,
+                      parent=quoted, edited=edited)
     if command is None:
         return "no command"
-    return refusal(command, message, shown, approver=SAM, now=now, **limit)
+    return refusal(command, message, shown, approver=SAM, now=now, shown=shown_at, **limit)
 
 
 @pytest.mark.parametrize("text, quoted", [
@@ -73,6 +74,8 @@ def test_each_refusal_says_what_is_wrong():
         "decided": why(shown=plan(state="approved")),      # a second approval
         "replaced": why(shown=plan(state="replaced")),
         "expired": why(now=CREATED + DAY + 1),
+        "not been shown": why(shown_at=None),
+        "shown after": why(written=CREATED + 4),
         "changed": why(shown=plan(base="9c01d7e")),
     }
     for word, reason in reasons.items():
@@ -87,6 +90,27 @@ def test_each_refusal_says_what_is_wrong():
 ])
 def test_expires(age, limit, counts):
     assert (why(now=CREATED + age, **limit) is None) == counts
+
+
+@pytest.mark.parametrize("shown_at", [CREATED + 5, None])
+@pytest.mark.parametrize("written", [-600, 60])
+def test_a_rejection_counts_at_any_time(written, shown_at):
+    """It starts nothing, and a plan that could not be posted would hold up an older one for a day."""
+    assert why("reject 7a", written=CREATED + written, shown_at=shown_at) is None
+
+
+@pytest.mark.parametrize("written, counts", [(-600, False), (4.9, False), (5, True), (900, True)])
+def test_an_approval_by_name_counts_only_when_the_plan_was_there_before_it(written, counts):
+    """A message can be read late, after a restart or when the connection had lost it."""
+    reason = why("approve 7a", written=CREATED + written, now=CREATED + 900)
+    assert (reason is None) == counts
+    assert counts or "send it again" in reason
+
+
+@pytest.mark.parametrize("text", ["approve", "approve 7a", "reject", "reject 7a"])
+def test_a_reply_to_the_plan_always_comes_after_it(text):
+    assert why(text, "om_7a", written=CREATED - 600) is None
+    assert why(text, "om_7a", shown_at=None) is None
 
 
 def test_only_a_proposed_plan_can_be_decided():

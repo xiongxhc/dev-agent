@@ -126,17 +126,21 @@ def _reason(error: Exception) -> str:
 
 def carry_out(plan: Plan, registry: dict[str, Operation], store: Store, *,
               clock: Callable[[], float] = time.time,
-              stopped: Callable[[], bool] = lambda: False) -> Outcome:
+              stopped: Callable[[], bool] = lambda: False,
+              held: Callable[[], str] = lambda: "") -> Outcome:
     """Goes on with an approved plan as far as it can. Call it again while it is waiting and after a
     restart: a step that was started is never run again, only verified or undone. A plan that is
-    being taken back is only taken back further."""
+    being taken back is only taken back further.
+
+    `held` says why no other step may start now, empty when one may. The step that was started is
+    still checked to its end."""
     key = f"undo {plan.name}"
     with _ONE_AT_A_TIME:
         undone = [step.result for step in store.steps(plan.name).values() if step.state == "undone"]
         reason = store.get(key) or next(iter(undone), None)
         if reason is None:
             try:
-                return _go_on(plan, registry, store, clock, stopped)
+                return _go_on(plan, registry, store, clock, stopped, held)
             except Exception as error:
                 reason = _reason(error)
                 # Noted before the first undo, otherwise the next call goes forward from steps that
@@ -152,7 +156,7 @@ def carry_out(plan: Plan, registry: dict[str, Operation], store: Store, *,
         return _undo(plan, registry, store, reason)
 
 
-def _go_on(plan: Plan, registry, store: Store, clock, stopped) -> Outcome:
+def _go_on(plan: Plan, registry, store: Store, clock, stopped, held) -> Outcome:
     def heed_stop():
         if stopped():
             raise Failed("stopped")
@@ -164,6 +168,8 @@ def _go_on(plan: Plan, registry, store: Store, clock, stopped) -> Outcome:
             try:
                 if step is None:
                     heed_stop()
+                    if reason := held():
+                        return Outcome("waiting", reason)
                     try:
                         operation.check(plan, args)
                         before = operation.before(plan, args)
@@ -307,6 +313,9 @@ class MessageGroup:
         needs(args, group=100, text=2000)
         if args["group"] not in self.groups:
             raise Rejected(f"the groups are: {', '.join(self.groups) or 'none'}")
+        account = re.search(r"\bou_[\w-]+", args["text"], re.A)
+        if account:         # it becomes a name only for the members of a chat
+            raise Rejected(f"write the person's name instead of {account[0]}")
 
     def before(self, plan: Plan, args: dict) -> dict:
         return {}

@@ -32,11 +32,14 @@ def parse_command(text: str) -> Command | None:
 
 
 def refusal(command: Command, message: Message, plan: Plan | None, *, approver: str, now: float,
-            hours: float = 24) -> str | None:
+            shown: float | None, hours: float = 24) -> str | None:
     """Why this approval or rejection does not count, None when it does.
 
     `plan` is the one that the quoted message shows, or if it shows none, the one that the command
     names. Looked up by name first, `approve 8a` in reply to plan 7a would count for 8a.
+    `shown` is when the plan's message went out, None when it did not. A message can be read long
+    after it was written, so an approval by name counts only when the plan was there before it. A
+    reply always comes after what it quotes, and a rejection starts nothing.
     """
     if message.sender != approver:         # first, so that nobody else learns which plans exist
         return f"Only the approver can {command.kind} a plan."
@@ -55,6 +58,11 @@ def refusal(command: Command, message: Message, plan: Plan | None, *, approver: 
         return f"Plan {plan.name} was already decided, it is {plan.state}."
     if plan.state == "expired" or now - plan.created > hours * 3600:
         return f"Plan {plan.name} has expired, it was valid for {hours:g} hours."
+    if command.kind == "approve" and not quoted:
+        if shown is None:
+            return f"Plan {plan.name} has not been shown yet."
+        if message.created < shown:
+            return f"Plan {plan.name} was shown after you wrote that, send it again."
     if plan.digest != plan_digest(plan.name, plan.operations, plan.files, plan.base):
         return f"Plan {plan.name} has changed since it was shown."
     return None
