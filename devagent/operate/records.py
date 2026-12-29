@@ -24,6 +24,7 @@ class Message:
     parent: str | None = None              # ID of the quoted message
     private: bool = False
     from_bot: bool = False
+    edited: bool = False                   # changed after it was sent; such a message never approves
 
 
 @dataclass(frozen=True)
