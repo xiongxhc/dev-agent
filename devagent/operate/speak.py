@@ -47,7 +47,7 @@ def decide(m: Message, view: View, *, is_filter: Callable[[str], bool],
                  "replies to the bot" if view.parent_is_bot else "")
     others = m.mentions - {view.bot}
     tasks = view.waiting.get(m.sender, ())
-    # A mention is in the text as the person's shown name, and a name can read like a command.
+    # Who mentions someone else speaks to them and gives no command.
     command = None if others else parse_command(m.text)
     if command:
         reason = addressed or "from the approver"

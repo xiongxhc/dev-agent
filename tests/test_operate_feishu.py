@@ -15,7 +15,7 @@ import requests
 
 from devagent.operate import feishu
 from devagent.operate.approval import parse_command
-from devagent.operate.feishu import Feishu, FeishuError, parse_event, parse_item
+from devagent.operate.feishu import FORMATTING_LOST, Feishu, FeishuError, parse_event, parse_item
 
 BOT = ("@_user_1", "ou_bot", "Bot")
 SAM = ("@_user_2", "ou_sam", "Sam")
@@ -76,7 +76,8 @@ def link(text, address):
 
 
 def post(*lines, title=""):
-    return {"title": title, "content": list(lines)}
+    """Real posts have both. They differ only where the original is Markdown."""
+    return {"title": title, "content": list(lines), "content_v2": list(lines)}
 
 
 # Reading
@@ -85,6 +86,9 @@ SAMPLE = {"title": "", "content": [
     [{"tag": "at", "user_id": "@_user_1", "user_name": "Bot"}, {"tag": "text", "text": " port 8080 "},
      {"tag": "a", "text": "docs", "href": "https://example.com/x"}],
     [{"tag": "code_block", "language": "BASH", "text": "ls"}]]}
+
+
+SAMPLE["content_v2"] = SAMPLE["content"]
 
 
 @pytest.mark.parametrize("content", [SAMPLE, {"zh_cn": SAMPLE}, {"en_us": SAMPLE}])
@@ -100,7 +104,7 @@ def test_a_post_reads_the_same_with_and_without_a_locale_around_it(content):
     ("approve 7a @_user_1", [[words("approve 7a "), at("@_user_1", "Bot")]], "approve 7a"),
     ("@_user_1\nask @_user_2\nport 8080",
      [[at("@_user_1", "Bot")], [words("ask "), at("@_user_2", "Sam")], [words("port 8080")]],
-     "ask Sam\nport 8080"),
+     "ask @Sam\nport 8080"),
     ("see [docs](https://example.com/x)",
      [[words("see "), link("docs", "https://example.com/x")]],
      "see docs (https://example.com/x)"),
@@ -110,7 +114,7 @@ def test_a_post_reads_the_same_with_and_without_a_locale_around_it(content):
     ("ask [Alex](mailto:alex@example.com)",
      [[words("ask "), link("Alex", "mailto:alex@example.com")]],
      "ask Alex (mailto:alex@example.com)"),
-    ("@_all port 8080", [[at("@_all", "Everyone"), words(" port 8080")]], "everyone port 8080"),
+    ("@_all port 8080", [[at("@_all", "Everyone"), words(" port 8080")]], "@everyone port 8080"),
 ])
 def test_a_text_message_and_a_post_with_the_same_words_give_the_same_text(text, lines, expected):
     assert read({"text": text}, "text", (BOT, SAM)).text == expected
@@ -121,7 +125,7 @@ def test_a_mention_is_not_replaced_inside_a_longer_one():
     long = ("@_user_10", "ou_sam", "Sam")
     text = "@_user_1 what did @_user_10 do? @_user_10"
     message = read({"text": text}, "text", (BOT, long))
-    assert message.text == "what did Sam do? Sam"
+    assert message.text == "what did @Sam do? @Sam"
     assert message.mentions == {"ou_bot", "ou_sam"}
     assert read({"text": text}).text == "what did @_user_10 do? @_user_10"
 
@@ -129,24 +133,24 @@ def test_a_mention_is_not_replaced_inside_a_longer_one():
 def test_a_name_that_looks_like_a_mention_stays_a_name():
     mentions = (("@_user_1", "ou_alex", "@_user_2"), SAM, ("@_user_3", "ou_x", ""))
     text = read({"text": "@_user_1 / @_user_2 / @_user_3"}, "text", mentions).text
-    assert text == "@_user_2 / Sam / @_user_3"
+    assert text == "@@_user_2 / @Sam / @_user_3"
 
 
 def test_a_mention_may_touch_the_text_after_it():
-    assert read({"text": "@_user_2昨天做了什么？"}, "text", (SAM,)).text == "Sam昨天做了什么？"
+    assert read({"text": "@_user_2昨天做了什么？"}, "text", (SAM,)).text == "@Sam昨天做了什么？"
 
 
 def test_half_an_emoji_is_replaced_because_it_cannot_be_stored():
     sam = ("@_user_2", "ou_sam", "Sam \ude00")
     assert read({"text": "hi \ud83d"}).text == "hi \ufffd"
-    assert read({"text": "@_user_2 \U0001f600"}, "text", (sam,)).text == "Sam \ufffd \U0001f600"
+    assert read({"text": "@_user_2 \U0001f600"}, "text", (sam,)).text == "@Sam \ufffd \U0001f600"
     chat, _ = connect(ok(items=[{"member_id": "ou_sam", "name": "Sam \ud83d"}]))
     assert chat.names("oc_group") == {"ou_sam": "Sam \ufffd"}
 
 
 def test_a_mention_of_everyone_is_not_a_person():
     message = read({"text": "@_all port 8080"}, "text", (("@_all", "", "All"),))
-    assert (message.text, message.mentions) == ("All port 8080", frozenset())
+    assert (message.text, message.mentions) == ("@All port 8080", frozenset())
     said = event({"text": "@_all port 8080"}, mentions=())
     said["event"]["message"]["mentions"] = [{"key": "@_all", "id": {"user_id": "all"}, "name": "All"}]
     assert parse_event(said, bot="ou_bot", tenant="ours") == message
@@ -155,7 +159,7 @@ def test_a_mention_of_everyone_is_not_a_person():
 def test_a_post_gives_title_lines_and_brackets_for_what_is_not_text():
     content = post([words("open "), words("port 8080")], [{"tag": "img", "image_key": "img_1"}],
                    [{"tag": "emotion", "emoji_type": "OK"}], title="Ports")
-    assert read(content, "post").text == "Ports\nopen port 8080\n[image]\n[OK]"
+    assert read(content, "post").text == "# Ports\nopen port 8080\n[image]\n[OK]"
 
 
 def test_code_in_a_post_keeps_its_indentation():
@@ -200,12 +204,39 @@ def test_formatting_that_changes_what_is_said_is_no_command(line, expected):
     assert parse_command(text) is None
 
 
+@pytest.mark.parametrize("name", ["approve 7a", "同意", "stop"])
+def test_someone_named_like_a_command_gives_none(name):
+    named = ("@_user_2", "ou_sam", name)
+    markdown = {**post([at("@_user_2")]), "content_v2": [
+        [{"tag": "md", "text": '<at user_id="ou_sam"></at>'}]]}
+    for content, kind in (({"text": "@_user_2"}, "text"), (post([at("@_user_2", name)]), "post"),
+                          (markdown, "post")):
+        text = read(content, kind, (named,)).text
+        assert text == f"@{name}"
+        assert parse_command(text) is None
+
+
+def test_a_title_is_no_command():
+    text = read(post([], title="approve 7a"), "post").text
+    assert text == "# approve 7a"
+    assert parse_command(text) is None
+
+
+def test_a_post_that_lost_its_formatting_is_no_command():
+    """Without `content_v2` a quote looks like the sender's own words."""
+    content = {"title": "", "content": [[at("@_user_1", "Bot"), words(" approve 7a")]]}
+    text = read(content, "post").text
+    assert text == f"{FORMATTING_LOST}\napprove 7a"
+    assert parse_command(text) is None
+    assert "plain text" in FORMATTING_LOST            # what to do instead, for whoever answers
+
+
 def test_the_original_markdown_is_read_where_feishu_gives_it():
     """`content` turns a quote and a list into plain text, `content_v2` keeps them."""
     markdown = '<at user_id="ou_bot"></at> <at user_id="ou_sam">Samuel</at>\n> approve 7a'
     content = {**post([words("approve 7a")]), "content_v2": [[{"tag": "md", "text": markdown}]]}
     text = read(content, "post", (BOT, SAM)).text
-    assert text == "Sam\n> approve 7a"
+    assert text == "@Sam\n> approve 7a"
     alone = {**post([words("approve 7a")]), "content_v2": [[{"tag": "md", "text": "> approve 7a"}]]}
     assert parse_command(read(alone, "post").text) is None
 

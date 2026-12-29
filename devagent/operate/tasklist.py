@@ -50,7 +50,7 @@ def parse_filter(text: str) -> dict | None:
     match = _FILTER.fullmatch(text.strip())
     if match is None:
         return None
-    words = _line(match[1] or "open")
+    words = _line(match[1] or "open").removeprefix("@")        # a mention names a person
     if words.lower() == "open":
         return {}
     state = _STATE_WORDS.get(words.lower())

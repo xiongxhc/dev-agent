@@ -28,6 +28,8 @@ _EDITED_AFTER_MS = 2000
 # What reading an answer or a message of an undocumented shape can raise.
 _ODD = (AttributeError, KeyError, TypeError, ValueError)
 _SHOWN = {"interactive": "card", "merge_forward": "forwarded chat", "img": "image"}
+# In front of a post that came without its formatting: what it says may be a quote or crossed out.
+FORMATTING_LOST = "[formatting lost, a command has to be a plain text message]"
 # These styles do not change what is said.
 _EMPHASIS = {"bold", "italic", "underline"}
 # A mention inside Markdown.
@@ -70,11 +72,12 @@ def parse_item(item: dict, *, bot: str, tenant: str) -> Message | None:
     sender, mentions = item.get("sender") or {}, item.get("mentions") or []
     if item.get("deleted") or item.get("msg_type") == "system" or sender.get("tenant_key") != tenant:
         return None
-    names = {"@_all": "everyone", "all": "everyone"}
+    # With the @ a name never reads like a command, whatever somebody is called.
+    names = {"@_all": "@everyone", "all": "@everyone"}
     for mention in mentions:
-        key = mention.get("key")
-        name = "" if mention.get("id") == bot else mention.get("name") or key
-        names[key] = names[mention.get("id")] = name       # Markdown mentions by ID, all else by key
+        key, name = mention.get("key"), mention.get("name")
+        shown = "" if mention.get("id") == bot else f"@{name}" if name else key
+        names[key] = names[mention.get("id")] = shown      # Markdown mentions by ID, all else by key
     parent = item.get("parent_id") or None
     # In a topic the first message is the parent of all others, quoted or not.
     if item.get("thread_id") and parent == item.get("root_id"):
@@ -126,7 +129,10 @@ def _post_text(post: dict, names: dict[str, str]) -> str:
     # In `content` a quote or a list is plain text. `content_v2` keeps the Markdown.
     lines = ["".join(_element(element, names) for element in line)
              for line in post.get("content_v2") or post["content"]]
-    return "\n".join([post.get("title") or "", *lines]).strip()
+    title = post.get("title")
+    text = "\n".join([f"# {title}" if title else "", *lines]).strip()
+    lost = text and post["content"] and not post.get("content_v2")
+    return f"{FORMATTING_LOST}\n{text}" if lost else text
 
 
 def _element(element: dict, names: dict[str, str]) -> str:
@@ -137,10 +143,10 @@ def _element(element: dict, names: dict[str, str]) -> str:
     """
     tag, text = element.get("tag") or "unknown", element.get("text") or ""
     if tag == "at":
-        key = element.get("user_id") or ""
-        return names.get(key, element.get("user_name") or key)
+        key, name = element.get("user_id") or "", element.get("user_name")
+        return names.get(key, f"@{name}" if name else key)
     if tag == "md":
-        return _AT.sub(lambda at: names.get(at[1], at[1]), text) + "\n"        # a block of its own
+        return _AT.sub(lambda at: names.get(at[1], f"@{at[1]}"), text) + "\n"  # its own block
     if tag == "code_block":
         fence = "```"
         while fence in text:

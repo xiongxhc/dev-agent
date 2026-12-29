@@ -87,6 +87,8 @@ def test_no_tasks_give_no_text():
     ("任务 等待", {"state": "waiting"}),
     ("任务列表 完成", {"state": "done"}),
     ("tasks Alex", {"word": "Alex"}),
+    ("tasks @Alex", {"word": "Alex"}),              # a mention in a message
+    ("任务 @Sam Lee", {"word": "Sam Lee"}),
     ("tasks  voice  calls", {"word": "voice calls"}),
     ("任务 语音", {"word": "语音"}),
 ])
