@@ -265,7 +265,7 @@ every key:
   "data": "~/.local/share/dev-agent",
   "timezone": "Europe/Paris",
   "worker": {
-    "command": ["sudo", "-n", "-u", "worker", "/usr/local/libexec/dev-agent-worker"],
+    "command": ["/usr/bin/sudo", "-n", "-u", "worker", "/usr/local/libexec/dev-agent-worker"],
     "model": "gpt-example",
     "effort": "medium"
   },

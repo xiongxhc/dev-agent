@@ -12,7 +12,6 @@ from devagent.operate.store import Store
 from devagent.operate.tasklist import parse_filter, render
 
 _FIELDS = ("what", "topic", "who", "state", "next")
-_OPEN = ("proposed", "approved", "running", "waiting")         # a plan that can still do something
 
 
 def _tasks(args, config: Config, store: Store) -> None:
@@ -39,11 +38,6 @@ def _change(args, config: Config, store: Store) -> None:
     given = {name: getattr(args, name) for name in _FIELDS if getattr(args, name) is not None}
     if "what" in given and not args.what.strip():
         raise ValueError("a task needs a text")
-    if args.state == "done":
-        for plan in [plan for state in _OPEN for plan in store.plans(state)]:
-            if plan.task == args.number:
-                raise ValueError(f"task {plan.task} has the open plan {plan.name}, it is "
-                                 f"{plan.state}. --state dropped takes it back")
     store.change_task(args.number, by=config.approver.id, **given)
 
 

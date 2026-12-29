@@ -153,18 +153,18 @@ def propose(store, *states):
 
 
 @pytest.mark.parametrize("states, plan", [
-    (["proposed"], "1a, it is proposed"),
-    (["approved"], "1a, it is approved"),
-    (["running"], "1a, it is running"),
-    (["waiting"], "1a, it is waiting"),
-    (["waiting", "rejected"], "1a, it is waiting"),
+    (["proposed"], "1a (proposed)"),
+    (["approved"], "1a (approved)"),
+    (["running"], "1a (running)"),
+    (["waiting"], "1a (waiting)"),
+    (["waiting", "rejected"], "1a (waiting)"),
 ])
 def test_a_task_with_an_open_plan_is_not_done(run, store, states, plan):
     run("task", "add", "Publish port 8080")
     propose(store, *states)
     before = store.task(1), store.history(1)
     assert run("task", "change", "1", "--state", "done", "--next", "") == (
-        1, "", f"error: task 1 has the open plan {plan}. --state dropped takes it back\n")
+        1, "", f"error: task 1 has the open plan {plan}, `dropped` takes it back\n")
     assert (store.task(1), store.history(1)) == before
     assert run("task", "change", "1", "--next", "Alex is on it") == (0, "", "")
     assert run("task", "change", "1", "--state", "dropped") == (0, "", "")
