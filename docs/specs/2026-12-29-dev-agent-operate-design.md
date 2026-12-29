@@ -185,9 +185,10 @@ ran is undone, last one first. If a port was published and does not answer, it i
 Files, running and enabled services and open ports are compared with the state before, and the chat
 is told the result.
 
-If an undo fails, the bot stops, says exactly what is still open and waits for the approver. After a
-merge nothing is undone, because the machine and the repository would then differ. A later failure
-is reported to the approver.
+If an undo fails, the bot stops, says exactly what is still open and waits for the approver. `stop 7`
+tries once more. Until that worked, every new plan of the task needs approval and names what is
+open. After a merge nothing is undone, because the machine and the repository would then differ. A
+later failure is reported to the approver.
 
 Code the worker writes never runs on the machine outside its sandbox. Services can run with the
 rights of the controller's account, which can read every key. So a merged change to a service's code
@@ -208,8 +209,9 @@ Bot:  @Sam Plan 7a, asked by Alex: publish port 8080
 Sam:  @Bot approve 7a
 ```
 
-- Only the approver's account ID can approve, in the group or in a private message. Names, quoted
-  text and edited messages do not count.
+- Only the approver's account ID can approve, in the group or in a private message, in plain words of
+  their own. A name, a quote, code, crossed-out words and an edited message do not count.
+- An approval counts only when it was written after the plan was shown, or as a reply to it.
 - A plan is named after its task: 7a, then 7b if it is revised. Approval is `approve 7a`, `批准 7a`
   or `同意 7a`, or one of those words as a direct reply to the plan. "ok" and "好的" never count, and
   an old letter is refused.
@@ -220,13 +222,21 @@ Sam:  @Bot approve 7a
   machine, have not changed. If one has, the next letter is sent for approval.
 - A plan can contain a wait. The named person's answer then continues the approved plan. If the
   answer changes any operation, a new plan is needed.
+- A plan takes its changes with it. When it is rejected, has ended or was stopped, the next work
+  starts from fresh files, so a rejected change cannot get into a later pull request.
+- Nothing that was approved is taken back before the approver agrees. While a newer plan of the same
+  task waits for approval, the approved one stays where it is. If the newer one is approved, the older
+  one is taken back first, and only when that worked does the newer one start. If it is rejected or
+  expires, the older one goes on.
 - Every model turn works for one person, the sender of the messages that started it, and that
   person's rights decide what needs approval. What others wrote is background. If Alex asks for a
   restart while Sam asks for the status, these are two turns, and Alex's restart needs approval.
+- Once someone else had a turn in a conversation with the model, every operation in it needs approval,
+  also one that the approver asks for. The model still knows what the others wanted.
 - `stop` from the approver halts everything, with or without an @mention. A plan that is running is
   treated like one with a failed step, so what it already changed is undone. Nothing new starts until
   the approver writes `resume` or `继续`. `stop 7` halts one task. The person who asked can cancel
-  their own.
+  their own. `stop` takes effect before it is saved, so it also works when saving fails.
 - A second, separate model pass reads the final changes and lists any deletion, key access, new open
   port or changed address in the plan message.
 - Changes up to 60 lines appear in the message. Longer ones are attached as a file.
@@ -297,6 +307,7 @@ silent.
 
 - After a restart, open tasks resume. An operation that was running is inspected and reported, never
   repeated blindly.
+- A message that cannot be saved is not confirmed, so Feishu sends it again.
 - If the model or its login fails, the bot says the task is paused and why. It does not switch
   models.
 - A task gets 20 model turns and a day 60. At the limit the bot says that it is paused.
