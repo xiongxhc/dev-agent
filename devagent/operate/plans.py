@@ -341,7 +341,11 @@ class Plans:
         return -1, None
 
     def _change_task(self, plan: Plan, state: str, next: str, always: bool = False) -> None:
-        """The task shows its newest plan. One that was dropped stays so."""
+        """The task shows its newest plan. One that was dropped stays so, and without a plan it waits for whoever was
+        asked before."""
+        if state == "planned" and (waits := self._store.questions(plan.task)):
+            texts = [f"{self._outbox.name(wait.person, wait.chat_id)}: {wait.what}" for wait in waits]
+            state, next = "waiting", "; ".join(text[:202 // len(texts) - 2] for text in texts)
         if always or not self._newer(plan) and self._store.task(plan.task).state != "dropped":
             self._store.change_task(plan.task, by=f"plan {plan.name}", state=state, next=next)
 

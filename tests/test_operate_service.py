@@ -1140,7 +1140,7 @@ def test_a_call_that_fails_after_the_awaited_answer_is_not_the_end_of_the_work(w
     [plan] = pass_by(world, 4, propose())
     assert plan.startswith("Plan 1a") and world.chat.posts[-1].mention == [SAM.id]
     assert world.say("approve 1a", reply("Port 8080 is open."), sender=SAM.id) == [
-        "Plan 1a is approved.", "Port 8080 is open."]
+        "Plan 1a is approved:\n\n1. Open port 8080", "Port 8080 is open."]
     assert pass_by(world, 16 * 60) == [] and restarted(world) == []
     assert world.registry["open_port"].log == ["open 8080"] and world.store.get("unfinished") == {}
 

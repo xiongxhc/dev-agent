@@ -1620,6 +1620,17 @@ def test_a_plan_that_has_begun_or_was_approved_may_take_longer(world):
     assert state(world, agreed) == "done" and "undone" not in state(world, begun)
 
 
+@pytest.mark.parametrize("fails, end", [({}, "done"), ({"verify": Failed("no answer")}, "undone")])
+def test_after_its_plan_a_task_still_waits_for_whom_it_had_asked(world, fails, end):
+    """The question is older than the plan, and the answer still counts."""
+    task = world.task()
+    world.store.add_wait(task.number, "ou_alex", "oc_group", "Which address?", world.now + 86400)
+    world.registry["publish"].fails |= fails
+    name = approved(world, "publish", task=task)
+    world.plans.run(name)
+    assert state(world, name) == end and task_of(world, name) == ("waiting", "Alex: Which address?")
+
+
 def test_an_end_without_a_model_says_too_that_nobody_approved_it(world):
     world.registry["restart"].fails["verify"] = Waiting("web does not answer yet")
     name = world.propose("restart", asked_by="ou_sam", task=world.task(asked_by="ou_sam")).name
