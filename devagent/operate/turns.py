@@ -107,15 +107,15 @@ class Turns:
         """One message for each batch that says why it does not go on now. Without `work` the small check failed: then
         only somebody hears it whom a task waits for, everybody else may as well talk to other people."""
         limit, reason, waiting = isinstance(error, Paused), str(error), self._waiting(batch)
+        tomorrow = ", at the latest tomorrow" if limit and not isinstance(error.task, int) else ""
         if work:
             self._stands(work, "working", f"paused: {error}")
             begin, end = "I cannot go on at the moment.", "I try again by myself, nobody has to write again."
             if limit:
-                tomorrow = "" if isinstance(error.task, int) else ", at the latest tomorrow"
                 begin, end = "", f"I go on by myself as soon as I have calls again{tomorrow}."
         elif waiting:
             begin = f"I cannot read at the moment whether this answers my question for task {waiting[0]}."
-            end, reason = "I look at it again as soon as I can.", reason * limit
+            end, reason = f"I look at it again as soon as I can{tomorrow}.", reason * limit
         else:
             return
         mention = [] if work else [batch.sender]

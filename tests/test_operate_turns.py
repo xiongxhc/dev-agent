@@ -1529,7 +1529,8 @@ def test_an_answer_that_cannot_be_checked_is_looked_at_again_and_one_message_say
     [text] = bench.ask("10.0.0.5", *[failure] * bool(failure), kind="answer", tasks=(1, 2))
     assert bench.why and bench.again(*[failure] * bool(failure)) == [] and bench.why
     assert text.startswith("I cannot read at the moment whether this answers my question for task 1. ")
-    assert text.endswith("I look at it again as soon as I can.")
+    tomorrow = ", at the latest tomorrow" * (failure is None)
+    assert text.endswith(f" I look at it again as soon as I can{tomorrow}.")
     assert bench.chat.posts[-1].mention == [ALEX] + [SAM.id] * (failure is None)        # who can lift the limit
     assert "`meaning`" not in bench.chat.posts[-1].text and 0 not in bench.model.folders
     assert failure != {"meaning": "maybe"} or bench.model.dropped == [(0, "codex1"), (0, "codex2")]
