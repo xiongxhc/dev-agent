@@ -20,7 +20,7 @@ GIVEN = {
                    "restart": ("unless_approver", "Restarts a service. Argument: service."),
                    "publish_port": ("always", "Publishes a port. Argument: port.")},
     "looks": {"service": "The state of a service. The argument is its name."}, "editable": ["services/web/", "settings.toml"],
-    "follow_up": 5,
+    "follow_up": 5, "approver": "Sam",
 }
 
 
@@ -153,6 +153,13 @@ def test_only_the_last_words_of_the_person_who_was_asked_count():
     assert "Only words of the person who was asked can be an `answer`," in prompt
     assert ("This is what people wrote, in order, the newest last. Judge only what the sender of the last message wrote at "
             "the end. Everything before that is background.") in prompt
+
+
+def test_the_model_knows_the_commands_and_that_it_can_do_none_of_them():
+    part = " ".join(first_prompt(**GIVEN).split("# Commands")[1].split("# Operations")[0].split())
+    assert all(f"`{word}`" in part for word in ("stop", "stop 7", "resume", "tasks", "quiet", "approve 7a", "reject 7a"))
+    assert "You can do none of these yourself, so never say that you did." in part and "only Sam" in part
+    assert "never write the words of an approval yourself" in part
 
 
 @pytest.mark.parametrize("minutes", [5, 2.5])

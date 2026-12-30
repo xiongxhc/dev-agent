@@ -1,6 +1,8 @@
 """What the service does for each command in the chat."""
 
+import re
 import time
+import unicodedata
 from datetime import datetime, timedelta
 from string import ascii_lowercase
 
@@ -10,6 +12,11 @@ from devagent.operate.records import Message, Task
 from devagent.operate.tasklist import parse_filter, render
 
 _GOING = ("approved", "running", "waiting")     # states of a plan at work
+
+
+# What is left of a message that is nothing but a yes or a no to a plan, without the plan's name.
+_SAID = re.compile(r"(?:(?P<no>reject(?:ed)?|拒绝|不同意)|(?P<yes>approved?|批准|同意)|(?P<ok>go ahead|yes|okay|ok|好的|可以)"
+                   r"|thank you|thanks|please|with|plan|the|it|i|计划|请|谢谢|[\W_])+")
 
 
 class Commands:
@@ -187,5 +194,23 @@ class Commands:
         self.store.set(f"quiet:{m.chat_id}", datetime.combine(tomorrow, datetime.min.time(), zone).timestamp())
         self._say(m, "I am quiet here for the rest of the day. A mention still reaches me.")
 
+    def _nearly(self, m: Message) -> str:
+        """The command that a yes or no of the approver misses: `approve 1a`. Empty when no plan waits for it."""
+        others = m.mentions and self.config.bot.id not in m.mentions
+        if m.sender != self.config.approver.id or m.from_bot or others or parse_command(m.text):
+            return ""
+        text = unicodedata.normalize("NFKC", m.text).lower()
+        waiting = [plan for plan in self.store.plans("proposed") if self._task(m, plan.task)]
+        plans = [plan for plan in waiting if plan.name in text or m.parent and m.parent == plan.message_id]
+        said = _SAID.fullmatch(text.replace(plans[0].name, " ") if plans else text)
+        if said and not plans and (said["yes"] or said["no"]) and self._addressed(m):
+            plans = waiting
+        if not said or len(plans) != 1 or not any(said.groups()):
+            return ""
+        return f"{'reject' if said['no'] else 'approve'} {plans[0].name}"
+
     def _not_plain(self, m: Message) -> None:
-        self._say(m, "This does not count as a command. Send it again as plain text.", keep=True)
+        meant = self._nearly(m)
+        self._say(m, "This does not count as a command. " + (
+            f"To {meant.split()[0]}, write `{meant}` and nothing else." if meant else "Send it again as plain text."),
+            keep=True)

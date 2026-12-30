@@ -301,6 +301,50 @@ def test_only_the_approver_stops_everything(world):
     assert not world.service.halted(None) and world.model.stops == 0
 
 
+@pytest.mark.parametrize("text", ["please stop", "Stop now!!", "stop everything", "stop all", "停一下", "暂停。"])
+def test_a_stop_in_other_words_counts_when_it_is_said_to_the_bot(world, text):
+    assert world.say(text, sender=SAM.id) == [] and not world.service.halted(None)     # can be said to somebody else
+    world.say(text, reply("Only Sam can stop everything."), **to_bot())
+    assert not world.service.halted(None)                   # Alex
+    assert world.say(text, sender=SAM.id, **to_bot()) == [STOPPED] and world.service.halted(None)
+
+
+@pytest.mark.parametrize("text", ["please stop 1", "stop 1 please", "Stop task 1."])
+def test_a_stop_of_a_task_in_other_words_counts_too(world, text):
+    add_task(world)
+    assert world.say(text, sender=SAM.id, **to_bot()) == ["Task 1 is dropped."]
+    assert world.say("please stop using port 80", reply("Which one then?"), sender=SAM.id, **to_bot()) == [
+        "Which one then?"]
+
+
+APPROVES = "This does not count as a command. To approve, write `approve 1a` and nothing else."
+
+
+@pytest.mark.parametrize("text, answer", [
+    ("approve plan 1a", APPROVES), ("Approved 1a!", APPROVES), ("yes, go ahead with 1a", APPROVES),
+    ("同意1a，谢谢", APPROVES), ("I reject 1a", APPROVES.replace("approve", "reject")),
+    ("1a needs port 81", None), ("what does 1a do?", None), ("ok, but use port 81 in 1a", None)])
+def test_an_approval_that_misses_the_exact_words_gets_them(world, text, answer):
+    world.registry["open_port"] = Port()
+    world.say("publish port 8080", propose(), **to_bot())
+    world.now += 600
+    assert world.say(text) == []                            # Alex
+    assert world.say(text, sender=SAM.id, mentions=frozenset({KIM})) == []
+    assert world.say(text, sender=SAM.id) == ([answer] if answer else [])
+    said = world.say(text, *[] if answer else [reply("I see.")], sender=SAM.id, **to_bot())
+    assert said == [answer or "I see."] and world.store.plan("1a").state == "proposed"
+    plan = world.store.plan("1a").message_id
+    assert world.say("ok", sender=SAM.id, parent=plan) == world.say("approved", sender=SAM.id, **to_bot()) == [APPROVES]
+
+
+def test_a_private_plan_is_not_named_to_a_group_that_nearly_approves_it(world):
+    world.registry["open_port"] = Port()
+    world.say("publish port 8080", propose(), sender=SAM.id, chat=PRIVATE)
+    for text in ("approved", "approve plan 1a"):
+        assert world.say(text, reply("Which plan?"), sender=SAM.id, **to_bot()) == ["Which plan?"]
+    assert world.say("approved", sender=SAM.id, chat=PRIVATE) == [APPROVES]
+
+
 def test_an_edited_stop_counts(world):
     assert world.say("stop", sender=SAM.id, edited=True) == [STOPPED]
 

@@ -44,13 +44,13 @@ def _messages(messages: Iterable[tuple[str, Message]]) -> str:
 def first_prompt(*, now: float, bot: str, requester: str, is_approver: bool, task: Task | None, plan_state: str | None,
                  messages: Iterable[tuple[str, Message]], open_tasks: Iterable[Task], people: Mapping[str, str],
                  operations: Mapping[str, tuple[str, str]], looks: Mapping[str, str], editable: Sequence[str],
-                 follow_up: float) -> str:
+                 follow_up: float, approver: str) -> str:
     """The start of a session.
 
     `requester` is an account ID, `people` maps account IDs to shown names. `operations` maps a name to when it
     needs approval ("never", "unless_approver", "always") and to a text: what it does with which arguments.
     `looks` maps a name to such a text. `open_tasks` is shown as it is, so it must not hold a private task.
-    `follow_up` is how many minutes after an answer no mention is needed.
+    `follow_up` is how many minutes after an answer no mention is needed, `approver` a shown name.
     """
     at_once = ("never", "unless_approver") if is_approver else ("never",)
     about = "It belongs to no task yet. A plain answer needs none, `propose_plan`, `wait` and `finish` add one."
@@ -111,6 +111,18 @@ An entry without a number adds a task and needs `what`. Without `who` it belongs
 after "put on my list: test the page". Only an entry with {_json(bot)} as `who` is your own work.
 In an entry with a number, null leaves a field as it is.
 The states are: {", ".join(STATES)}.
+
+# Commands
+
+Some messages are commands. They take effect without you when they are nothing but these words, with a mention of you:
+- `stop`: everything stops, `resume`: it goes on. This can only {approver}.
+- `stop 7`: task 7 is dropped and its plan taken back. This can {approver} and whoever asked for the task.
+- `tasks`: shows the list, `quiet`: you say nothing here today unless you are mentioned. This can everyone.
+- `approve 7a`, `reject 7a`: decides about plan 7a. This can only {approver}.
+
+You can do none of these yourself, so never say that you did. If somebody wants one of them in other words, name the
+exact word. The exception is a plan: say that its own message tells how to approve it, and never write the words of an
+approval yourself.
 
 # Operations
 

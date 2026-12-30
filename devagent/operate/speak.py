@@ -8,6 +8,8 @@ from .approval import parse_command, says
 from .records import Message
 
 _QUIET = "quiet|be quiet|安静|别说话|不用回复"
+# `stop` in other words. It counts only when it is said to the bot, not every "please stop" is.
+_STOPS = r"(?:please )?stop(?: now| everything| all|(?: task)? ([0-9]{1,6}))?(?: please| now)?|停一下|暂停"
 _ORDER = ("ask", "answer", "followup", "ignore")       # in a batch, the one further left wins
 
 
@@ -76,6 +78,12 @@ def decide(m: Message, view: View, *, is_filter: Callable[[str], bool],
             return Decision("ignore", "follow-up in quiet time")
         return Decision("followup", "the bot just answered the sender")
     return Decision("ignore", "not for the bot")
+
+
+def nearly_stop(text: str) -> str:
+    """The command that these other words for a stop mean, empty when they are none or a command already."""
+    found = None if parse_command(text) else says(_STOPS, text)
+    return f"stop {found[1] or ''}".strip() if found else ""
 
 
 @dataclass

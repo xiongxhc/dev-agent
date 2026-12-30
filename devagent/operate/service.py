@@ -25,7 +25,7 @@ from devagent.operate.operations import Outcome
 from devagent.operate.outbox import Outbox
 from devagent.operate.plans import Plans
 from devagent.operate.records import Message, Plan
-from devagent.operate.speak import Batch, Decision, Pause, View, decide
+from devagent.operate.speak import Batch, Decision, Pause, View, decide, nearly_stop
 from devagent.operate.store import Store
 from devagent.operate.tasklist import parse_filter
 from devagent.operate.turns import Turns
@@ -168,7 +168,7 @@ class Service(Commands):
         def read(chat_id: str) -> None:
             with suppress(FeishuError):    # the inbox has said why
                 self.inbox.read(chat_id, self._take,
-                                lambda m: self._decide(replace(m, private=chat_id == self._private)))
+                                lambda m: self._decide(self._as_stop(replace(m, private=chat_id == self._private))))
             self.inbox.tell_gap(chat_id, self.outbox.post, self.config.timezone)
 
         for chat_id in filter(None, (*self.config.groups, self._private)):
@@ -185,6 +185,7 @@ class Service(Commands):
             m = replace(m, private=True)
         if not (by_approver if m.private else m.chat_id in self.config.groups):
             return
+        m = self._as_stop(m)
         stops_all = by_approver and self._is_stop(m) and self._number(m) is None
         if stops_all:                      # before all that can fail or wait, however often it comes
             with self._ordering:
@@ -240,7 +241,17 @@ class Service(Commands):
         if (m.sender == self.config.approver.id and plain.text != m.text
                 and self._decide(plain).kind in ("approval", "stop", "resume")):
             return Decision("not plain", "a command with formatting, or without the one it had")
+        if decision.kind in ("ask", "followup", "ignore") and not decision.tasks and self._nearly(m):
+            return Decision("not plain", "nearly an approval")
         return decision
+
+    def _addressed(self, m: Message) -> bool:
+        return m.private or self.config.bot.id in m.mentions or bool(m.parent) and self.store.is_ours(m.parent)
+
+    def _as_stop(self, m: Message) -> Message:
+        """The approver's message as the command that it means, when it says `stop` to the bot in other words."""
+        stop = nearly_stop(m.text) if m.sender == self.config.approver.id and not m.from_bot else ""
+        return replace(m, text=stop) if stop and self._addressed(m) else m
 
     def _is_stop(self, m: Message) -> bool:
         command = parse_command(m.text)

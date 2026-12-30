@@ -59,7 +59,7 @@ class Context:
             messages=messages, open_tasks=self.store.tasks(private=work.private), people=self.people(work.chat_id),
             operations={each.name: (each.approval, each.about) for each in self.plans.registry.values()},
             looks={name: about for name, (about, _) in self.extensions.looks.items()}, editable=self.editable,
-            follow_up=self.config.limits.follow_up_minutes)
+            follow_up=self.config.limits.follow_up_minutes, approver=self.config.approver.name)
 
     def plan_state(self, number: int | None) -> str | None:
         """How the plan of this task stands, for the model."""
