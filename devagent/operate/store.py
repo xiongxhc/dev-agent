@@ -171,7 +171,8 @@ class Store:
                           "ORDER BY created DESC, rowid DESC LIMIT ?", chat_id, after, limit)
         return [_message(row) for row in reversed(rows)]
 
-    def said_to(self, person: str, chat_id: str, senders: tuple[str, str], after: float, before: float) -> Message | None:
+    def said_to(self, person: str, chat_id: str, senders: tuple[str, str], after: float,
+                before: float) -> Message | None:
         """The newest message to this person from one of these two bot accounts in that time, unless the service sent it
         itself. That is looked up now: a poll can bring its own post before that is noted."""
         return self._one(_message, "SELECT * FROM messages WHERE chat_id = ? AND from_bot AND sender IN (?, ?) "

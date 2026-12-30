@@ -15,6 +15,7 @@ import pytest
 from devagent.operate.__main__ import main, registry
 from devagent.operate.config import Extensions, load
 from devagent.operate.feishu import Chat, FeishuError
+from devagent.operate.service import Service
 from devagent.operate.store import Store
 from devagent.operate.tasklist import render
 from devagent.operate.worker import WorkerError
@@ -281,6 +282,13 @@ class Outside:
 
 @pytest.fixture
 def outside(monkeypatch):
+    listen = Service._listen
+
+    def listen_and_end(service):
+        listen(service)
+        service.failed = service.inbox.dead                    # a dead connection has an hour otherwise
+
+    monkeypatch.setattr(Service, "_listen", listen_and_end)
     outside = Outside()
     for name in ("Worker", "Feishu", "GitHub"):
         monkeypatch.setattr(f"devagent.operate.__main__.{name}", outside)

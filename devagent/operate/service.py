@@ -138,9 +138,7 @@ class Service(Commands):
 
     def _listen(self) -> None:
         kind = failure(lambda: self.feishu.listen(self.handle), "The listener")
-        while not self.failed:
-            self._end(lambda: f"The listener ended ({kind or 'without an error'})")
-            time.sleep(1)
+        self.inbox.lose(f"The listener ended ({kind or 'without an error'})")
 
     def _end(self, why: Callable[[], str]) -> None:
         """Ends the process if there is a reason, but not while something is at work that a new one would undo or

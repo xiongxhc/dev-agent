@@ -405,8 +405,9 @@ somebody has to ask again.
 
 To end the process, send it SIGTERM, for example with `systemctl stop`. That is safe at any moment:
 messages that are not finished, plans at work and awaited answers are in the data folder, and the next
-`serve` goes on from there. It ends by itself with exit code 1 when its connection to Feishu is dead,
-so let a service manager start it again. A second `serve` on the same data folder does not start.
+`serve` goes on from there. When its connection to Feishu is dead it reads the groups every two
+minutes, and an hour after its start at the earliest it ends by itself with exit code 1, so let a
+service manager start it again. A second `serve` on the same data folder does not start.
 
 Every 30 seconds it writes `status.json` into the data folder, with the time, its state (`running`,
 `paused` or `stopped`), the reason, and the number of open tasks and of plans that wait for approval.

@@ -1356,8 +1356,13 @@ def test_what_the_last_process_left_is_known_before_the_listener_brings_more(wor
     order = []
     monkeypatch.setattr(world.service.inbox, "unfinished", lambda: order.append("left") or [])
     monkeypatch.setattr("devagent.operate.service.time.sleep", lambda seconds: None)
-    world.chat.listen = lambda on_message: order.append("listen")
-    world.service.run()                                    # ends with its listener
+
+    def listen(on_message):
+        order.append("listen")
+        world.service.failed = "the end of this test"
+
+    world.chat.listen = listen
+    world.service.run()
     assert order == ["left", "listen"]
 
 
@@ -1421,20 +1426,21 @@ def test_nothing_begins_after_the_decision_to_end_and_the_next_process_does_it(w
     assert world.port.log == ["open 8080"] and len(world.model.prompts) > prompts
 
 
-def test_the_end_of_the_listener_waits_for_the_work_as_well(world):
-    world.chat.listen, seen = lambda on_message: None, []
-
-    def turn():
-        Thread(target=world.service._listen, daemon=True).start()
-        time.sleep(.2)
-        seen.append(world.service.failed)
-        return reply("Port 80.")
-
-    assert world.say("which port?", turn, **to_bot()) == ["Port 80."] and seen == [""]
-    limit = time.monotonic() + 5
-    while not world.service.failed and time.monotonic() < limit:
-        time.sleep(.02)
-    assert "listener ended" in world.service.failed
+@pytest.mark.parametrize("listen, why", [
+    (lambda on_message: raising(ImportError("no such module")), "ImportError"), (lambda on_message: None, "without an error")])
+def test_a_listener_that_ends_leaves_the_polls_and_a_new_process_comes_after_an_hour(world, caplog, listen, why):
+    for state in ("running", "paused"):                     # the second time a new process did not help either
+        world.chat.listen = listen
+        world.service.catch_up()
+        world.service._listen()
+        assert not world.service.failed and f"The listener ended ({why})" in caplog.text
+        world.chat.said = [world.write(f"which port, {state}?", **to_bot())]
+        assert polled(world, reply("Port 80.")) == ["Port 80."] and status(world)["state"] == state
+        for _ in range(35):
+            polled(world)
+        assert f"The listener ended ({why})" in world.service.failed
+        world.restart()
+    assert "only by polling" in status(world)["reason"]
 
 
 def test_the_status_says_when_the_connection_fails_twice_in_a_day(world):

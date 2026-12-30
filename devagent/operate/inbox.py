@@ -4,6 +4,7 @@ import logging
 from collections.abc import Callable, Iterable
 from dataclasses import replace
 from datetime import datetime, tzinfo
+from math import inf
 from threading import RLock
 
 from devagent.operate.feishu import FeishuError
@@ -125,8 +126,12 @@ class Inbox:
         take(m)
         if (not self.dead and not known and not m.from_bot
                 and max(self._started + _LATE, self._heard) < m.created < self._clock() - _LATE):
-            self._lost, self.dead = m.created, f"Message {m.id} never came through the connection to Feishu"
-            log.error("%s, from now on the polls bring what is written", self.dead)
+            self.lose(f"Message {m.id} never came through the connection to Feishu", m.created)
+
+    def lose(self, why: str, since: float = inf) -> None:
+        """The connection is dead, until the listener brings something newer. After the listener's end it never does."""
+        self._lost, self.dead = since, why
+        log.error("%s, from now on the polls bring what is written", why)
 
     def give_up(self) -> str:
         """Why a new process is needed for the connection, empty while that has time. A poll brings every message two
