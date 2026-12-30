@@ -1314,6 +1314,23 @@ def test_a_call_that_fails_after_the_awaited_answer_is_not_the_end_of_the_work(w
     assert world.registry["open_port"].log == ["open 8080"] and world.store.get("unfinished") == {}
 
 
+@pytest.mark.parametrize("state", ["rejected", "expired", "undone"])
+@pytest.mark.parametrize("dies", [False, True], ids=["a call that fails", "a restart"])
+def test_an_awaited_answer_is_not_taken_for_the_one_of_a_plan_that_is_over(world, dies, state):
+    """The model asks once more in the words of the old plan, they stand in its session."""
+    ask_alex(world)
+    words = {"port": "8080", "what": "Can you open port 8080?"}
+    world.store.add_plan(1, asked_by=SAM.id, operations=[{"name": "open_port", "args": words}], files={}, base="c0")
+    world.store.change_plan("1a", state=state)
+    if dies:
+        with pytest.raises(Killed):
+            world.say("done, 8080 is open", meant(), lambda: raising(Killed()))
+        assert restarted(world, reply("I publish it.")) == ["I publish it."]
+    else:
+        assert world.say("done, 8080 is open", meant(), BROKEN) == [LATER]
+        assert pass_by(world, 8, reply("I publish it.")) == ["I publish it."]
+
+
 def two_questions(world):
     """Tasks 1 and 2 both wait for Alex."""
     world.registry["open_port"] = Port()

@@ -267,8 +267,10 @@ class Inbox:
                                                 for state in PLAN_STATES for plan in self._store.plans(state))
 
     def _a_plan_goes_on(self, m: Message, entry: dict) -> bool:
-        """Whether its batch was the answer that a plan had asked for. The plan goes on without the messages."""
+        """Whether its batch was the answer that a plan had asked for. The plan goes on without the messages. Only the
+        question of a plan has an end, the model can ask in the same words."""
         last, waits = entry.get("last", m.id), [self._store.wait(task, m.sender) for task in entry["tasks"]]
-        return any(item["args"].get("what") == wait.what for wait in waits if wait and wait.answered_by == last
+        return any(item["args"].get("what") == wait.what
+                   for wait in waits if wait and wait.until < inf and wait.answered_by == last
                    for state in PLAN_STATES for plan in self._store.plans(state) if plan.task == wait.task
                    for item in plan.operations)
