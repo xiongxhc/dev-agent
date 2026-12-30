@@ -145,10 +145,14 @@ class Inbox:
 
     @property
     def deaf(self) -> str:
-        """What is wrong when a new process did not help either: it had to end too, or has the same trouble."""
-        last, times = self._store.get("deaf", [0, 0])
-        lasts = times + bool(self.dead) > 1 and self._clock() < last + _DAY
-        return "Messages arrive only by polling, is a second listener running?" if lasts else ""
+        """What is wrong when a new process did not help either: it had to end too, or has the same trouble. One that
+        has heard something and is not dead after an hour did help."""
+        now, (last, times) = self._clock(), self._store.get("deaf", [0, 0])
+        works = self._heard and not self.dead and now > self._started + 3600
+        if works or times + bool(self.dead) < 2 or now >= last + _DAY:
+            return ""
+        why = f". {self.dead}" if self._lost == inf else ", is a second listener running?"
+        return f"Messages arrive only by polling{why}"
 
     # messages that are not finished
 

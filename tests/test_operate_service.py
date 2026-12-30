@@ -1624,7 +1624,10 @@ def test_a_listener_that_ends_leaves_the_polls_and_a_new_process_comes_after_an_
         world.service._listen()
         assert not world.service.failed and f"The listener ended ({why})" in caplog.text
         world.chat.said = [world.write(f"which port, {state}?", **to_bot())]
-        assert polled(world, reply("Port 80.")) == ["Port 80."] and status(world)["state"] == state
+        assert polled(world, reply("Port 80.")) == ["Port 80."]
+        found = status(world)
+        assert (found["state"], found["reason"]) == (state, "" if state == "running" else
+                                                     f"Messages arrive only by polling. The listener ended ({why})")
         for _ in range(35):
             polled(world)
         assert f"The listener ended ({why})" in world.service.failed
@@ -1643,6 +1646,18 @@ def test_the_status_says_when_the_connection_fails_twice_in_a_day(world):
         assert status(world)["state"] == state
     assert "second listener" in status(world)["reason"]
     world.now += 86400
+    assert status(world)["state"] == "running"
+
+
+def test_the_status_is_quiet_again_an_hour_after_the_listener_works_again(world):
+    for _ in range(2):
+        missed(world)
+        world.now += 3600
+        world.service.catch_up()
+        world.restart()
+    assert world.say("which port?", reply("Port 80."), **to_bot()) == ["Port 80."]
+    assert status(world)["state"] == "paused"               # a second listener leaves some messages to this one
+    world.now += 3600
     assert status(world)["state"] == "running"
 
 
