@@ -181,10 +181,10 @@ class Store:
             chat_id, *senders, after, before, json.dumps(person)))]
 
     def unheard(self, m: Message) -> list[Message]:
-        """What the people whom this message mentions wrote after it and nothing was done about."""
+        """What quotes this message, or was written after it by the people whom it mentions, and nothing was done about."""
         return [_message(row) for row in self._rows(
             "SELECT * FROM messages WHERE chat_id = ? AND created > ? AND kind = 'ignore' ORDER BY created",
-            m.chat_id, m.created) if row["sender"] in m.mentions]
+            m.chat_id, m.created) if row["parent"] == m.id or row["sender"] in m.mentions]
 
     def last_time(self, chat_id: str) -> float:
         rows = self._rows("SELECT max(created) FROM messages WHERE chat_id = ?", chat_id)

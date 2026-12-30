@@ -1020,15 +1020,19 @@ def test_an_answer_to_another_program_leaves_the_question_of_a_task_open(world):
     assert [wait.what for wait in world.store.questions(1)] == ["Can you open port 8080?"]
 
 
-def test_an_answer_that_is_here_before_the_question_of_another_program_is_heard_once(world):
+@pytest.mark.parametrize("sender, quoted", [(ALEX, False), (ALEX, True), (KIM, True)])
+def test_an_answer_that_is_here_before_the_question_of_another_program_is_heard_once(world, sender, quoted):
     world.service.catch_up()
     questions = [replace(world.write(text, mentions=frozenset({ALEX}), from_bot=True), sender="cli_app")
                  for text in ("@Alex can you open port 8790?", "@Alex is it open?")]
     world.now += 60
-    assert world.say("lunch?", sender=KIM) == [] and world.say("done, 8790 is open") == []
+    parent = questions[0].id if quoted else None
+    assert world.say("lunch?", sender=KIM) == []
+    assert world.say("done, 8790 is open", sender=sender, parent=parent) == []
     world.chat.said = questions                             # only now a poll brings them
-    assert polled(world, meant("other", None), reply("Thanks, I go on.")) == ["Thanks, I go on."]
-    assert world.model.prompts[-1].count('"text": "done, 8790 is open"') == 1 and polled(world) == []
+    checks = [] if quoted else [meant("answer", None)]
+    assert polled(world, *checks, reply("Thanks, I go on.")) == ["Thanks, I go on."]
+    assert world.model.prompts[-1].count('done, 8790 is open"') == 1 and polled(world) == []
 
 
 def test_what_another_program_said_can_be_quoted_and_is_over_after_three_days(world):

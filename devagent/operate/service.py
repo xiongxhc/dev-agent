@@ -215,7 +215,7 @@ class Service(Commands):
         # The polls are late with what another program asks through the bot, so the answer can be here already.
         for each in self.store.unheard(m) if m.from_bot else ():
             decision = self._decide(each)
-            if decision.kind != "ignore" and self.turns.context.asked(each):
+            if decision.kind != "ignore" and (each.parent == m.id or self.turns.context.asked(each)):
                 self.inbox.begin(each, decision)
                 failure(lambda: self._dispatch(each, decision), f"Message {each.id}")
 
