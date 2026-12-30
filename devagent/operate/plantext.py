@@ -2,6 +2,7 @@
 
 import difflib
 import re
+from collections.abc import Iterable
 
 from .operations import Operation
 from .outbox import key_in, size
@@ -73,6 +74,11 @@ def _still_open(outcome: str) -> str:
     return "\n".join(parts)
 
 
+def numbered(lines: Iterable[str]) -> str:
+    """What the operations do, one line for each."""
+    return "\n".join(f"{number}. {plain(line)}" for number, line in enumerate(lines, start=1))
+
+
 def asked_by(plan: Plan, task: Task) -> str:
     """Who wanted it first, and whose message led to this plan when that was somebody else: an answer, or a wish of
     their own. The rights are always those of the second one."""
@@ -83,7 +89,7 @@ def describe(plan: Plan, task: Task, before: dict[str, bytes], registry: dict[st
     """What the plan does, and its changes."""
     lines = [registry[item["name"]].describe(plan, item["args"]) for item in plan.operations]
     text = [f"Plan {plan.name}, {asked_by(plan, task)}: {plain(task.what)}",
-            "\n".join(f"{number}. {plain(line)}" for number, line in enumerate(lines, start=1))]
+            numbered(lines)]
     changes = [_diff(path, before.get(path), after) for path, after in plan.files.items()]
     if changes:
         text.append(f"Files: {', '.join(name for name, _ in changes)}")

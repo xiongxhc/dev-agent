@@ -12,7 +12,7 @@ from string import ascii_lowercase
 from .approval import Command, refusal
 from .operations import OVER, Operation, Outcome, WaitForAnswer, carry_out, check_plan, needs_approval, step_line
 from .outbox import key_in
-from .plantext import asked_by, describe, plain, plain_lines, proposal
+from .plantext import asked_by, describe, numbered, plain, plain_lines, proposal
 from .records import Message, Plan, Rejected, Task, Wait
 
 log = logging.getLogger(__name__)
@@ -156,7 +156,9 @@ class Plans:
             return refused(self._store.plan(plan.name)), None
         if state == "rejected":
             return f"Plan {plan.name} is rejected." + f" Plan {older} goes on." * bool(older), None
-        return f"Plan {plan.name} is approved.", plan.name
+        # What runs now, in the words of the plan: another text can have looked like it.
+        steps = numbered(step_line(plan, self.registry, index) for index in range(len(plan.operations)))
+        return f"Plan {plan.name} is approved:\n\n{steps}", plan.name
 
     def run(self, name: str, again: bool = False) -> None:
         """Carries the plan out as far as it goes now. Call it again while it waits and after a

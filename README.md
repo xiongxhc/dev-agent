@@ -399,7 +399,9 @@ These messages take effect at once, also while the model works:
 | `quiet` | everyone | for the rest of the day it reacts here only to mentions and to answers it waits for |
 
 An approval counts only in plain words of the approver's own, written after the plan was shown or as a
-reply to it. Opening a pull request needs none when the approver asks for it, and an operation of the
+reply to it. The answer names what was approved, so a wrong one can be stopped at once.
+
+Opening a pull request needs none when the approver asks for it, and an operation of the
 extensions file can be free in the same way. It needs one all the same when the request is more than 30
 minutes old, when the approver's own words do not name it (`restart` for a restart, a quoted line does
 not count), and once somebody else had a turn in that conversation with the model. The report of a

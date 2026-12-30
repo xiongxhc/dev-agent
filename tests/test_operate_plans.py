@@ -465,6 +465,20 @@ def test_an_approval_from_before_the_diff_was_there_does_not_count(world):
     assert decide(world, "approve 1a")[1] == "1a"
 
 
+def test_the_answer_to_an_approval_names_what_was_approved(world):
+    """The approver can have read another text that only looked like this plan, and can stop it now."""
+    world.propose(operations=[{"name": "open", "args": {}}, {"name": "publish", "args": {"text": "port *8080*"}}])
+    steps = "1. Open\n2. Publish port \\*8080\\*"
+    assert f"\n\n{steps}\n\n" in world.chat.posts[0][1]
+    assert decide(world, "approve 1a") == (f"Plan 1a is approved:\n\n{steps}", "1a")
+
+
+def test_an_approval_counts_also_when_an_operation_can_no_longer_say_what_it_does(world):
+    world.propose("publish")
+    world.registry["publish"].describe = lambda plan, args: 1 / 0
+    assert decide(world, "approve 1a") == ("Plan 1a is approved:\n\n1. publish", "1a")
+
+
 def test_while_everything_is_stopped_an_approval_is_not_used_up(world):
     world.propose("publish")
     world.halted = True
@@ -904,7 +918,7 @@ def test_a_plan_does_not_fit_when_the_older_one_was_finished_before_its_approval
     world.plans.run(name)
     assert state(world, "1a") == "done" and [plan for plan, *_ in world.reports] == ["1a"]
     posts = len(world.chat.posts)
-    assert decide(world, "approve 1b", chat_id="oc_private") == ("Plan 1b is approved.", "1b")
+    assert decide(world, "approve 1b", chat_id="oc_private") == ("Plan 1b is approved:\n\n1. Restart", "1b")
     world.restart()                                     # before anybody was answered
     until_quiet(world)
     assert state(world, "1b") == "undone" and task_of(world, "1a") == ("working", "plan 1a is done")
