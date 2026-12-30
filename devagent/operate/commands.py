@@ -6,7 +6,7 @@ import unicodedata
 from datetime import datetime, timedelta
 from string import ascii_lowercase
 
-from devagent.operate.approval import parse_command
+from devagent.operate.approval import Command, parse_command, refusal
 from devagent.operate.lanes import failure
 from devagent.operate.records import Message, Task
 from devagent.operate.tasklist import parse_filter, render
@@ -15,9 +15,13 @@ _GOING = ("approved", "running", "waiting")     # states of a plan at work
 
 
 _AGAIN = "What waited for that goes on by itself, everything else needs a new message."
-# What is left of a message that is nothing but a yes or a no to a plan, without the plan's name.
-_SAID = re.compile(r"(?:(?P<no>reject(?:ed)?|拒绝|不同意)|(?P<yes>approved?|批准|同意)|(?P<ok>go ahead|yes|okay|ok|好的|可以)"
-                   r"|thank you|thanks|please|with|plan|the|it|i|计划|请|谢谢|[\W_])+")
+_NO_COMMAND = "This does not count as a command."
+# The name of a plan, 1a, also right behind a word but not as a part of 11a.
+_NAME = re.compile(r"(?<![0-9])[0-9]{1,6}[a-z](?![a-z0-9])")
+# What is left without the names when a message is nothing but a yes or a no to plans. A ? makes it a question.
+_SAID = re.compile(r"(?:(?P<no>reject(?:ed)?|拒绝|不同意)"
+                   r"|(?P<yes>app?rov(?:ed?)?|agreed?|go ahead|yes|okay|ok|批准|同意|好的?|可以)"
+                   r"|thank you|thanks|please|with|and|now|plan|the|it|i|计划|请|谢谢|和|吧|[^\w?]|_)+")
 
 
 class Commands:
@@ -196,22 +200,32 @@ class Commands:
         self._say(m, "I am quiet here for the rest of the day. A mention still reaches me.")
 
     def _nearly(self, m: Message) -> str:
-        """The command that a yes or no of the approver misses: `approve 1a`. Empty when no plan waits for it."""
+        """What the approver hears when a yes or a no to a plan misses the exact words, empty when it is something else.
+        They get the words only for plans that they named or quoted. Those for another one they would copy, and approve
+        what they never meant."""
         others = m.mentions and self.config.bot.id not in m.mentions
         if m.sender != self.config.approver.id or m.from_bot or others or parse_command(m.text):
             return ""
         text = unicodedata.normalize("NFKC", m.text).lower()
-        waiting = [plan for plan in self.store.plans("proposed") if self._task(m, plan.task)]
-        plans = [plan for plan in waiting if plan.name in text or m.parent and m.parent == plan.message_id]
-        said = _SAID.fullmatch(text.replace(plans[0].name, " ") if plans else text)
-        if said and not plans and (said["yes"] or said["no"]) and self._addressed(m):
-            plans = waiting
-        if not said or len(plans) != 1 or not any(said.groups()):
+        names, said = [*dict.fromkeys(_NAME.findall(text))], _SAID.fullmatch(_NAME.sub(" ", text))
+        if not said or not any(said.groups()):
             return ""
-        return f"{'reject' if said['no'] else 'approve'} {plans[0].name}"
+        kind, quoted = "reject" if said["no"] else "approve", self.store.plan_for_message(m.parent)
+        if quoted and self._task(m, quoted.task):
+            other = names[0] if names and quoted.name not in names else None
+            refused = refusal(Command(kind, other), m, quoted, approver=self.config.approver.id, now=self.clock(),
+                              shown=None, hours=self.config.limits.plan_hours)
+            if refused:
+                return refused             # it is not open any more, or not the one that is named
+            names = names or [quoted.name]
+        waiting = [plan.name for plan in self.store.plans("proposed") if self._task(m, plan.task)]
+        words = [f"`{kind} {name}`" for name in names if name in waiting][:3]
+        if not words:
+            return ""
+        if len(names) > 1 and all(said.groups()):          # "approve 1a, reject 2a"
+            return f"{_NO_COMMAND} Send one message for each plan."
+        end = ", each in a message of its own." if len(words) > 1 else " and nothing else."
+        return f"{_NO_COMMAND} To {kind}, write {' and '.join(words)}{end}"
 
     def _not_plain(self, m: Message) -> None:
-        meant = self._nearly(m)
-        self._say(m, "This does not count as a command. " + (
-            f"To {meant.split()[0]}, write `{meant}` and nothing else." if meant else "Send it again as plain text."),
-            keep=True)
+        self._say(m, self._nearly(m) or f"{_NO_COMMAND} Send it again as plain text.", keep=True)

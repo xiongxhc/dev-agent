@@ -327,18 +327,75 @@ APPROVES = "This does not count as a command. To approve, write `approve 1a` and
 @pytest.mark.parametrize("text, answer", [
     ("approve plan 1a", APPROVES), ("Approved 1a!", APPROVES), ("yes, go ahead with 1a", APPROVES),
     ("同意1a，谢谢", APPROVES), ("I reject 1a", APPROVES.replace("approve", "reject")),
-    ("1a needs port 81", None), ("what does 1a do?", None), ("ok, but use port 81 in 1a", None)])
+    ("ok, reject 1a", APPROVES.replace("approve", "reject")), ("aprove 1a", APPROVES), ("1a approv", APPROVES),
+    ("approve 1a now", APPROVES), ("I agree with 1a", APPROVES), ("好，1a", APPROVES), ("1a 同意吧", APPROVES),
+    ("1a needs port 81", None), ("what does 1a do?", None), ("ok, but use port 81 in 1a", None), ("1a ok?", None),
+    ("1a approved？", None), ("approve 1a if the page is up", None), ("approve 1a tomorrow", None),
+    ("approved 11a", None), ("1ab ok", None), ("approved 1a. " + "Then look at the page and tell us. " * 9, None)])
 def test_an_approval_that_misses_the_exact_words_gets_them(world, text, answer):
-    world.registry["open_port"] = Port()
-    world.say("publish port 8080", propose(), **to_bot())
-    world.now += 600
+    open_plans(world, "8080")
     assert world.say(text) == []                            # Alex
     assert world.say(text, sender=SAM.id, mentions=frozenset({KIM})) == []
     assert world.say(text, sender=SAM.id) == ([answer] if answer else [])
     said = world.say(text, *[] if answer else [reply("I see.")], sender=SAM.id, **to_bot())
     assert said == [answer or "I see."] and world.store.plan("1a").state == "proposed"
-    plan = world.store.plan("1a").message_id
-    assert world.say("ok", sender=SAM.id, parent=plan) == world.say("approved", sender=SAM.id, **to_bot()) == [APPROVES]
+    assert world.say("ok", sender=SAM.id, parent=world.store.plan("1a").message_id) == [APPROVES]
+
+
+def open_plans(world, *ports):
+    """Plans 1a, 2a and so on wait for approval, each from a request of its own."""
+    world.registry["open_port"] = world.port = Port()
+    for port in ports:
+        world.say(f"publish port {port}", propose(port), **to_bot())
+        world.now += 600
+
+
+EACH = ("This does not count as a command. To approve, write `approve 1a` and `approve 2a`, each in a message of its "
+        "own.")
+ONE_BY_ONE = "This does not count as a command. Send one message for each plan."
+
+
+@pytest.mark.parametrize("text, answer", [
+    ("approve 1a, 2a", EACH), ("approve 1a and 2a", EACH), ("1a and 2a approved", EACH), ("同意 1a 2a", EACH),
+    ("1a和2a，好的", EACH), ("reject 1a/2a", EACH.replace("approve", "reject")),
+    ("approve 1a, 2a, 3a, 4a", EACH.replace("2a`,", "2a` and `approve 3a`,")),              # three are enough
+    ("approve 1a and 9a", APPROVES), ("approve 1a\nreject 2a", ONE_BY_ONE), ("1a 同意，2a 不同意", ONE_BY_ONE),
+    ("approve 8a, reject 9a", None)])
+def test_each_plan_that_an_approval_names_gets_its_words(world, text, answer):
+    open_plans(world, "8080", "8081", "8082", "8083")
+    assert world.say(text, sender=SAM.id) == ([answer] if answer else [])
+    assert [plan.name for plan in world.store.plans("proposed")] == ["1a", "2a", "3a", "4a"]
+
+
+@pytest.mark.parametrize("state", ["expired", "replaced", "rejected", "done"])
+def test_a_yes_to_a_plan_that_is_not_open_any_more_gets_the_answer_of_the_exact_word(world, state):
+    open_plans(world, "8080", "8081")
+    old = world.store.change_plan("1a", state=state).message_id
+    exact = world.say("approve", sender=SAM.id, parent=old)
+    assert exact[0].startswith("Plan 1a ") and state in exact[0]
+    for text in ("approved", "ok", "同意，谢谢", "yes, approve 1a please"):
+        assert world.say(text, sender=SAM.id, parent=old) == exact
+    assert world.say("approved 2a", sender=SAM.id, parent=old) == ["Your message quotes plan 1a but names 2a."]
+
+
+@pytest.mark.parametrize("text", ["approved", "I approve", "同意，谢谢"])
+def test_a_yes_to_something_else_never_gets_the_words_for_an_open_plan(world, text):
+    """Sam would copy them, and a port would be open that they never agreed to."""
+    open_plans(world, "8080")
+    expired = world.store.plan("1a").message_id
+    world.now += 23 * 3600
+    open_plans(world, "8081")
+    world.now += 3600
+    status(world)
+    assert "Plan 1a has expired" in world.say(text, sender=SAM.id, parent=expired)[0]
+    asked_by_another_program(world, "@Sam may I merge the change of the docs?", SAM.id)
+    quoted = {"sender": SAM.id, "parent": world.chat.said[0].id}
+    assert world.say(text, reply("I pass it on."), **quoted) == ["I pass it on."]
+    assert "may I merge the change" in world.model.prompts[-1]
+    own = world.chat.posts[-1].id
+    for where in ({"parent": own}, to_bot(), to_bot(chat=OTHER_TEAM), {"chat": PRIVATE}):
+        assert world.say(text, reply("To what?"), sender=SAM.id, **where) == ["To what?"]
+    assert world.store.plan("2a").state == "proposed" and world.port.log == []
 
 
 @pytest.mark.parametrize("quotes", [False, True])
@@ -358,7 +415,7 @@ def test_a_private_plan_is_not_named_to_a_group_that_nearly_approves_it(world):
     world.say("publish port 8080", propose(), sender=SAM.id, chat=PRIVATE)
     for text in ("approved", "approve plan 1a"):
         assert world.say(text, reply("Which plan?"), sender=SAM.id, **to_bot()) == ["Which plan?"]
-    assert world.say("approved", sender=SAM.id, chat=PRIVATE) == [APPROVES]
+    assert world.say("approve plan 1a", sender=SAM.id, chat=PRIVATE) == [APPROVES]
 
 
 def test_an_edited_stop_counts(world):
@@ -984,11 +1041,10 @@ def test_a_question_stays_open_whatever_else_becomes_of_its_task(world, answers,
     assert "still open" not in world.model.prompts[-1] and world.store.questions(1) == []
 
 
-def asked_by_another_program(world):
+def asked_by_another_program(world, text="@Alex can you open port 8790?", person=ALEX):
     """It posts through the same app, and only a poll brings that."""
     world.service.catch_up()
-    world.chat.said = [replace(world.write("@Alex can you open port 8790?", mentions=frozenset({ALEX}), from_bot=True),
-                               sender="cli_app")]
+    world.chat.said = [replace(world.write(text, mentions=frozenset({person}), from_bot=True), sender="cli_app")]
     world.now += 120
     assert polled(world) == []
 
@@ -2557,7 +2613,9 @@ def test_an_approval_as_a_reply_to_the_plan_is_no_answer_to_another_question(wor
     world.say("publish port 8080", propose(), **to_bot())
     add_task(world)
     wait_for(world, 2)
-    world.say("同意", reply(), sender=SAM.id, parent=world.store.plan("1a").message_id)
+    plan = world.store.plan("1a").message_id
+    assert world.say("approved", sender=SAM.id, parent=plan) == [APPROVES]
+    world.say("同意", reply(), sender=SAM.id, parent=plan)
     assert world.port.log == ["open 8080"] and world.store.wait(2, SAM.id).answered_by is None
 
 

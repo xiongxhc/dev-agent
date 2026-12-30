@@ -244,7 +244,8 @@ class Service(Commands):
         if (m.sender == self.config.approver.id and plain.text != m.text
                 and self._decide(plain).kind in ("approval", "stop", "resume")):
             return Decision("not plain", "a command with formatting, or without the one it had")
-        if decision.kind in ("ask", "followup", "ignore") and not decision.tasks and self._nearly(m):
+        if decision.kind in ("ask", "followup", "ignore") and self._nearly(m) and (
+                not decision.tasks or self.store.plan_for_message(m.parent)):      # a quote says what it is about
             return Decision("not plain", "nearly an approval")
         return decision
 
