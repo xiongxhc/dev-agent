@@ -157,7 +157,8 @@ def test_only_the_last_words_of_the_person_who_was_asked_count():
 
 def test_the_model_knows_the_commands_and_that_it_can_do_none_of_them():
     part = " ".join(first_prompt(**GIVEN).split("# Commands")[1].split("# Operations")[0].split())
-    assert all(f"`{word}`" in part for word in ("stop", "stop 7", "resume", "tasks", "quiet", "approve 7a", "reject 7a"))
+    for word in ("stop", "stop 7", "resume", "tasks", "quiet", "approve 7a", "reject 7a"):
+        assert f"`{word}`" in part
     assert "You can do none of these yourself, so never say that you did." in part and "only Sam" in part
     assert "never write the words of an approval yourself" in part
 
@@ -165,8 +166,8 @@ def test_the_model_knows_the_commands_and_that_it_can_do_none_of_them():
 @pytest.mark.parametrize("minutes", [5, 2.5])
 def test_what_needs_an_answer_goes_with_wait(minutes):
     ends = " ".join(first_prompt(**GIVEN | {"follow_up": minutes}).split("# How a turn ends")[1].split())
-    assert ("Whatever needs an answer goes with `wait`, also a question back to the person you work for. After a `reply` you "
-            f"hear people for {minutes} minutes only, after that they have to mention you.") in ends
+    assert ("Whatever needs an answer goes with `wait`, also a question back to the person you work for. After a `reply` "
+            f"you hear people for {minutes} minutes only, after that they have to mention you.") in ends
 
 
 def test_the_model_asks_for_words_when_it_gets_something_that_it_cannot_open():
@@ -178,8 +179,9 @@ def test_the_model_asks_for_words_when_it_gets_something_that_it_cannot_open():
 
 def test_what_was_written_in_pieces_is_judged_together():
     given = {"bot": "Dev Agent", "messages": MESSAGES, "waiting": ["task 7 waits for Alex"]}
-    assert ("Judge only the last 3 messages of whoever wrote the last one, all of them together: an earlier one can be what "
-            "you wait for. Everything before that is background.") in " ".join(meant_prompt(**given, together=3).split())
+    prompt = " ".join(meant_prompt(**given, together=3).split())
+    assert ("Judge only the last 3 messages of whoever wrote the last one, all of them together: an earlier one can be "
+            "what you wait for. Everything before that is background.") in prompt
 
 
 def test_a_new_plan_replaces_the_one_of_the_same_task():
