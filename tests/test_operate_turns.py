@@ -2,6 +2,7 @@
 given answers."""
 
 import json
+import time
 from contextlib import closing
 from dataclasses import replace
 from datetime import datetime
@@ -963,6 +964,13 @@ def test_a_question_of_the_approver_starts_nothing_that_somebody_else_wanted(ben
     ("it says `failed`, restart web", True), ("```\nfailed\n```\nrestart it", True)])
 def test_what_the_approver_quotes_is_not_what_they_ask_for(bench, text, starts):
     assert len(bench.ask(text, propose(), sender=SAM.id)) == (not starts) and bench.ran == ["1a"] * starts
+
+
+def test_a_long_run_of_backticks_takes_no_time(bench):
+    """Nothing else runs while a pattern is at work, so nobody could stop the bot."""
+    begin = time.perf_counter()
+    assert bench.ask("restart web " + "`" * 30_000, propose(), sender=SAM.id) == [] and bench.ran == ["1a"]
+    assert time.perf_counter() - begin < 2
 
 
 def test_a_change_that_nothing_carries_out_is_never_part_of_a_plan(bench):

@@ -37,7 +37,8 @@ _LOOKS, _REJECTIONS = 6, 3                 # for what one person wrote
 _RESULT = 8000                             # characters of what a look finds
 _OLD = 30 * 60                             # seconds after which the approver's word starts nothing by itself
 # A block of code, a quote up to the next empty line as Markdown shows it, code in a line, crossed out words.
-_NOT_OWN = re.compile(r"^ *(`{3,}|~{3,}).*?(?:^ *\1|\Z)|^ *>.*?(?:\n\s*\n|\Z)|(`+).+?\2|~~.+?~~", re.M | re.S)
+_NOT_OWN = re.compile(r"^ *(`{3,}|~{3,}).*?(?:^ *\1|\Z)|^ *>.*?(?:\n\s*\n|\Z)|(?<!`)(`+)(?!`).+?(?<!`)\2(?!`)|~~.+?~~",
+                      re.M | re.S)
 
 
 class _Stopped(Exception):
