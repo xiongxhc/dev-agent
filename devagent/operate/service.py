@@ -212,6 +212,12 @@ class Service(Commands):
         log.info("Message %s: %s, %s", m.id, decision.kind, decision.reason)
         # It is saved, so sending it again would change nothing. The next process takes it up.
         failure(lambda: self._dispatch(m, decision), f"Message {m.id}")
+        # The polls are late with what another program asks through the bot, so the answer can be here already.
+        for each in self.store.unheard(m) if m.from_bot else ():
+            decision = self._decide(each)
+            if decision.kind != "ignore" and self.turns.context.asked(each):
+                self.inbox.begin(each, decision)
+                failure(lambda: self._dispatch(each, decision), f"Message {each.id}")
 
     def _dispatch(self, m: Message, decision: Decision) -> None:
         command = {"stop": self._stop, "resume": self._resume, "approval": self._approval, "tasks": self._tasks,

@@ -180,6 +180,12 @@ class Store:
                          "AND id NOT IN (SELECT message_id FROM sent) ORDER BY created DESC LIMIT 1",
                          chat_id, *senders, after, before, json.dumps(person))
 
+    def unheard(self, m: Message) -> list[Message]:
+        """What the people whom this message mentions wrote after it and nothing was done about."""
+        return [_message(row) for row in self._rows(
+            "SELECT * FROM messages WHERE chat_id = ? AND created > ? AND kind = 'ignore' ORDER BY created",
+            m.chat_id, m.created) if row["sender"] in m.mentions]
+
     def last_time(self, chat_id: str) -> float:
         rows = self._rows("SELECT max(created) FROM messages WHERE chat_id = ?", chat_id)
         return rows[0][0] or 0.0
@@ -297,7 +303,7 @@ class Store:
                          "ORDER BY asked DESC LIMIT 1", task)
 
     def needless(self) -> list[Wait]:
-        """The questions without an answer whose task was closed in the meantime. One of a plan has an end of its own."""
+        """The questions without an answer whose task was closed since. One of a plan has an end of its own."""
         return [_wait(row) for row in self._rows(
             "SELECT * FROM waits WHERE answered_by IS NULL AND until > 0 AND until <= ? "
             "AND task IN (SELECT number FROM tasks WHERE state IN (?, ?))", self._clock(), *_CLOSED)]

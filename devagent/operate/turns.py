@@ -167,8 +167,8 @@ class Turns:
             self._has_answered(work)
 
     def look_after(self) -> None:
-        """Every 30 seconds after `Outbox.again`, on the lane `turn`: nobody can answer a question that was given up, and
-        nobody has to answer one whose task is closed."""
+        """Every 30 seconds after `Outbox.again`, on the lane `turn`: nobody can answer a question that was given up,
+        and nobody has to answer one whose task is closed."""
         asked = self.store.get("asked", {})
         for key, (task, person, question) in list(asked.items()):
             if self.outbox.kept(key):

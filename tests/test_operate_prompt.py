@@ -166,8 +166,8 @@ def test_the_model_knows_the_commands_and_that_it_can_do_none_of_them():
 @pytest.mark.parametrize("minutes", [5, 2.5])
 def test_what_needs_an_answer_goes_with_wait(minutes):
     ends = " ".join(first_prompt(**GIVEN | {"follow_up": minutes}).split("# How a turn ends")[1].split())
-    assert ("Whatever needs an answer goes with `wait`, also a question back to the person you work for. After a `reply` "
-            f"you hear people for {minutes} minutes only, after that they have to mention you.") in ends
+    assert ("Whatever needs an answer goes with `wait`, also a question back to the person you work for. After a "
+            f"`reply` you hear people for {minutes} minutes only, after that they have to mention you.") in ends
 
 
 def test_the_model_asks_for_words_when_it_gets_something_that_it_cannot_open():

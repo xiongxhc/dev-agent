@@ -990,6 +990,17 @@ def test_an_answer_to_what_another_program_asked_through_the_bot_is_heard(world)
     assert world.say("lunch?") == []                        # he has his answer, so this is not even checked
 
 
+def test_an_answer_that_is_here_before_the_question_of_another_program_is_heard_once(world):
+    world.service.catch_up()
+    questions = [replace(world.write(text, mentions=frozenset({ALEX}), from_bot=True), sender="cli_app")
+                 for text in ("@Alex can you open port 8790?", "@Alex is it open?")]
+    world.now += 60
+    assert world.say("lunch?", sender=KIM) == [] and world.say("done, 8790 is open") == []
+    world.chat.said = questions                             # only now a poll brings them
+    assert polled(world, meant("other", None), reply("Thanks, I go on.")) == ["Thanks, I go on."]
+    assert world.model.prompts[-1].count('"text": "done, 8790 is open"') == 1 and polled(world) == []
+
+
 def test_what_another_program_said_can_be_quoted_and_is_over_after_three_days(world):
     asked_by_another_program(world)
     parent = world.chat.said[0].id
@@ -1574,7 +1585,8 @@ def test_nothing_begins_after_the_decision_to_end_and_the_next_process_does_it(w
 
 
 @pytest.mark.parametrize("listen, why", [
-    (lambda on_message: raising(ImportError("no such module")), "ImportError"), (lambda on_message: None, "without an error")])
+    (lambda on_message: raising(ImportError("no such module")), "ImportError"),
+    (lambda on_message: None, "without an error")])
 def test_a_listener_that_ends_leaves_the_polls_and_a_new_process_comes_after_an_hour(world, caplog, listen, why):
     for state in ("running", "paused"):                     # the second time a new process did not help either
         world.chat.listen = listen

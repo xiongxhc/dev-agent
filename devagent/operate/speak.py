@@ -124,7 +124,8 @@ class Pause:
             strongest = min(batch.decision, decision, key=lambda d: _ORDER.index(d.kind))
             tasks = dict.fromkeys(batch.decision.tasks + decision.tasks)       # each one once
             batch.decision = replace(strongest, tasks=tuple(tasks))
-            batch.messages.append(m)
+            if m not in batch.messages:
+                batch.messages.append(m)
             self._open[key] = now, batch
             return True
 
