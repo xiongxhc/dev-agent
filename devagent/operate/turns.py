@@ -14,6 +14,7 @@ from dataclasses import replace
 from math import inf
 from threading import Lock
 
+from devagent.operate.approval import looks_like_a_plan
 from devagent.operate.calls import CHECK, Calls, Paused
 from devagent.operate.config import Config, Extensions, Repository
 from devagent.operate.context import Context
@@ -209,7 +210,7 @@ class Turns:
         except (_Stopped, Paused, WorkerError, Rejected, Failed, Waiting) as error:
             log.warning("Plan %s is reported without the model (%s)", plan.name, type(error).__name__)
             return ""
-        if action["action"] not in ("reply", "finish"):
+        if action["action"] not in ("reply", "finish") or looks_like_a_plan(action["text"]):
             return ""
         dropped = self.store.task(plan.task).state in CLOSED       # by somebody in the meantime
         if action["action"] == "finish" and not dropped and not self.entries.open_plan(plan.task):
@@ -557,6 +558,8 @@ class Turns:
 
     def _end(self, work: Work, text: str, mention: Iterable[str] = ()) -> None:
         """Posts what ends this work. Raises Rejected for a text that its chat will never take."""
+        if looks_like_a_plan(text):
+            raise Rejected("Only the plan's own message may say this. Point to that message instead.")
         text = "\n\n".join([text, *dict.fromkeys(work.refused)])
         if not self.outbox.fits(text):
             raise Rejected("The message is too long for one post. Make it shorter, at most about 8,000 characters.")

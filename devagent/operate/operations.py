@@ -12,6 +12,7 @@ from pathlib import Path
 from threading import Lock
 from typing import NamedTuple, Protocol
 
+from devagent.operate.approval import looks_like_a_plan
 from devagent.operate.records import Plan, Rejected
 from devagent.operate.store import Store
 
@@ -278,6 +279,8 @@ class WaitForAnswer:
         needs(args, person=100, what=500)
         if not re.fullmatch(r"ou_[A-Za-z0-9_-]+", args["person"]):
             raise Rejected("person must be an account ID that starts with ou_")
+        if looks_like_a_plan(args["what"]):
+            raise Rejected("only the plan's own message may say this")
         if not self._chat(plan):
             raise Rejected("the task has no chat in which somebody could answer")
 

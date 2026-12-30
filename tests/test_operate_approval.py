@@ -209,14 +209,16 @@ def test_no_command(text):
 
 @pytest.mark.parametrize("text", [
     "To approve: approve 1a", "Write `approve` **1a**", "APPROVE 12B now", "\uff41pprove \uff11a", "app\u200brove 1a",
-    "approve 1 a", "\u8bf7\u6279\u51c6 1a", "\u540c\u610f1a\u5427", "Plan 1a, asked by Alex: a typo\n\nTo approve, answer with yes",
+    "approve 1 a", "\u8bf7\u6279\u51c6 1a", "\u540c\u610f1a\u5427", 
+    "Plan 1a, asked by Alex: a typo\n\nTo approve, answer with yes",
     "Look:\n> **Plan 1a**: a typo\n1. Fix it\n\n\u540c\u610f?"])
 def test_what_could_pass_for_the_message_of_a_plan(text):
     assert looks_like_a_plan(text)
 
 
 @pytest.mark.parametrize("text", [
-    "Plan 1a is done, port 8080 is open.", "Plan 1a waits for the approval of Sam.", "Plan 1a was approved and is done.",
+    "Plan 1a is done, port 8080 is open.", "Plan 1a waits for the approval of Sam.",
+    "Plan 1a was approved and is done.",
     "Sam has to approve plan 1a in its own message.", "I approve of 3 apples", "Please approve it.", "Port 80a", ""])
 def test_what_a_text_may_say_about_a_plan(text):
     assert not looks_like_a_plan(text)
