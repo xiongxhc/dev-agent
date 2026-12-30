@@ -317,6 +317,42 @@ def test_nothing_is_left_after_a_turn_that_took_too_long(task):
     assert (task.root / "lock").read_bytes() == b""
 
 
+DISK = """
+import os
+from pathlib import Path
+from types import SimpleNamespace
+def statvfs(path):                                           # a file takes 1,000 times its size
+    used = sum(each.stat().st_size for each in Path({!r}).rglob("*") if each.is_file())
+    return SimpleNamespace(f_bavail={} - 1000 * used, f_frsize=1)
+os.statvfs = statvfs
+"""
+
+
+@pytest.mark.parametrize("free, takes, place, left", [
+    (10 ** 10, 1_100_000, "big", {"repo/settings.toml"}), (10 ** 10, 1_100_000, "repo/big", None),
+    (8 * 10 ** 8, 500_000, "big", {"repo/settings.toml"})], ids=["beside", "among its files", "nearly full before"])
+def test_a_turn_that_fills_the_disk_ends_and_gives_the_space_back(task, free, takes, place, left):
+    task.before = DISK.format(str(task.root), free)
+    task.fake(f"open({place!r}, 'wb').write(bytes({takes})); time.sleep(60)")
+    assert task.turn("7") == (123, b"", "used too much space on the disk\n")
+    if left is None:                                         # among its files, so no other call would see it
+        assert task.run("get", "7")[0] == 2 and not (task.root / "7/work").exists()
+    else:
+        assert set(tree(task.root / "7/work")) == left
+
+
+def test_what_a_turn_leaves_beside_its_files_is_deleted(task):
+    task.before = DISK.format(str(task.root), 10 ** 10)
+    task.fake("""
+Path("reference/web").mkdir(parents=True); Path("log/deep").mkdir(parents=True)
+for name in ("reference/web/a", "repo/new", "log/deep/a", "note"): Path(name).write_text("x" * 100)
+Path("link").symlink_to("/etc")""")
+    assert task.turn("7") == (0, b"", "")
+    assert sorted(os.listdir(task.root / "7/work")) == ["reference", "repo"]
+    assert set(tree(task.root / "7/work")) == {"repo/settings.toml", "repo/new", "reference/web/a"}
+    assert not (task.root / "old").exists() and Path("/etc").exists()
+
+
 RUNNING = "options = {}" + CHILD + "print('started', flush=True); time.sleep(60)"
 
 

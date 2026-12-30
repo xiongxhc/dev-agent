@@ -385,7 +385,9 @@ write to the bot in private once. After that it tells them there what goes wrong
 
 It needs two users on the machine. The service runs as the one that has the keys. The model runs as
 the other one, which has no key and no network. Only `devagent/operate/launcher.py` starts it there,
-and `worker.command` in the configuration file is how the service calls that launcher.
+and `worker.command` in the configuration file is how the service calls that launcher. The launcher
+ends a turn that takes more than 1 GB of the disk, or more than half of what is free there, and
+deletes what a turn leaves beside its files.
 
 These messages take effect at once, also while the model works:
 

@@ -492,6 +492,8 @@ class Worker:
             raise
         if code == 75:
             raise WorkerError("The worker is busy with another turn.")
+        if code == 123:
+            raise WorkerError("The work used too much space on the disk and was stopped.")
         if code == 124:
             raise WorkerError("The model took too long and was stopped.")
         if code == 1 and b"no rollout found" in said:

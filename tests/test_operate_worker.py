@@ -917,6 +917,16 @@ def test_a_busy_or_a_slow_worker_says_so(launcher, made, call, code, text):
     assert str(caught.value) == text
 
 
+@pytest.mark.parametrize("code, text", [
+    (75, "The worker is busy with another turn."), (124, "The model took too long and was stopped."),
+    (123, "The work used too much space on the disk and was stopped.")])
+def test_a_turn_that_the_launcher_ended_says_why(launcher, made, code, text):
+    launcher.prints("turn", "", "/private", code)
+    with pytest.raises(WorkerError) as caught:
+        made.turn(7, "Look")
+    assert str(caught.value) == text
+
+
 FAILED = ["The check of the worker failed."]
 
 

@@ -20,7 +20,7 @@ user apart. It has to be so: after a killed launcher the next call ends all proc
 it can tell whose they are. With /bin/sh as login shell every command of the model fails, /usr/sbin/nologin works.
 
 Exit codes: 2 the call cannot be used and nothing was done, 75 another call works in a task's folder,
-124 it took too long. Otherwise a turn ends with the exit code of Codex.
+123 it used too much space on the disk, 124 it took too long. Otherwise a turn ends with the exit code of Codex.
 """
 
 import fcntl
@@ -49,6 +49,7 @@ CALLS = {"put": (TASK,), "turn": (TASK, SESSION), "get": (TASK,), "drop": (TASK,
          "stop": (), "check": ()}
 DISABLED = ("apps", "plugins", "view_image", "browser_use", "computer_use", "image_generation", "multi_agent")
 LIMIT = 50_000_000                                           # bytes one call may write
+SPACE = 1_000_000_000                                        # bytes that a turn may take from the disk
 ALIVE = re.compile(rb"^State:\t[^ZX].*^Uid:\t(\d+)\t\d+\t(\d+)", re.M | re.S)       # real and saved user
 
 # Runs inside the sandbox and prints what it can reach. A socket that refuses counts, only its server is down.
@@ -230,8 +231,14 @@ def _limit(seconds):
         signal.setitimer(signal.ITIMER_REAL, 0)
 
 
-def _run(command, *, folder, seconds, out, err, stdin=subprocess.DEVNULL, lock=None, own_user=False):
-    """Runs a program in its own process group. The group ends with it, whatever happens."""
+def _free(folder):
+    disk = os.statvfs(folder)
+    return disk.f_bavail * disk.f_frsize
+
+
+def _run(command, *, folder, seconds, out, err, stdin=subprocess.DEVNULL, lock=None, own_user=False, least=0):
+    """Runs a program in its own process group. The group ends with it, whatever happens, and as soon as the disk
+    has less than `least` free bytes."""
     # Written before the program starts, so the group is known even if this process is killed right away.
     record = lock and (lambda: os.pwrite(lock.fileno(), b"%d" % os.getpid(), 0))
     process = subprocess.Popen(
@@ -244,6 +251,8 @@ def _run(command, *, folder, seconds, out, err, stdin=subprocess.DEVNULL, lock=N
             selector.register(process.stderr, selectors.EVENT_READ, err)
             while process.poll() is None:
                 _copy(selector, 0.1)
+                if least and _free(folder) < least:
+                    raise End(123, "used too much space on the disk")
             _kill(process.pid, own_user)
             while _copy(selector, 0):                        # the rest, without waiting for who holds the pipe
                 pass
@@ -251,6 +260,23 @@ def _run(command, *, folder, seconds, out, err, stdin=subprocess.DEVNULL, lock=N
     finally:
         _kill(process.pid, own_user)
         process.wait()
+
+
+def _tidy(root, work, least):
+    """Deletes what a turn left beside its files, because nobody looks there. If the disk still has less than `least`
+    free bytes, it lies among the files, and then they go too. The next turn gets new ones."""
+    (root / "old").mkdir(exist_ok=True)
+    os.chmod(work, 0o700)
+    for entry in list(os.scandir(work)):
+        if entry.is_dir(follow_symlinks=False) and entry.name not in ("repo", "reference"):
+            _aside(root, entry.path)
+        elif not entry.is_dir(follow_symlinks=False):
+            os.unlink(entry.path)
+    _sweep(root)
+    if _free(root) < least:
+        (root / "old").mkdir()
+        _aside(root, work)
+        _sweep(root)
 
 
 def _turn(root, task, session, request, config, own_user, stdout):
@@ -271,11 +297,14 @@ def _turn(root, task, session, request, config, own_user, stdout):
         with tempfile.TemporaryFile(dir=task) as source:
             source.write(prompt)
             source.seek(0)
+            free = _free(root)
+            least = max(free - SPACE, free // 2)             # never all, also on a disk that is nearly full
             try:
                 return _run(command, folder=work, seconds=config["turn_seconds"], out=Limited(stdout),
-                            err=Limited(sys.stderr.buffer), stdin=source, lock=lock, own_user=own_user)
+                            err=Limited(sys.stderr.buffer), stdin=source, lock=lock, own_user=own_user, least=least)
             finally:
                 _clear(lock, own_user)                       # a signal can come while Codex is starting
+                _tidy(root, work, least)
 
 
 def _lock_file(root):
