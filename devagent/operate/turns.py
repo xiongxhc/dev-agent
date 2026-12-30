@@ -512,6 +512,8 @@ class Turns:
             return self._reply(work, action)
         task = self._without_plan(work)
         self._end(work, action["text"])
+        if (wait := self.store.wait(task.number, work.person)) and wait.answered_by is None:
+            self.store.add_wait(wait.task, wait.person, wait.chat_id, wait.what, 0)        # they know that it is over
         self.entries.move(task.number, "done", action["text"])
 
     def _without_plan(self, work: Work) -> Task:

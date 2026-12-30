@@ -1049,18 +1049,21 @@ def test_whom_the_service_itself_mentions_is_not_asked_by_another_program(world)
     assert world.say("lunch?", sender=SAM.id) == []
 
 
-@pytest.mark.parametrize("closed_by", ["stop 1", "the command line", "the model", "who was asked"])
+@pytest.mark.parametrize("closed_by", ["stop 1", "the command line", "the model", "who was asked", "their own words"])
 def test_who_was_asked_hears_once_that_the_task_is_closed(world, closed_by):
     ask_alex(world)
     if closed_by == "stop 1":
         world.say("stop 1", sender=SAM.id, chat=PRIVATE)
     elif closed_by == "the model":
         world.say("it is done already", {"action": "finish", "text": "Published."}, **to_bot(sender=SAM.id))
+    elif closed_by == "their own words":
+        world.say("Kim did that already, forget it", meant("other"), {"action": "finish", "text": "Published."})
     else:
         world.store.change_task(1, by=ALEX if closed_by == "who was asked" else SAM.id, state="dropped")
     line = "Task 1 is closed, you do not need to answer any more."
     said = pass_by(world, 3)
-    assert said == ([] if closed_by == "who was asked" else [line]) and pass_by(world, 60) == []
+    assert said == [line] * (closed_by not in ("who was asked", "their own words")) and pass_by(world, 60) == []
+    assert world.store.task(1).state in ("done", "dropped")
     if said:
         assert (world.chat.posts[-1].chat, world.chat.posts[-1].mention) == (TEAM, [ALEX])
 
