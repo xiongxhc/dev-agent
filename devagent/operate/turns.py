@@ -522,8 +522,8 @@ class Turns:
 
     def _give_up(self, work: Work, reason: str) -> None:
         reason, number = _without_key(reason), work.session.task
-        if number and not self.entries.open_plan(number):
-            self.entries.move(number, "planned", reason)
+        if number:
+            self._waits_or(number, "planned", reason)
         for text in (f"That did not work. {reason[:1000]}", "That did not work."):
             with suppress(Rejected):       # twice: a chat that takes nothing at all, the outbox has logged it
                 return self._end(work, text)

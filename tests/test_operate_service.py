@@ -950,6 +950,21 @@ def test_a_second_question_of_a_task_leaves_the_first_one_open(world):
     assert plan.startswith("Plan 1a") and "still open" not in world.model.prompts[-1]
 
 
+@pytest.mark.parametrize("answers, state", [
+    ([{"action": "search_team", "query": "port 8080", "updates": []}] * 3, "waiting"),
+    ([propose()], "needs approval"),
+    ([reply("I see.", updates=[dict.fromkeys(("what", "topic", "who", "next")) | {"number": 1, "state": "planned"}])],
+     "planned")], ids=["three refused answers", "a plan", "a change on the list"])
+def test_a_question_stays_open_whatever_else_becomes_of_its_task(world, answers, state):
+    world.registry["open_port"] = Port()
+    world.say("connect port 8080 for me", question(ALEX, "Can you open port 8080?"), **to_bot(sender=KIM))
+    assert len(world.say("use the test host please", meant("other", None), *answers, sender=KIM)) == 1
+    assert world.store.task(1).state == state
+    world.now += 1800
+    assert world.say("done, 8080 is open", meant(), reply("Thanks, I go on.")) == ["Thanks, I go on."]
+    assert "still open" not in world.model.prompts[-1] and world.store.questions(1) == []
+
+
 def asked_by_another_program(world):
     """It posts through the same app, and only a poll brings that."""
     world.service.catch_up()

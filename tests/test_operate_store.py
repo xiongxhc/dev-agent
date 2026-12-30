@@ -294,17 +294,18 @@ def test_a_task_can_wait_for_several_people(store, clock):
     assert store.questions(1) == [] and store.wait(1, "ou_sam").answered_by is None         # over, not answered
 
 
-def test_a_question_without_an_end_is_open_as_long_as_its_task_waits(store, clock):
+@pytest.mark.parametrize("closed", ["done", "dropped"])
+def test_a_question_without_an_end_is_open_until_its_task_is_closed(store, clock, closed):
     number = add(store, "Publish port 8080", state="waiting").number
     store.add_wait(number, "ou_alex", "oc_group", "Can you open it?", inf)
     clock.now += 90 * 86400
-    assert store.waits("oc_group") == {"ou_alex": (number,)} and store.questions(number)[0].until == inf
-    store.add_wait(number, "ou_sam", "oc_group", "Which port?", clock.now + 86400)         # of a plan
-    store.change_task(number, by="ou_sam", state="working")
+    for state in ("planned", "working", "needs approval", "waiting", "planned"):
+        store.change_task(number, by="ou_sam", state=state)
+        assert store.waits("oc_group") == {"ou_alex": (number,)} and store.questions(number)[0].until == inf
+    store.change_task(number, by="ou_sam", state=closed)
     clock.now += 1
-    assert store.waits("oc_group") == {"ou_sam": (number,)}
-    store.change_task(number, by="ou_sam", state="waiting")                 # for something else now
-    assert [wait.person for wait in store.questions(number)] == ["ou_sam"]
+    store.change_task(number, by="ou_sam", state="waiting")                 # taken up again, for something else
+    assert store.waits("oc_group") == {} and store.questions(number) == []
 
 
 def test_a_wait_counts_for_what_was_written_a_minute_before_it_at_most(store):
