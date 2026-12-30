@@ -125,7 +125,7 @@ class Bench:
     def __init__(self, path, clock, **limits):
         self.clock, self.store, self.chat, self.model = clock, Store(path, clock), Chat(), Model()
         self.web, self.stopped, self.ran, self.said = Main({WEB: OLD}), set(), [], 0
-        self.looked, self.found = [], "running since May"
+        self.looked, self.found, self.over = [], "running since May", False
         self.store.set("private_chat", PRIVATE)
         outbox = Outbox(self.chat, self.store, bot=BOT, approver=SAM, clock=clock, sleep=lambda seconds: None)
         config = settings(**limits)
@@ -135,10 +135,15 @@ class Bench:
                       report=lambda plan, outcome: None, clock=clock)
         self.turns = Turns(config, self.store, self.chat, outbox, self.model, [(config.repositories[0], self.web)],
                            plans, Extensions([], {"service": ("Is it running? web or mail", self.look)}, self.look),
-                           run_plan=self.ran.append, halted=self.halted, clock=clock)
+                           run_plan=self.ran.append, halted=self.halted, later=self.later, clock=clock)
 
     def halted(self, task):
         return bool(self.stopped & {None, task}) or bool(task) and self.store.task(task).state == "dropped"
+
+    def later(self, batch, error):
+        """Whether what failed is tried again."""
+        self.why = str(error)
+        return not self.over
 
     def look(self, text):
         self.looked.append(text)
@@ -160,8 +165,8 @@ class Bench:
 
     def again(self, *answers):
         """The same messages once more. `why` is what speaks for another try."""
-        before, self.model.answers = len(self.chat.posts), list(answers)
-        self.why = self.turns.batch(self.last)
+        before, self.model.answers, self.why = len(self.chat.posts), list(answers), ""
+        assert self.turns.batch(self.last) is bool(self.why and not self.over)
         assert self.model.answers == [] and self.chat.reactions == []
         return [post.text for post in self.chat.posts[before:]]
 
@@ -383,7 +388,7 @@ def test_an_answer_to_a_task_without_a_plan_is_a_turn_in_its_session(bench):
     waiting_task(bench)
     assert bench.ask("10.0.0.5", meant("answer", 1), reply("Thanks."), kind="answer", tasks=(1,)) == ["Thanks."]
     assert bench.model.turns[-1].folder == 1 and bench.ran == []
-    assert (bench.store.task(1).state, bench.store.wait(1).answered_by) == ("working", "om_1")
+    assert (bench.store.task(1).state, bench.store.wait(1).answered_by) == ("planned", "om_1")
 
 
 def test_an_answer_that_changes_the_wish_is_a_turn_and_does_not_count_as_the_answer(bench):
@@ -678,7 +683,7 @@ def test_wait_asks_one_person_and_the_task_waits_for_the_answer(bench, clock):
     assert (waiting.person, waiting.chat_id, waiting.what) == (KIM, TEAM, "Which address has the backend?")
     assert waiting.until == clock.now + 7 * 86400
     bench.ask("10.0.0.5", meant("answer", 1), reply("Thanks."), sender=KIM, kind="answer", tasks=(1,))
-    assert [turn.folder for turn in bench.model.turns] == [1, 0, 1] and bench.store.task(1).state == "working"
+    assert [turn.folder for turn in bench.model.turns] == [1, 0, 1] and bench.store.task(1).state == "planned"
 
 
 def test_a_long_question_is_one_short_line_on_the_list(bench):
@@ -1316,14 +1321,45 @@ LATER = "I cannot go on at the moment. The model took too long. I try again by m
 
 
 def test_a_failed_worker_gives_one_message_with_the_reason_and_is_tried_again(bench):
-    assert bench.ask("which port?", BROKEN) == [LATER] and str(bench.why) == "The model took too long."
+    assert bench.ask("which port?", BROKEN) == [LATER] and bench.why == "The model took too long."
     assert bench.chat.posts[-1].reply_to == "om_1" and bench.turns.answered(TEAM) == {}      # that was no answer
     assert bench.again(BROKEN) == [] and bench.why
-    assert bench.again(reply("Port 80.")) == ["Port 80."] and bench.why is None
+    assert bench.again(reply("Port 80.")) == ["Port 80."] and bench.why == ""
     assert {turn.folder for turn in bench.model.turns} == {1}                # not a new folder for each try
     bench.ask("publish it", wait(), sender=KIM)
     assert bench.ask("go on", inspect(), BROKEN, sender=KIM) == [LATER]
     assert bench.again(reply("Fine.")) == ["Fine."] and bench.model.turns[-1].session == bench.model.turns[-2].session
+
+
+def on_the_list(bench, number=1):
+    return bench.store.task(number).state, bench.store.task(number).next
+
+
+def test_the_list_says_why_a_task_is_paused_until_it_goes_on(bench):
+    waiting_task(bench)
+    assert bench.ask("10.0.0.5", meant("answer"), BROKEN, kind="answer", tasks=(1,)) == [LATER]
+    assert on_the_list(bench) == ("working", "paused: The model took too long.")
+    assert bench.again(meant("answer"), reply("I publish it\ntomorrow.")) == ["I publish it\ntomorrow."]
+    assert on_the_list(bench) == ("planned", "I publish it tomorrow.")
+    assert bench.ask("do it now", BROKEN, parent="om_bot2") == [LATER]
+    assert on_the_list(bench) == ("working", "paused: The model took too long.")
+    bench.over = True
+    assert bench.again(BROKEN) == ["I could not finish this. The model took too long. Mention me and ask again."]
+    assert on_the_list(bench) == ("planned", "not finished: The model took too long.")
+
+
+@pytest.mark.parametrize("fields, plan", [
+    ({"state": "waiting", "next": "Kim: which port?"}, ""), ({"who": "Kim", "next": "write it first"}, ""),
+    ({"state": "needs approval", "next": "plan 1a"}, "proposed"), ({"state": "working", "next": "plan 1a"}, "running")])
+@pytest.mark.parametrize("over", [False, True])
+def test_a_call_that_fails_changes_nothing_that_the_list_says_of_other_work(bench, fields, plan, over):
+    waiting_task(bench, plan=plan)
+    bench.store.change_task(1, by=BOT.id, **{"state": "planned"} | fields)
+    bench.store.answer_wait(1, "om_0")
+    before, bench.over = on_the_list(bench), over
+    bench.store.mark_sent("a line", "om_line", 1)
+    bench.ask("how is it going?", BROKEN, parent="om_line")
+    assert bench.why and on_the_list(bench) == before
 
 
 def test_only_two_failed_batches_in_a_row_are_a_pause(bench):
@@ -1345,7 +1381,7 @@ def test_files_that_cannot_be_read_give_one_message_with_the_reason(bench):
     bench.web.head = head
     assert bench.ask("which port?") == ["I cannot go on at the moment. GitHub cannot be reached at the moment. I try "
                                         "again by myself, nobody has to write again."]
-    assert str(bench.why) == "GitHub cannot be reached at the moment"
+    assert bench.why == "GitHub cannot be reached at the moment"
 
 
 def test_a_lost_session_starts_again_with_the_record_and_keeps_the_folder(bench):
@@ -1452,7 +1488,7 @@ def test_the_21st_call_of_a_task_says_once_that_it_pauses(bench):
 def test_a_limit_in_the_middle_of_the_work_ends_it_with_the_message(bench):
     use_up(bench, 58)
     [text] = bench.ask("is it up?", inspect(), inspect())
-    assert text.startswith("The limit of 60") and str(bench.why) in text and len(bench.model.turns) == 2
+    assert text.startswith("The limit of 60") and bench.why in text and len(bench.model.turns) == 2
 
 
 @pytest.mark.parametrize("failure", [BROKEN, {"meaning": "maybe"}, None], ids=["broken", "odd", "limit"])

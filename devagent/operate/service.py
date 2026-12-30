@@ -47,7 +47,7 @@ class Service(Commands):
         self.plans = Plans(store, outbox, registry, approver=config.approver.id, hours=config.limits.plan_hours,
                            halted=self.halted, report=self._report, clock=clock)
         self.turns = Turns(config, store, feishu, outbox, worker, sources, self.plans, extensions,
-                           run_plan=self._run_plan, halted=self._cuts_off, clock=clock)
+                           run_plan=self._run_plan, halted=self._cuts_off, later=self._tried_again, clock=clock)
         self.inbox, self._pause = Inbox(store, feishu, clock, outbox.kept), Pause(config.limits.pause_seconds)
         # When the last `stop` and the last `resume` were written. They are also in memory, because `stop` has to
         # work when the store does not.
@@ -358,21 +358,18 @@ class Service(Commands):
 
     def _work(self, batch: Batch) -> bool | None:
         self.inbox.at_work(batch.messages)
-        self._cut_off, last, why = None, batch.messages[-1], []
+        self._cut_off, last, again = None, batch.messages[-1], []
         if batch.decision.kind == "ask":
-            why.append(self.turns.batch(batch))
-        elif kind := failure(lambda: why.append(self.turns.batch(batch)), f"Message {last.id}"):
+            again.append(self.turns.batch(batch))
+        elif kind := failure(lambda: again.append(self.turns.batch(batch)), f"Message {last.id}"):
             # It may be small talk, so this is said once for each question or answer and not under every message.
             about = [self.store.wait(task).until for task in batch.decision.tasks] or self.turns.answered(
                 batch.chat_id).get(batch.sender)
             key = f"error:{batch.chat_id}:{batch.sender}:{about}"
             self._on("say", lambda: self.outbox.post(batch.chat_id, self._wrong(kind), key=key, reply_to=last.id,
                                                      keep=True))
-        if any(why):
-            limit = [error.task for error in why if isinstance(error, Paused)]
-            if self.inbox.later(batch.messages, self.turns.went, limit):
-                return True                # they are not finished
-            self.turns.give_up(batch, *why)
+        if again == [True]:
+            return True                    # the messages are not finished
         stop = self._cut_off
         if stop and stop.chat_id != batch.chat_id:     # in the same chat the answer to it says enough
             who, number = self.outbox.name(stop.sender, batch.chat_id), self._number(stop)
@@ -380,6 +377,10 @@ class Service(Commands):
                 f"{who} stopped me before this was finished. Please ask again after `resume`." if number is None else
                 f"{who} stopped task {number} before this was finished. Please ask again if it is still needed.",
                 *batch.messages, keep=True)
+
+    def _tried_again(self, batch: Batch, error: Exception) -> bool:
+        limit = [error.task] if isinstance(error, Paused) else []
+        return self.inbox.later(batch.messages, self.turns.went, limit)
 
     def _say_stopped(self, batch: Batch) -> None:
         """Once for each chat, and once for each person who may have answered a question: nobody else would tell them

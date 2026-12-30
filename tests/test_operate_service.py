@@ -915,6 +915,7 @@ def test_a_call_that_fails_after_the_awaited_answer_is_not_the_end_of_the_work(w
     ask_alex(world)
     assert world.say("done, 8080 is open", meant(), BROKEN) == [LATER]
     assert pass_by(world, 4) == [] and world.store.wait(1).answered_by == "om_2"
+    assert world.store.task(1).next == "paused: The model did not finish this turn."
     [plan] = pass_by(world, 4, meant(), propose())
     assert plan.startswith("Plan 1a") and world.chat.posts[-1].mention == [SAM.id]
     assert world.say("approve 1a", reply("Port 8080 is open."), sender=SAM.id) == [
@@ -1009,8 +1010,8 @@ def test_an_answer_at_the_limit_of_the_day_waits_for_new_calls_and_not_for_a_per
     world = World(tmp_path, turns_per_day=1)
     ask_alex(world)
     assert world.say("done, 8080 is open", meant()) == [
-        "The limit of 1 model calls a day is reached. Sam can let me go on with `resume`. I go on by myself as soon as I "
-        "have calls again."]
+        "The limit of 1 model calls a day is reached. Sam can let me go on with `resume`. I go on by myself as soon as "
+        "I have calls again."]
     calls = len(world.model.prompts)
     assert pass_by(world, 14 * 60) == [] and len(world.model.prompts) == calls       # not one call to find out
     if by == "resume":
@@ -1028,7 +1029,7 @@ def at_its_limit(tmp_path):
     world.service.turns.calls.spend(1)
     wait_for(world, 1, ALEX)
     [said] = world.say("port 81", meant())
-    assert said.startswith("The limit of 1 model calls for one task is reached. Sam can let it go on with `resume 1`. I go")
+    assert said.startswith("The limit of 1 model calls for one task is reached. Sam can let it go on with `resume 1`.")
     return world
 
 
@@ -1046,7 +1047,7 @@ def test_a_task_that_gets_no_more_calls_for_a_day_is_given_up(tmp_path):
     world = at_its_limit(tmp_path)
     assert pass_by(world, 23 * 60) == []
     [said] = pass_by(world, 65, meant())
-    assert said.startswith("I could not finish this. The limit of 1 model calls for one task is reached. Sam can let it")
+    assert said.startswith("I could not finish this. The limit of 1 model calls for one task is reached. Sam can let ")
     assert said.endswith("`resume 1`. Mention me and ask again.") and world.store.get("unfinished") == {}
     world.store.close()
 

@@ -43,9 +43,11 @@ class Turns:
     def __init__(self, config: Config, store: Store, feishu: Feishu, outbox: Outbox, worker: Worker,
                  sources: list[tuple[Repository, GitHub]], plans: Plans, extensions: Extensions, *,
                  run_plan: Callable[[str], None], halted: Callable[[int | None], bool],
-                 clock: Callable[[], float] = time.time):
+                 later: Callable[[Batch, Exception], bool], clock: Callable[[], float] = time.time):
+        """`later` gets work that failed and says whether it is tried again."""
         self.config, self.store, self.feishu, self.outbox, self.worker = config, store, feishu, outbox, worker
         self.plans, self.extensions, self.run_plan, self.halted, self.clock = plans, extensions, run_plan, halted, clock
+        self.later = later
         self.calls, self.entries = Calls(store, config, clock), Entries(config, store, outbox)
         self.folders = Folders(store, worker, sources)
         self.context = Context(config, store, feishu, plans, extensions, self.folders.editable)
@@ -67,14 +69,13 @@ class Turns:
         """Gives the day or a task its full number of calls again."""
         self.calls.allow_more(task)
 
-    def batch(self, batch: Batch) -> Exception | None:
-        """Works on what one person wrote. The messages are in the store already. Gives why it has to be tried again,
-        None when it has ended."""
+    def batch(self, batch: Batch) -> bool:
+        """Works on what one person wrote. The messages are in the store already. True when it is tried again."""
         last, work, self._batches = batch.messages[-1], None, self._batches + 1
         try:
             meaning, task = self._meaning(batch)
             if meaning == "not_for_me" or meaning == "answer" and self._continues(batch, task):
-                return None
+                return False
             private = last.private or batch.chat_id == self.store.get("private_chat")
             work = Work(batch.sender, batch.chat_id, private, batch.messages, f"{last.id}:answer",
                         self._session(batch, task))
@@ -85,14 +86,18 @@ class Turns:
         except _Stopped:
             log.info("Message %s: stopped", last.id)
         except (Paused, WorkerError, Failed, Waiting) as error:
-            self._say_later(batch, work, error)
-            return error
+            if self.later(batch, error):
+                self._say_later(batch, work, error)
+                return True
+            self._say_over(batch, work, error)
+        return False
 
     def _say_later(self, batch: Batch, work: Work | None, error: Exception) -> None:
         """One message for each batch that says why it does not go on now. Without `work` the small check failed: then
         only somebody hears it whom a task waits for, everybody else may as well talk to other people."""
         limit, reason, waiting = isinstance(error, Paused), str(error), self._waiting(batch)
         if work:
+            self._stands(work, "working", f"paused: {error}")
             begin, end = ("", "I go on by myself as soon as I have calls again.") if limit else (
                 "I cannot go on at the moment.", "I try again by myself, nobody has to write again.")
         elif waiting:
@@ -103,11 +108,20 @@ class Turns:
         self._say_why(batch, begin, reason, end, key=_later(batch), mention=[] if work else [batch.sender],
                       session=work and work.session.id)
 
-    def give_up(self, batch: Batch, error: Exception) -> None:
+    def _say_over(self, batch: Batch, work: Work | None, error: Exception) -> None:
         """Says that this is not tried again, to whoever heard that it would be."""
+        if work:
+            self._stands(work, "planned", f"not finished: {error}")
         if self.store.sent(_later(batch)) or self.outbox.kept(_later(batch)):
             self._say_why(batch, "I could not finish this.", str(error), "Mention me and ask again.",
                           key=f"{batch.messages[-1].id}:answer")
+
+    def _stands(self, work: Work, state: str, next: str) -> None:
+        """Puts on the list how the bot's own task stands. With a plan or an open question it says that already."""
+        task = work.session.task and self.store.task(work.session.task)
+        if (task and task.who == self.config.bot.name and task.state in ("planned", "working")
+                and not self.entries.open_plan(task.number)):
+            self.entries.move(task.number, state, next)
 
     def _say_why(self, batch: Batch, begin: str, reason: str, end: str, **how) -> None:
         for why in (reason and f"{reason.rstrip('.')}.", ""):          # the chat can refuse the words of an error
@@ -346,6 +360,8 @@ class Turns:
 
     def _reply(self, work: Work, action: dict) -> None:
         self._end(work, action["text"])
+        if work.session.task and self.store.task(work.session.task).state == "working":
+            self._stands(work, "planned", action["text"])          # nothing of it goes on by itself
 
     def _inspect(self, work: Work, action: dict) -> str:
         looks, wanted = self.extensions.looks, action["look"]
