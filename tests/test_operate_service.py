@@ -1127,6 +1127,29 @@ def test_what_another_app_said_is_neither_a_question_nor_quotable(world):
     assert world.say("thank you", sender=KIM, parent=world.chat.said[0].id) == [] and world.model.prompts == []
 
 
+@pytest.mark.parametrize("quoted", [True, False], ids=["a quote", "a mention"])
+@pytest.mark.parametrize("text", ["同意", "approve", "不同意", "继续", "同意 2"])
+@pytest.mark.parametrize("person", [ALEX, SAM.id])
+def test_a_bare_yes_or_no_to_what_another_program_asked_is_an_answer(world, person, text, quoted):
+    open_plans(world, "8080")
+    asked_by_another_program(world, "@you may I restart the test host at 5 pm?", person)
+    fields = {"parent": world.chat.said[0].id} if quoted else to_bot()
+    assert world.say(text, reply("I pass it on."), sender=person, **fields) == ["I pass it on."]
+    assert "may I restart the test host at 5 pm?" in world.model.prompts[-1]
+    assert world.store.plan("1a").state == "proposed" and not world.service.halted(None)
+
+
+def test_a_real_command_stays_one_while_another_program_waits_for_an_answer(world):
+    open_plans(world, "8080", "8081")
+    asked_by_another_program(world, "@Sam may I restart the test host at 5 pm?", SAM.id)
+    world.say("拒绝", sender=SAM.id, parent=world.store.plan("1a").message_id)
+    world.say("approve 2a", reply("Port 8081 is open."), **to_bot(sender=SAM.id))
+    assert [world.store.plan(name).state for name in ("1a", "2a")] == ["rejected", "done"]
+    world.say("stop", sender=SAM.id)
+    assert world.say("继续", **to_bot(sender=SAM.id)) == [GOES_ON]
+    assert world.say("继续", reply("I pass it on."), **to_bot(sender=SAM.id)) == ["I pass it on."]     # nothing to resume
+
+
 def test_whom_the_service_itself_mentions_is_not_asked_by_another_program(world):
     world.registry["open_port"] = Port()
     world.say("publish port 8080", propose(), **to_bot())

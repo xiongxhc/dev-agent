@@ -234,7 +234,8 @@ class Service(Commands):
     def _meant(self, m: Message, decision: Decision) -> Decision:
         """The decision, or another one where a text only looks like a command, or looks like none and is meant as
         one."""
-        if decision.kind in ("approval", "resume") and decision.tasks and self._can_be_answer(m, decision.kind):
+        if (decision.kind in ("approval", "resume") and self._can_be_answer(m, decision.kind)
+                and (decision.tasks or self.turns.context.asked(m))):
             return replace(decision, kind="ask")
         if decision.kind == "tasks":
             chosen = parse_filter(m.text)
@@ -276,8 +277,8 @@ class Service(Commands):
                       followup_seconds=self.config.limits.follow_up_minutes * 60)
 
     def _can_be_answer(self, m: Message, kind: str) -> bool:
-        """Whether a command of somebody for whom a task waits leaves open what it is about. 同意 and 继续 are also
-        what people answer."""
+        """Whether a command of somebody who was asked something leaves open what it is about. 同意 and 继续 are
+        also what people answer."""
         name = parse_command(m.text).name
         if name and not (kind == "approval" and name.isdigit()):      # 同意 2 is an option, only 同意 2a a plan
             return False
