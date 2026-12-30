@@ -10,6 +10,7 @@ import time
 from collections.abc import Callable, Iterable
 from contextlib import contextmanager, suppress
 from math import inf
+from threading import Lock
 
 from devagent.operate.calls import CHECK, Calls, Paused
 from devagent.operate.config import Config, Extensions, Repository
@@ -54,6 +55,8 @@ class Turns:
         self.context = Context(config, store, feishu, plans, extensions, self.folders.editable)
         self.running: int | None = None    # the task that the model works for at this moment
         self.went = 0.0                    # when the work on a message last came to its end
+        self._signs: dict[str, str | None] = {}    # message -> the reaction on it, None before it is there
+        self._signing = Lock()
         self._batches = 0
         self._failures: dict[int, str] = {}        # batch -> why the model failed in it, since a call worked
         self._actions = {"reply": self._reply, "inspect": self._inspect, "search_team": self._search,
@@ -206,11 +209,26 @@ class Turns:
     @contextmanager
     def _typing(self, message: Message):
         """Shows on the message that the bot is at work."""
-        reaction = self.feishu.react(message.id)
+        self.announce(message)
+        self.show(message)
         try:
             yield
         finally:
-            self.feishu.unreact(message.id, reaction)
+            self.hide(message)
+
+    def announce(self, message: Message) -> None:
+        """From here on until `hide` this message can `show` that the bot has it."""
+        self._signs.setdefault(message.id, None)
+
+    def show(self, message: Message) -> None:
+        with self._signing:
+            if message.id in self._signs and not self._signs[message.id]:
+                self._signs[message.id] = self.feishu.react(message.id)
+
+    def hide(self, message: Message) -> None:
+        with self._signing:
+            if reaction := self._signs.pop(message.id, None):
+                self.feishu.unreact(message.id, reaction)
 
     # is it meant for the bot
 

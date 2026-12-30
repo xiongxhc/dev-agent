@@ -222,7 +222,7 @@ def test_a_request_is_read_when_its_author_pauses(world):
     assert world.chat.posts == []
     world.model.answers, world.now = [reply("Port 80.")], world.now + 1
     world.service.tick()
-    assert [lane for lane, _ in world.lanes.work] == ["turn"]
+    assert [lane for lane, _ in world.lanes.work] == ["say", "turn"]        # the sign that it was heard, and the work
     world.lanes.run()
     assert [post.text for post in world.chat.posts] == ["Port 80."]
     assert "which port" in world.model.prompts[0] and "does the web service use?" in world.model.prompts[0]
@@ -1012,6 +1012,21 @@ def test_the_question_of_a_plan_is_not_told_twice_that_it_is_over(world):
     world.store.add_wait(1, ALEX, TEAM, "Free?", world.now + 7 * 86400)     # the end of the plan says it
     world.store.change_task(1, by=SAM.id, state="dropped")
     assert pass_by(world, 3) == []
+
+
+def test_a_request_shows_that_it_was_heard_before_its_turn(world, monkeypatch):
+    signs = []
+    monkeypatch.setattr(world.chat, "react", lambda message_id: signs.append(message_id) or f"on {message_id}")
+    monkeypatch.setattr(world.chat, "unreact", lambda message_id, reaction: signs.remove(message_id))
+    world.lanes.held = {"turn"}                             # somebody else's work takes a quarter of an hour
+    world.say("which port?", **to_bot())
+    world.say("and mail?", **to_bot(sender=KIM))
+    assert signs == ["om_1", "om_2"] and world.model.prompts == []
+    world.lanes.held, world.model.answers = {"say"}, [reply(), reply()]
+    world.say("and the call server?", reply(), **to_bot(sender=SAM.id, chat=OTHER_TEAM))
+    assert signs == [] and len(world.model.prompts) == 3
+    world.lanes.held = set()
+    assert polled(world) == [] and signs == []              # the sign came too late, so it does not come at all
 
 
 def test_an_answer_counts_also_after_two_weeks(world):

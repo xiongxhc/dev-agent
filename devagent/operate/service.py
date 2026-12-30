@@ -299,6 +299,9 @@ class Service(Commands):
         """Every second."""
         for batch in self._pause.due(self.clock()):
             lane, work = ("chat", self._say_stopped) if self.halted(None) else ("turn", self._work)
+            if lane == "turn" and batch.decision.kind == "ask":        # it can wait for others for minutes
+                self.turns.announce(last := batch.messages[-1])
+                self._on("say", lambda last=last: self.turns.show(last))
             self._on(lane, lambda work=work, batch=batch: work(batch), *batch.messages)
         if not self._idle.is_set() and self.halted(self.turns.running):    # it began together with the `stop`
             self._regularly("stop", 1, self._end_turn)
@@ -366,6 +369,12 @@ class Service(Commands):
         self.store.prune(self.clock() - self.config.limits.keep_days * 86400)
 
     def _work(self, batch: Batch) -> bool | None:
+        try:
+            return self._turn(batch)
+        finally:
+            self.turns.hide(batch.messages[-1])
+
+    def _turn(self, batch: Batch) -> bool | None:
         self.inbox.at_work(batch.messages)
         self._cut_off, last, again = None, batch.messages[-1], []
         if self._cuts_off(self.inbox.task_of(batch.messages)):
