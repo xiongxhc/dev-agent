@@ -1105,7 +1105,7 @@ def test_an_answer_to_what_another_program_asked_through_the_bot_is_heard(world)
     assert world.say("lunch?", sender=KIM) == [] and world.say("lunch?", meant("not_for_me", None)) == []
     assert world.say("done, 8790 is open", meant("answer", None), reply("Thanks, I go on.")) == ["Thanks, I go on."]
     check, turn = world.model.prompts[-2:]
-    assert "| Asked Alex: @Alex can you open port 8790?" in check
+    assert "| No task, asked Alex: @Alex can you open port 8790?" in check
     assert '{"name": "Helper", "id": "cli_app"' in turn and "can you open port 8790?" in turn
     world.now += 600
     assert world.say("lunch?") == []                        # he has answered, so this is not even checked
@@ -1129,8 +1129,8 @@ def test_the_small_check_knows_the_last_three_questions_of_other_programs(world)
                                                    from_bot=True), sender="cli_app"))
     assert polled(world) == [] and world.say("done", meant("answer", None), reply()) == ["Done."]
     check = world.model.prompts[-2]
-    assert re.findall(r"Asked Alex: @Alex (\w+)\?", check) == ["two", "three", "four"]
-    assert all(len(line) < 4100 for line in check.splitlines() if "Asked Alex" in line)     # as all background
+    assert re.findall(r"No task, asked Alex: @Alex (\w+)\?", check) == ["two", "three", "four"]
+    assert all(len(line) < 4100 for line in check.splitlines() if "asked Alex" in line)     # as all background
     assert world.model.prompts[-1].count("@Alex three?") == 1
 
 
@@ -1154,6 +1154,15 @@ def test_an_answer_that_is_here_before_the_question_of_another_program_is_heard_
     checks = [] if quoted else [meant("answer", None)]
     assert polled(world, *checks, reply("Thanks, I go on.")) == ["Thanks, I go on."]
     assert world.model.prompts[-1].count('done, 8790 is open"') == 1 and polled(world) == []
+
+
+def test_an_answer_that_was_heard_already_is_not_worked_on_again_when_its_question_arrives(world):
+    polled(world)
+    question = replace(world.write("@Alex can you open port 8790?", mentions=frozenset({ALEX}), from_bot=True),
+                       sender="cli_app")
+    assert world.say("done, 8790 is open", reply("Thanks."), **to_bot()) == ["Thanks."]
+    world.chat.said = [question]                            # only now a poll brings it
+    assert polled(world) == [] and len(world.model.prompts) == 1
 
 
 @pytest.mark.parametrize("text", ["同意", "approve", "不同意", "继续"])
