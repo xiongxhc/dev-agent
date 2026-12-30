@@ -374,9 +374,14 @@ the chat, so it must never hold a key.
 #### Run the service
 
 ```bash
-python -m devagent.operate --config FILE check   # prints what speaks against starting
+python -m devagent.operate --config FILE check   # prints what it found, and what speaks against starting
 python -m devagent.operate --config FILE serve   # runs the service, unless `check` finds something
 ```
+
+`check` says how Feishu names the groups and the approver behind the IDs of the file. Compare them
+once: with a wrong ID somebody else could approve, or the bot would read another group. A name that
+differs does not keep `serve` from starting, because people rename groups. The approver should also
+write to the bot in private once. After that it tells them there what goes wrong.
 
 It needs two users on the machine. The service runs as the one that has the keys. The model runs as
 the other one, which has no key and no network. Only `devagent/operate/launcher.py` starts it there,

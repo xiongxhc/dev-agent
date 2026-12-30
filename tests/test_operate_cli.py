@@ -245,6 +245,7 @@ class Outside:
     def __init__(self):
         self.worker, self.feishu, self.tenants, self.stopped, self.listened = [], None, {"oc_team": "tenant_1"}, 0, 0
         self.closed, self.told, self.off = set(), [], ""
+        self.name, self.people = "Team", {"ou_sam": "Sam", "ou_alex": "Alex"}
 
     def __call__(self, *args, **kwargs):
         return self
@@ -271,14 +272,14 @@ class Outside:
         return []
 
     def names(self, chat_id):
-        return {}
+        return self.people
 
     def send(self, chat_id, text, *, key, mention=(), reply_to=None):
         self.told.append((chat_id, text))
         return f"om_{len(self.told)}"
 
     def chats(self):
-        return [Chat(chat, "Team", tenant) for chat, tenant in self.tenants.items()]
+        return [Chat(chat, self.name, tenant) for chat, tenant in self.tenants.items()]
 
 
 @pytest.fixture
@@ -318,9 +319,40 @@ def extension(tmp_path, name="restart", undo="undo", words='["restart"]'):
     return str(path)
 
 
+GROUP, APPROVER = "Group oc_team is 'Team', named 'Team' in the settings.", "The approver ou_sam is 'Sam' there."
+PRIVATE = ("The approver has not written to the bot in private yet. Please do that once, for example `tasks`: problems are "
+           "told there.")
+
+
 def test_check_says_that_all_is_well(run, installed, tmp_path):
     installed(extensions=extension(tmp_path))
-    assert run("check") == (0, "Nothing speaks against starting.\n", "")
+    assert run("check") == (0, f"{GROUP}\n{APPROVER}\n{PRIVATE}\nNothing speaks against starting.\n", "")
+
+
+@pytest.mark.parametrize("change, said", [
+    ({"name": "Lunch\x1b[1A"}, [
+        "Group oc_team is 'Lunch\\x1b[1A', named 'Team' in the settings. Is that the right one?", APPROVER]),
+    ({"people": {"ou_sam": "Kim"}}, [
+        GROUP, "The approver ou_sam is 'Kim' there. The settings say 'Sam'. Is that the right one?"]),
+    ({"people": {"ou_alex": "Alex"}}, [
+        GROUP, "The approver ou_sam is in none of the groups. The settings say 'Sam'. Is that the right one?"]),
+    ({"people": {}}, [GROUP, "The members of 'Team' cannot be read, the app needs the right im:chat.members:read."]),
+    ({"tenants": {}}, ["The bot is not in the group oc_team, named 'Team' in the settings."]),
+], ids=["group", "approver", "nobody", "no right", "not in it"])
+def test_check_shows_who_stands_behind_the_ids_and_it_holds_up_nothing(run, installed, outside, store, change, said):
+    """A wrong ID would give somebody else the say, or read another group."""
+    store.set("private_chat", "oc_private")
+    vars(outside).update(change)
+    assert run("check") == (0, "\n".join([*said, "Nothing speaks against starting.\n"]), "")
+
+
+def test_check_says_nothing_about_groups_while_feishu_does_not_answer(run, installed, outside, store):
+    store.set("private_chat", "oc_private")
+
+    def silent():
+        raise FeishuError("Feishu gave no answer")
+    outside.verify = outside.chats = silent
+    assert run("check") == (1, "Feishu gave no answer\n", "")
 
 
 @pytest.mark.parametrize("command", ["check", "serve"])
@@ -343,7 +375,9 @@ def test_check_says_that_all_is_well(run, installed, tmp_path):
 def test_nothing_starts_with_a_problem(run, installed, outside, tmp_path, command, change, said):
     installed(extensions=extension(tmp_path))
     change(outside, tmp_path)
-    assert run(command) == (1, f"{said}\n", "") and outside.listened == 0
+    code, out, err = run(command)          # `check` also says what it found, before the problem
+    assert (code, err) == (1, "") and out.splitlines()[-1 if command == "check" else 0:] == [said]
+    assert outside.listened == 0
 
 
 def test_serve_stops_what_was_left_over_and_ends_when_the_listener_does(run, installed, outside, tmp_path, caplog):
@@ -354,7 +388,7 @@ def test_serve_stops_what_was_left_over_and_ends_when_the_listener_does(run, ins
 
 def test_a_wrong_clock_is_named_and_does_not_keep_the_service_away(run, installed, outside, caplog):
     outside.off = "The clock here is 12 seconds ahead of the one of Feishu"
-    assert run("check") == (1, f"{outside.off}\n", "")
+    assert run("check") == (1, f"{GROUP}\n{APPROVER}\n{PRIVATE}\n{outside.off}\n", "")
     run("serve")
     assert outside.listened == 1 and outside.off in caplog.text and outside.told == []
 

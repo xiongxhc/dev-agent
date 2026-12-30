@@ -134,6 +134,33 @@ def _prepare(config: Config, store: Store, worker: Worker, submit=None) -> tuple
     return service, [*worker.check(), *_outside(config, feishu)]
 
 
+def _behind(config: Config, service: Service) -> list[str]:
+    """Who and what the IDs in the settings are. A wrong one gives somebody else the say or reads another group, and
+    nothing else shows it. It is no problem that keeps the service from starting: people rename groups."""
+    feishu, approver, said, members, wrong = service.feishu, config.approver, [], {}, " Is that the right one?"
+    try:
+        chats = {chat.id: chat.name for chat in feishu.chats()}
+    except FeishuError:
+        return []                          # it is among the problems
+    for chat_id, name in config.groups.items():
+        if chat_id not in chats:
+            said.append(f"The bot is not in the group {chat_id}, named {name!r} in the settings.")
+            continue
+        said.append(f"Group {chat_id} is {chats[chat_id]!r}, named {name!r} in the settings."
+                    + wrong * (chats[chat_id] != name))
+        members |= (found := feishu.names(chat_id))
+        if not found:
+            said.append(f"The members of {name!r} cannot be read, the app needs the right im:chat.members:read.")
+    if members:
+        there = members.get(approver.id)
+        said.append(f"The approver {approver.id} is {f'{there!r} there' if there else 'in none of the groups'}."
+                    + f" The settings say {approver.name!r}.{wrong}" * (there != approver.name))
+    if not service.store.get("private_chat"):
+        said.append("The approver has not written to the bot in private yet. Please do that once, for example `tasks`: "
+                    "problems are told there.")
+    return said
+
+
 def _tell(service: Service, problems: list[str]) -> None:
     """Says in the private chat why nothing starts, each problem once a day."""
     today, chat_id = datetime.now(service.config.timezone).date(), service.store.get("private_chat")
@@ -152,7 +179,8 @@ def _check(args, config: Config, store: Store) -> int:
         service, problems = _prepare(config, store, _worker(config))
         if service and (wrong := service.feishu.clock()):
             problems.append(wrong)
-    print("\n".join(problems) or "Nothing speaks against starting.")
+        behind = _behind(config, service) if service else []
+    print("\n".join([*behind, *(problems or ["Nothing speaks against starting."])]))
     return 1 if problems else 0
 
 
