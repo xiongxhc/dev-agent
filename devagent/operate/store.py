@@ -173,15 +173,17 @@ class Store:
 
     def said_to(self, person: str, chat_id: str, senders: tuple[str, str], after: float,
                 before: float) -> list[Message]:
-        """The last three messages to this person from these two bot accounts in that time, without what the service sent
-        itself. That is looked up now: a poll can bring its own post before that is noted."""
+        """The last three messages to this person from these two bot accounts in that time, without what the service
+        sent itself. That is looked up now: a poll can bring its own post before that is noted."""
         return [_message(row) for row in reversed(self._rows(
-            "SELECT * FROM messages WHERE chat_id = ? AND from_bot AND sender IN (?, ?) AND created > ? AND created < ? "
-            "AND instr(mentions, ?) AND id NOT IN (SELECT message_id FROM sent) ORDER BY created DESC LIMIT 3",
+            "SELECT * FROM messages WHERE chat_id = ? AND from_bot AND sender IN (?, ?) AND created > ? "
+            "AND created < ? AND instr(mentions, ?) AND id NOT IN (SELECT message_id FROM sent) "
+            "ORDER BY created DESC LIMIT 3",
             chat_id, *senders, after, before, json.dumps(person)))]
 
     def unheard(self, m: Message) -> list[Message]:
-        """What quotes this message, or was written after it by the people whom it mentions, and nothing was done about."""
+        """What quotes this message or was written after it by the people whom it mentions, if nothing was done about
+        it."""
         return [_message(row) for row in self._rows(
             "SELECT * FROM messages WHERE chat_id = ? AND created > ? AND kind = 'ignore' ORDER BY created",
             m.chat_id, m.created) if row["parent"] == m.id or row["sender"] in m.mentions]

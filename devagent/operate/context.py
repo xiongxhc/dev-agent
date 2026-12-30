@@ -33,11 +33,15 @@ class Context:
         if work.session.codex:
             return self.said(work.chat_id, work.messages, after=self.store.get(f"seen:{work.session.id}", 0.0))
         task = self.store.task(work.session.task) if work.session.task else None
-        first = [self.store.message(task.message_id)] if task else self.asked(work.messages[-1]) if work.messages else []
+        if task:
+            first = [self.store.message(task.message_id)]
+        else:
+            first = self.asked(work.messages[-1]) if work.messages else []
         return self.said(work.chat_id, work.messages, first=first)
 
     def asked(self, m: Message) -> list[Message]:
-        """What other programs asked the sender through the bot's account and is not settled. For people it is one bot."""
+        """What other programs asked the sender through the bot's account and is not settled. For people it is one
+        bot."""
         settled = self.store.get(f"settled:{m.chat_id}", {}).get(m.sender, 0)
         return [_cut(each) for each in self.store.said_to(
             m.sender, m.chat_id, (self.config.app_id, self.config.bot.id), max(m.created - _ASKED, settled), m.created)]
