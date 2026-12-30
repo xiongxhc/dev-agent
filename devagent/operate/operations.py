@@ -35,6 +35,7 @@ class Operation(Protocol):
     stage: int                             # 0 anywhere, 1 pull request, 2 live change, 3 merge,
                                            # 4 message
     limit: float                           # seconds it may wait, after that it has failed
+    files: Iterable[str]                   # the changed files that it carries out, as paths or folders
 
     def describe(self, plan: Plan, args: dict) -> str:
         """One line for the plan message."""
@@ -67,11 +68,16 @@ class Outcome(NamedTuple):
 
 def check_plan(plan: Plan, registry: dict[str, Operation]) -> None:
     """Raises Rejected for a plan that cannot be carried out as it is. Changes nothing."""
-    for operation, args in _operations(plan, registry):
+    found = _operations(plan, registry)
+    for operation, args in found:
         try:
             operation.check(plan, args)
         except Exception as error:
             raise Rejected(f"{operation.name}: {_reason(error)}") from None
+    lost = [path for path in plan.files if not any(inside(path, operation.files) for operation, _ in found)]
+    if lost:                               # people would approve a change that never comes
+        raise Rejected(f"no operation of this plan carries out the change of {', '.join(lost)}. Add "
+                       f"{OpenPullRequest.name} or take the change back")
 
 
 def needs_approval(plan: Plan, registry: dict[str, Operation], *, by_approver: bool) -> bool:
@@ -245,7 +251,7 @@ def needs(args: dict, **longest: int) -> None:
 
 class WaitForAnswer:
     """Waits until one person has answered in the task's chat. The service stores the answer."""
-    name, approval, stage = "wait_for_answer", "never", 0
+    name, approval, stage, files = "wait_for_answer", "never", 0, ()
     about = ("Waits until one person has answered in this chat, the rest of the plan goes on after "
              "that. person: the account ID, what: the question in one line.")
 
@@ -298,7 +304,7 @@ class WaitForAnswer:
 class MessageGroup:
     """Posts one message in another group. `send(chat ID, text, key=...)` gives the message's ID, or
     None when nothing went out, and posts only once for a key."""
-    name, approval, stage, limit = "message_group", "always", 4, 0
+    name, approval, stage, limit, files = "message_group", "always", 4, 0, ()
 
     def __init__(self, send: Callable, groups: dict[str, str]):
         self.send, self.groups, self._sent = send, groups, set()
@@ -387,7 +393,7 @@ class OpenPullRequest(_PullRequest):
 
     def __init__(self, github, editable: Iterable[str], checks: dict[str, Iterable[str]]):
         super().__init__(github, checks)
-        self.editable = editable
+        self.files = editable              # all that a plan can change
 
     def describe(self, plan: Plan, args: dict) -> str:
         checks = ", ".join(self._named(plan))
@@ -400,7 +406,7 @@ class OpenPullRequest(_PullRequest):
         for path in plan.files:
             if not path.isprintable() or "\\" in path or {"", ".", ".."} & set(path.split("/")):
                 raise Rejected(f"not a usable path: {path!r:.200}")
-            if not inside(path, self.editable):
+            if not inside(path, self.files):
                 raise Rejected(f"outside the folders that may be changed: {path}")
         self._named(plan)
         if self.github.taken(self._branch(plan)):
@@ -438,7 +444,7 @@ class OpenPullRequest(_PullRequest):
 
 class MergePullRequest(_PullRequest):
     """Merges the pull request of the same plan: the commit that was checked and no other."""
-    name, approval, stage, limit = "merge_pull_request", "always", 3, 10 * 60
+    name, approval, stage, limit, files = "merge_pull_request", "always", 3, 10 * 60, ()
     about = ("Merges the pull request that open_pull_request opens in the same plan, if its checks "
              "have passed. It takes no arguments.")
 

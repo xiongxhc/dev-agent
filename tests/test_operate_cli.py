@@ -230,7 +230,7 @@ def test_the_commands_run_as_a_module(config):
 
 OPERATION = """
 class Restart:
-    name, about, approval, stage, limit = "{name}", "Restarts a service", "always", 2, 60
+    name, about, approval, stage, limit, files = "{name}", "Restarts a service", "always", 2, 60, ()
     describe = check = before = run = verify = {undo} = lambda self, *args: None
 
 def build(config, store):

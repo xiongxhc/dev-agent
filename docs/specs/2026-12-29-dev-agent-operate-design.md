@@ -218,6 +218,8 @@ Sam:  @Bot approve 7a
 - An approval covers that plan's exact operations and files, once, including the push and merge it
   names. The approver has 24 hours to approve. An approved plan may then wait up to 7 days for its
   named answer.
+- A plan shows only what it carries out. One with a changed file that none of its operations takes is
+  refused before anybody sees it.
 - Before each operation, the controller checks that the files involved, in the repository and on the
   machine, have not changed. If one has, the next letter is sent for approval.
 - A plan can contain a wait. The named person's answer then continues the approved plan. If the

@@ -26,7 +26,8 @@ from devagent.operate.tasklist import parse_filter, render
 from devagent.operate.worker import Worker, WorkerError
 
 _FIELDS = ("what", "topic", "who", "state", "next")
-_MEMBERS = ("name", "about", "approval", "stage", "limit", "describe", "check", "before", "run", "verify", "undo")
+_MEMBERS = ("name", "about", "approval", "stage", "limit", "files", "describe", "check", "before", "run", "verify",
+            "undo")
 
 
 def _tasks(args, config: Config, store: Store) -> None:

@@ -111,6 +111,7 @@ class Step:
 
     def __init__(self, name, approval, main):
         self.name, self.about, self.approval, self.main = name, f"{name}s a service. service: its name", approval, main
+        self.files = ["services/"] if name == "open" else []
 
     def describe(self, plan, args):
         return f"{self.name} {args['service']}"
@@ -920,6 +921,14 @@ def test_the_changed_files_are_part_of_the_plan_and_get_a_second_look(bench):
     assert bench.store.get("calls:1")["count"] == 1 and bench.store.get("calls:day")["count"] == 2
 
 
+def test_a_change_that_nothing_carries_out_is_never_part_of_a_plan(bench):
+    """The approver would agree to the new port and get only a restart with the old one."""
+    answers = writes(bench, propose()), propose("open", "restart"), {"notes": []}
+    [text] = bench.ask("use port 8080 and restart web", *answers)
+    assert "1. open web\n2. restart web\n\nFiles: services/web/web.service (+1 -1)" in text
+    assert f"no operation of this plan carries out the change of {WEB}. Add" in bench.model.turns[1].prompt
+
+
 def test_a_second_look_that_fails_is_named_in_the_plan(bench):
     [text] = bench.ask("publish port 8080", writes(bench, propose("open")), WorkerError("The model took too long."))
     assert "Second check: it could not run" in text
@@ -1052,11 +1061,12 @@ def test_separate_work_without_files_shows_no_files_and_keeps_what_was_not_seen(
 
 
 @pytest.mark.parametrize("state, answers", [
-    ("waiting", [propose("merge")]), ("waiting", [propose("merge", updates=[change(what="Test it", who="Kim")])]),
-    ("waiting", [inspect(updates=[change(what="Look at mail", who="Helper")]), propose("merge")]),
-    ("proposed", [propose("merge", updates=[change(what="Test it", who="Helper")])]),
-    ("waiting", [propose("merge", updates=[change(what="Test it", who="Helper", state="done")])]),
-    ("waiting", [propose("merge", updates=[change(what="Test it")])])],
+    ("waiting", [propose("open", "merge")]),
+    ("waiting", [propose("open", "merge", updates=[change(what="Test it", who="Kim")])]),
+    ("waiting", [inspect(updates=[change(what="Look at mail", who="Helper")]), propose("open", "merge")]),
+    ("proposed", [propose("open", "merge", updates=[change(what="Test it", who="Helper")])]),
+    ("waiting", [propose("open", "merge", updates=[change(what="Test it", who="Helper", state="done")])]),
+    ("waiting", [propose("open", "merge", updates=[change(what="Test it")])])],
     ids=["no task", "for Kim", "an answer before", "not approved yet", "closed at once", "for who wrote"])
 def test_other_changes_to_the_list_do_not_make_it_separate_work(bench, state, answers):
     at_work(bench, state)

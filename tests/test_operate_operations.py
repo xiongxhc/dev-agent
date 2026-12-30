@@ -28,9 +28,9 @@ class Clock:
 class Fake:
     """An operation that writes down what is asked of it. `fails` maps a method to what it raises."""
 
-    def __init__(self, name, log, *, stage=2, approval="always", limit=60, **fails):
+    def __init__(self, name, log, *, stage=2, approval="always", limit=60, files=(), **fails):
         self.name, self.log, self.stage, self.approval, self.limit = name, log, stage, approval, limit
-        self.fails = fails
+        self.files, self.fails = files, fails
 
     def _do(self, what):
         self.log.append(f"{what} {self.name}")
@@ -130,6 +130,22 @@ def test_the_check_of_each_operation_is_asked_and_only_that(store, log):
     with pytest.raises(Rejected, match="port 9999 is not listed"):
         check_plan(make_plan(store, "web", "api"), known)
     assert log == ["check web", "check api"]
+
+
+def test_a_changed_file_that_no_operation_carries_out_is_refused(store, log):
+    """The approver would agree to a change and a restart and get only the restart, with the old file."""
+    known = registry(Fake("open", log, stage=1, files=["services/"]), Fake("web", log),
+                     Fake("settings", log, files=["services/web.toml"]))
+    both = {"services/web.toml": "port = 81\n", "services/web.md": "81\n"}
+    for names, files, lost in ((["web"], both, "services/web.toml, services/web.md"),
+                               (["web", "settings"], both, "services/web.md"),
+                               (["settings"], {"services/web.toml.old": "80\n"}, "services/web.toml.old")):
+        with pytest.raises(Rejected) as error:
+            check_plan(make_plan(store, *names, files=files), known)
+        assert str(error.value) == (f"no operation of this plan carries out the change of {lost}. Add "
+                                    "open_pull_request or take the change back")
+    for names in (["open"], ["open", "web"], ["open", "settings"]):
+        check_plan(make_plan(store, *names, files=both), known)
 
 
 def test_a_check_that_breaks_refuses_the_plan_without_its_text(store, log):

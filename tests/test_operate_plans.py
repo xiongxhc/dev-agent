@@ -17,9 +17,9 @@ from devagent.operate.store import Store
 class Fake:
     """An operation that writes down what runs. `fails` maps a method to what it raises."""
 
-    def __init__(self, name, log, *, approval="always", stage=2, limit=60, **fails):
+    def __init__(self, name, log, *, approval="always", stage=2, limit=60, files=(), **fails):
         self.name, self.log, self.approval, self.stage, self.limit = name, log, approval, stage, limit
-        self.fails = fails
+        self.files, self.fails = files, fails
 
     def _do(self, what):
         if what in ("run", "undo"):
@@ -49,15 +49,19 @@ class Fake:
         self._do("undo")
 
 
+FILES = ("a", "a.txt", "notes.md", "services/", "web/", "__main__.py")
+
+
 class World:
     """One service on one database. `restart` leaves nothing but the database and the chat."""
 
     def __init__(self, path, chat=None):
         self.path, self.now, self.chat, self.log = path, 1000.0, chat or Chat(), []
         self.halted, self.reports, self.looks = False, [], []
-        self.registry = {name: Fake(name, self.log, approval=approval, stage=stage) for name, approval, stage in
-                         [("open", "unless_approver", 1), ("restart", "unless_approver", 2),
-                          ("publish", "always", 2), ("merge", "always", 3)]}
+        self.registry = {name: Fake(name, self.log, approval=approval, stage=stage, files=files)
+                         for name, approval, stage, files in [
+                             ("open", "unless_approver", 1, FILES), ("restart", "unless_approver", 2, ()),
+                             ("publish", "always", 2, FILES), ("merge", "always", 3, ())]}
         self.start()
 
     def start(self):
@@ -1107,7 +1111,8 @@ def test_in_a_session_with_others_the_word_of_the_approver_frees_nothing(world, 
 
 
 def test_files_of_others_are_shown_also_when_no_operation_needs_approval(world):
-    plan = world.propose(operations=[wait_for("ou_alex", "the port")], files={"a": "1\n"}, mixed=True, asked_by="ou_sam")
+    world.registry["note"] = Fake("note", world.log, approval="never", files=FILES)
+    plan = world.propose("note", files={"a": "1\n"}, mixed=True, asked_by="ou_sam")
     assert plan.state == "proposed" and "+1" in world.chat.posts[0][1]
 
 

@@ -339,7 +339,7 @@ def service(name: str) -> str:
 class Restart:
     name = "restart_service"
     about = f"Restarts a service that is running. service: one of {', '.join(SERVICES)}."
-    approval, stage, limit = "unless_approver", 2, 60
+    approval, stage, limit, files = "unless_approver", 2, 60, ()
     # its methods follow here: describe, check, before, run, verify, undo
 
 
@@ -357,7 +357,9 @@ def build(config: dict, store) -> dict:
 - `operations` change something. Each is an object with the members of `Operation` in
   `devagent/operate/operations.py`, among them when it needs approval and how it is undone. Its
   `about` tells the model in one or two sentences what it does and which arguments it takes. No two
-  have the same name.
+  have the same name. `files` names the changed files that it carries out, for example the settings
+  file that it puts in place. A plan with a change that none of its operations carries out is refused,
+  because people would agree to something that never comes. `open_pull_request` takes every change.
 - `search_team` is a function from a question to a text, or `None`. It must only return what the
   whole team can read.
 
