@@ -991,6 +991,29 @@ def test_whom_the_service_itself_mentions_is_not_asked_by_another_program(world)
     assert world.say("lunch?", sender=SAM.id) == []
 
 
+@pytest.mark.parametrize("closed_by", ["stop 1", "the command line", "the model", "who was asked"])
+def test_who_was_asked_hears_once_that_the_task_is_closed(world, closed_by):
+    ask_alex(world)
+    if closed_by == "stop 1":
+        world.say("stop 1", sender=SAM.id, chat=PRIVATE)
+    elif closed_by == "the model":
+        world.say("it is done already", {"action": "finish", "text": "Published."}, **to_bot(sender=SAM.id))
+    else:
+        world.store.change_task(1, by=ALEX if closed_by == "who was asked" else SAM.id, state="dropped")
+    line = "Task 1 is closed, you do not need to answer any more."
+    said = pass_by(world, 3)
+    assert said == ([] if closed_by == "who was asked" else [line]) and pass_by(world, 60) == []
+    if said:
+        assert (world.chat.posts[-1].chat, world.chat.posts[-1].mention) == (TEAM, [ALEX])
+
+
+def test_the_question_of_a_plan_is_not_told_twice_that_it_is_over(world):
+    add_task(world)
+    world.store.add_wait(1, ALEX, TEAM, "Free?", world.now + 7 * 86400)     # the end of the plan says it
+    world.store.change_task(1, by=SAM.id, state="dropped")
+    assert pass_by(world, 3) == []
+
+
 def test_an_answer_counts_also_after_two_weeks(world):
     ask_alex(world)
     pass_by(world, 60)
@@ -1209,7 +1232,8 @@ def test_a_dropped_task_takes_what_waits_for_it_along(world, chat, failed):
     calls = len(world.model.prompts)
     assert world.say("stop 1", sender=SAM.id, chat=chat) == ["Task 1 is dropped."]
     line = "Sam stopped task 1 before this was finished. Please ask again if it is still needed."
-    assert pass_by(world, 120) == [line] * (chat != TEAM)   # in the same chat the answer to it says enough
+    closed = ["Task 1 is closed, you do not need to answer any more."] * (len(failed) == 1)     # not read yet
+    assert pass_by(world, 120) == closed + [line] * (chat != TEAM)     # in the same chat the answer to it is enough
     assert len(world.model.prompts) == calls and world.store.get("unfinished") == {}
 
 

@@ -291,6 +291,12 @@ class Store:
             found[row["person"]] = found.get(row["person"], ()) + (row["task"],)
         return found
 
+    def needless(self) -> list[Wait]:
+        """The questions without an answer whose task was closed in the meantime. One of a plan has an end of its own."""
+        return [_wait(row) for row in self._rows(
+            "SELECT * FROM waits WHERE answered_by IS NULL AND until > 0 AND until <= ? "
+            "AND task IN (SELECT number FROM tasks WHERE state IN (?, ?))", self._clock(), *_CLOSED)]
+
     def answer_wait(self, task: int, person: str, message_id: str) -> bool:
         """True for the first answer only. If it came in time is for the caller to know: `waits`
         leaves out what has expired."""

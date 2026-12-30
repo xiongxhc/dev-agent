@@ -160,7 +160,8 @@ class Turns:
             self._has_answered(work)
 
     def look_after(self) -> None:
-        """Every 30 seconds after `Outbox.again`, on the lane `turn`: nobody can answer a question that was given up."""
+        """Every 30 seconds after `Outbox.again`, on the lane `turn`: nobody can answer a question that was given up, and
+        nobody has to answer one whose task is closed."""
         asked = self.store.get("asked", {})
         for key, (task, person, question) in list(asked.items()):
             if self.outbox.kept(key):
@@ -172,6 +173,13 @@ class Turns:
                     self._waits_or(task, "planned", f"The question could not be posted: {question}")
             del asked[key]
             self.store.set("asked", asked)
+        for wait in self.store.needless():
+            if any((task, person) == (wait.task, wait.person) for task, person, _ in asked.values()):
+                continue                   # it did not even go out
+            if self.store.history(wait.task)[-1][1] != wait.person:        # who closed it knows
+                self._say(wait.chat_id, f"Task {wait.task} is closed, you do not need to answer any more.",
+                          key=f"closed:{wait.task}:{wait.person}:{wait.asked}", mention=[wait.person])
+            self.store.add_wait(wait.task, wait.person, wait.chat_id, wait.what, 0)
 
     def _told(self, work: Work, plan: Plan, outcome: Outcome) -> str:
         """What the model says about it in one turn. Empty when it does not, or wants to do something else."""
