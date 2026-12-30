@@ -108,6 +108,9 @@ class Entries:
                 raise Rejected(f"Task {number} was dropped. {only} can take it up again.")
             if plan and state == "dropped":        # that takes the plan back
                 raise Rejected(f"Task {number} has the open plan {plan.name}. {only} can drop it.")
+        if (fields.get("what", task.what) != task.what and plan and plan.state == "proposed"
+                and work.person != self.config.approver.id):       # the list shows it beside the plan to approve
+            raise Rejected(f"Task {number} keeps its title while plan {plan.name} waits for approval.")
         if state == "done" and plan:       # the store refuses it too, in words for the command line
             how = "still waits for approval" if plan.state == "proposed" else "is still at work"
             raise Rejected(f"Task {number} stays open: plan {plan.name} {how}. `stop {number}` takes it back.")

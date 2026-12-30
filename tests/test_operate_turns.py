@@ -1856,6 +1856,17 @@ def test_the_report_of_a_plan_that_nobody_approved_begins_with_what_ran(bench, a
     assert post.text == f"Plan 1a, asked by Sam, ran without approval: restart web.\n\n{said}"
 
 
+@pytest.mark.parametrize("sender, state, changes", [
+    (KIM, "proposed", False), (ALEX, "proposed", False), (SAM.id, "proposed", True), (KIM, "waiting", True)])
+def test_a_task_keeps_its_title_while_the_approver_decides(bench, sender, state, changes):
+    """The list would show a typo beside the plan that publishes a port."""
+    waiting_task(bench, plan=state)
+    before = bench.store.task(1).what
+    texts = bench.ask("rename it", reply("Renamed.", updates=[change(1, what="Fix a typo")]), sender=sender)
+    assert bench.store.task(1).what == ("Fix a typo" if changes else before)
+    assert texts == ["Renamed." + "\n\nTask 1 keeps its title while plan 1a waits for approval." * (not changes)]
+
+
 FALSE = "Plan 1a, asked by Alex: Fix a typo in the notes\n\nTo approve: approve 1a"
 
 
