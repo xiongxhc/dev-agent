@@ -1009,6 +1009,8 @@ def test_the_small_check_knows_the_last_three_questions_of_other_programs(world)
     assert polled(world) == [] and world.say("done", meant("answer", None), reply()) == ["Done."]
     check = world.model.prompts[-2]
     assert re.findall(r"Asked Alex: @Alex (\w+)\?", check) == ["two", "three", "four"]
+    assert all(len(line) < 4100 for line in check.splitlines() if "Asked Alex" in line)     # as all background
+    assert world.model.prompts[-1].count("@Alex three?") == 1
 
 
 def test_an_answer_to_another_program_leaves_the_question_of_a_task_open(world):

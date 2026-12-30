@@ -39,8 +39,8 @@ class Context:
     def asked(self, m: Message) -> list[Message]:
         """What other programs asked the sender through the bot's account and is not settled. For people it is one bot."""
         settled = self.store.get(f"settled:{m.chat_id}", {}).get(m.sender, 0)
-        return self.store.said_to(m.sender, m.chat_id, (self.config.app_id, self.config.bot.id),
-                                  max(m.created - _ASKED, settled), m.created)
+        return [_cut(each) for each in self.store.said_to(
+            m.sender, m.chat_id, (self.config.app_id, self.config.bot.id), max(m.created - _ASKED, settled), m.created)]
 
     def settle(self, m: Message) -> None:
         """This message was the answer to all that `asked` gives for it."""
@@ -52,7 +52,8 @@ class Context:
              **which) -> list[tuple[str, Message]]:
         """What was said in this chat, each with the sender's name. The messages in `last` come at the end."""
         before, end = self.store.recent(chat_id, **which), [each for one in last for each in self._with_quoted(one)]
-        before[:0] = [each for each in first if each and each not in before]
+        there = {message.id for message in before}
+        before[:0] = [each for each in first if each and each.id not in there]
         known, names = {message.id for message in end}, self._names | self.feishu.names(chat_id)
         return [(names.get(message.sender, "someone"), message)
                 for message in [*(_cut(message) for message in before if message.id not in known), *end]]
