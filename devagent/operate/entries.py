@@ -73,8 +73,7 @@ class Entries:
                 if number is None:
                     said.append(f"Task {self._add(work, **fields).number} is on the list.")
                 else:
-                    self._change(work, number, fields)
-                    said.append(f"Task {number} is changed.")
+                    said.append(self._change(work, number, fields))
             except (Rejected, ValueError) as error:        # the store refuses `done` while a plan is open
                 log.info("A change to task %s does not count", number)
                 reason = str(error)[:1].upper() + str(error)[1:]
@@ -95,7 +94,7 @@ class Entries:
             work.added = work.added or task
         return task
 
-    def _change(self, work: Work, number: int, fields: dict[str, str]) -> None:
+    def _change(self, work: Work, number: int, fields: dict[str, str]) -> str:
         task, plan = self.known(work, number), self.open_plan(number)
         if work.private and not task.private and fields.keys() - {"state"}:
             raise Rejected(f"Task {number} is on the list of a group, from here only its state can be changed.")
@@ -117,6 +116,8 @@ class Entries:
         if fields.get("state") == "dropped":       # alone, see below
             self.store.change_task(number, by=work.person, state=fields.pop("state"))
         self.store.change_task(number, by=work.person, **fields)
+        over = task.state in CLOSED and state not in CLOSED and self.store.unanswered(number)
+        return f"Task {number} is changed." + " What was asked for it before is over, ask again with `wait`." * over
 
     def _approver_dropped(self, number: int) -> bool:
         """Whether the last drop was the approver's. A drop is a line of its own in the history. Of anybody else only

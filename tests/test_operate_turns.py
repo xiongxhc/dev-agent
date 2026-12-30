@@ -607,6 +607,23 @@ def test_the_next_prompt_says_what_was_done_with_the_list(bench):
     assert "Task 2 is changed." in bench.model.turns[3].prompt           # also in the next conversation
 
 
+@pytest.mark.parametrize("closed, over", [("dropped", True), ("done", True), ("planned", False)])
+def test_who_takes_a_task_up_again_hears_that_its_question_is_over(bench, closed, over):
+    add(bench)
+    bench.store.add_wait(1, KIM, TEAM, "Which address has the backend?", inf)
+    again = " What was asked for it before is over, ask again with `wait`."
+    for state, line in ((closed, False), ("waiting", over), ("working", False)):
+        bench.ask("and task 1?", inspect(updates=[change(1, state=state)]), reply())
+        assert "Task 1 is changed." + again * line in bench.model.turns[-1].prompt
+        assert (again in bench.model.turns[-1].prompt) is line
+
+
+def test_a_task_that_waited_for_nobody_is_taken_up_again_without_a_word_about_it(bench):
+    add(bench, state="dropped")
+    bench.ask("and task 1?", inspect(updates=[change(1, state="working")]), reply())
+    assert "Task 1 is changed." in bench.model.turns[1].prompt and "is over" not in bench.model.turns[1].prompt
+
+
 # looks and rejections
 
 SEARCH = {"action": "search_team", "query": "who runs the relay?"}

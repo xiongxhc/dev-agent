@@ -304,6 +304,10 @@ class Store:
         return self._one(_wait, "SELECT * FROM waits WHERE task = ? AND answered_by IS NOT NULL "
                          "ORDER BY asked DESC LIMIT 1", task)
 
+    def unanswered(self, task: int) -> bool:
+        """Whether somebody was asked something for this task and never answered, also when that is over."""
+        return bool(self._rows("SELECT 1 FROM waits WHERE task = ? AND answered_by IS NULL", task))
+
     def needless(self) -> list[Wait]:
         """The questions without an answer whose task was closed since. One of a plan has an end of its own."""
         return [_wait(row) for row in self._rows(
