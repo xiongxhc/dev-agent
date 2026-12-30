@@ -1476,8 +1476,10 @@ def test_the_61st_call_of_a_day_says_once_that_it_pauses(bench):
     assert bench.ask("which port?", reply("Port 80.")) == ["Port 80."]
     [text] = bench.ask("and since when?")
     assert text.startswith("The limit of 60 model calls a day is reached. Sam can let me go on with `resume`.")
-    assert text.endswith(" I go on by myself as soon as I have calls again.") and bench.why
+    assert text.endswith(" I go on by myself as soon as I have calls again, at the latest tomorrow.") and bench.why
+    assert bench.chat.posts[-1].mention == [SAM.id]
     assert bench.again() == [] and len(bench.ask("hello?", sender=KIM)) == 1            # everybody hears it once
+    assert bench.chat.posts[-1].mention == []                                           # and Sam once a day
     assert "60 model calls a day" in bench.turns.pause
     bench.turns.allow_more(None)
     assert bench.turns.pause == "" and bench.ask("and since when?", reply("Since May.")) == ["Since May."]
@@ -1512,7 +1514,8 @@ def test_an_answer_that_cannot_be_checked_is_looked_at_again_and_one_message_say
     [text] = bench.ask("10.0.0.5", *[failure] * bool(failure), kind="answer", tasks=(1, 2))
     assert bench.why and bench.again(*[failure] * bool(failure)) == [] and bench.why
     assert text.startswith("I cannot read at the moment whether this answers my question for task 1. ")
-    assert text.endswith("I look at it again as soon as I can.") and bench.chat.posts[-1].mention == [ALEX]
+    assert text.endswith("I look at it again as soon as I can.")
+    assert bench.chat.posts[-1].mention == [ALEX] + [SAM.id] * (failure is None)        # who can lift the limit
     assert "`meaning`" not in bench.chat.posts[-1].text and 0 not in bench.model.folders
     assert failure != {"meaning": "maybe"} or bench.model.dropped == [(0, "codex1"), (0, "codex2")]
     assert bench.ran == [] and bench.store.wait(1, ALEX).answered_by is None

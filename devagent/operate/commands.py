@@ -14,6 +14,7 @@ from devagent.operate.tasklist import parse_filter, render
 _GOING = ("approved", "running", "waiting")     # states of a plan at work
 
 
+_AGAIN = "What waited for that goes on by itself, everything else needs a new message."
 # What is left of a message that is nothing but a yes or a no to a plan, without the plan's name.
 _SAID = re.compile(r"(?:(?P<no>reject(?:ed)?|拒绝|不同意)|(?P<yes>approved?|批准|同意)|(?P<ok>go ahead|yes|okay|ok|好的|可以)"
                    r"|thank you|thanks|please|with|plan|the|it|i|计划|请|谢谢|[\W_])+")
@@ -149,10 +150,10 @@ class Commands:
         self._resumed = last
         if stopped:
             if not self.halted(None):      # otherwise a `stop` was written after it
-                self._say(m, "I go on. What was asked in the meantime has to be asked again.")
+                self._say(m, "I go on. What I had not answered yet has to be asked again.")
         elif self.turns.calls.today():
             self.turns.allow_more(None)
-            self._say(m, "I can use the model again today.")
+            self._say(m, f"I can use the model again today. {_AGAIN}")
         else:
             self._say(m, "Nothing is stopped.")
 
@@ -165,7 +166,7 @@ class Commands:
         if task.state in ("dropped", "done"):
             return f"Task {number} is {task.state}. Tell me what you want of it and I take it up again."
         self.turns.allow_more(number)
-        return f"I can use the model for task {number} again."
+        return f"I can use the model for task {number} again. {_AGAIN}"
 
     def _approval(self, m: Message) -> None:
         command = parse_command(m.text)

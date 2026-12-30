@@ -474,7 +474,8 @@ def test_an_error_is_logged_without_a_word_from_the_chat_and_told_once(world, ca
 
 # resume
 
-GOES_ON = "I go on. What was asked in the meantime has to be asked again."
+GOES_ON = "I go on. What I had not answered yet has to be asked again."
+AGAIN = " What waited for that goes on by itself, everything else needs a new message."
 
 
 def test_resume_lets_it_go_on(world):
@@ -533,13 +534,13 @@ def test_resume_gives_a_day_or_a_task_its_calls_again(tmp_path):
     world.say("which port?", reply(), **to_bot())
     [paused] = world.say("which port?", **to_bot())
     assert "`resume`" in paused
-    assert world.say("resume", **by_sam) == ["I can use the model again today."]
+    assert world.say("resume", **by_sam) == ["I can use the model again today." + AGAIN]
     assert world.say("which port?", reply("Port 80."), **to_bot()) == ["Port 80."]
     add_task(world)
     world.service.turns.allow_more(None)
     world.service.turns.calls.spend(1)
     assert world.service.turns.calls.missing(1)
-    assert world.say("resume 1", **by_sam) == ["I can use the model for task 1 again."]
+    assert world.say("resume 1", **by_sam) == ["I can use the model for task 1 again." + AGAIN]
     assert not world.service.turns.calls.missing(1)
     world.store.close()
 
@@ -1123,11 +1124,12 @@ def test_an_answer_at_the_limit_of_the_day_waits_for_new_calls_and_not_for_a_per
     ask_alex(world)
     assert world.say("done, 8080 is open", meant()) == [
         "The limit of 1 model calls a day is reached. Sam can let me go on with `resume`. I go on by myself as soon as "
-        "I have calls again."]
+        "I have calls again, at the latest tomorrow."]
+    assert world.chat.posts[-1].mention == [SAM.id]
     calls = len(world.model.prompts)
     assert pass_by(world, 14 * 60) == [] and len(world.model.prompts) == calls       # not one call to find out
     if by == "resume":
-        assert world.say("resume", **to_bot(sender=SAM.id)) == ["I can use the model again today."]
+        assert world.say("resume", **to_bot(sender=SAM.id)) == ["I can use the model again today." + AGAIN]
     [plan] = pass_by(world, 3 if by == "resume" else 65, meant(), propose())
     assert plan.startswith("Plan 1a") and world.store.get("unfinished") == {}
     world.store.close()
@@ -1142,7 +1144,7 @@ def test_resume_gives_the_small_checks_again_too(tmp_path):
     assert "The limit of 15 small checks a day is reached. Sam can let me go on with `resume`. I look at it" in said
     found = status(world)
     assert found["state"] == "paused" and "15 small checks" in found["reason"]
-    assert world.say("继续", sender=SAM.id, **to_bot()) == ["I can use the model again today."]
+    assert world.say("继续", sender=SAM.id, **to_bot()) == ["I can use the model again today." + AGAIN]
     assert pass_by(world, 3, meant(), propose())[0].startswith("Plan 1a") and status(world)["state"] == "running"
     world.store.close()
 

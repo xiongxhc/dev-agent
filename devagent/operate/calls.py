@@ -52,6 +52,14 @@ class Calls:
                     f"{approver} can let it go on with `resume {task}`.")
         return ""
 
+    def first_time(self, task: int | str | None) -> bool:
+        """Whether nobody asked this today: the approver hears of a limit once a day."""
+        today, name = self._used(None)["day"], f"told:{_name(task)}"
+        if self.store.get(name) == today:
+            return False
+        self.store.set(name, today)
+        return True
+
     def today(self) -> str:
         """Why no call is left today, of one kind or the other."""
         return self.missing(None) or self.missing(CHECK)

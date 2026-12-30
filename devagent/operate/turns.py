@@ -101,14 +101,19 @@ class Turns:
         limit, reason, waiting = isinstance(error, Paused), str(error), self._waiting(batch)
         if work:
             self._stands(work, "working", f"paused: {error}")
-            begin, end = ("", "I go on by myself as soon as I have calls again.") if limit else (
-                "I cannot go on at the moment.", "I try again by myself, nobody has to write again.")
+            begin, end = "I cannot go on at the moment.", "I try again by myself, nobody has to write again."
+            if limit:
+                tomorrow = "" if isinstance(error.task, int) else ", at the latest tomorrow"
+                begin, end = "", f"I go on by myself as soon as I have calls again{tomorrow}."
         elif waiting:
             begin = f"I cannot read at the moment whether this answers my question for task {waiting[0]}."
             end, reason = "I look at it again as soon as I can.", reason * limit
         else:
             return
-        self._say_why(batch, begin, reason, end, key=_later(batch), mention=[] if work else [batch.sender],
+        mention = [] if work else [batch.sender]
+        if limit and not self.promised(batch) and self.calls.first_time(error.task):
+            mention.append(self.config.approver.id)        # only they can lift it
+        self._say_why(batch, begin, reason, end, key=_later(batch), mention=dict.fromkeys(mention),
                       session=work and work.session.id)
 
     def _say_over(self, batch: Batch, work: Work | None, error: Exception) -> None:

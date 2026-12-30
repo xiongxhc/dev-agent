@@ -169,6 +169,13 @@ def test_what_needs_an_answer_goes_with_wait(minutes):
             f"hear people for {minutes} minutes only, after that they have to mention you.") in ends
 
 
+def test_the_model_asks_for_words_when_it_gets_something_that_it_cannot_open():
+    marks = "`[image]`, `[audio]` and `[file: ...]` stand for something you cannot open. "
+    assert f"{marks}If somebody sends only that, say so and ask for words." in " ".join(first_prompt(**GIVEN).split())
+    small = " ".join(meant_prompt(bot="Dev Agent", messages=MESSAGES, waiting=["task 7 waits for Alex"]).split())
+    assert f"{marks}If the person you wait for sends only that, it is `other`." in small
+
+
 def test_what_was_written_in_pieces_is_judged_together():
     given = {"bot": "Dev Agent", "messages": MESSAGES, "waiting": ["task 7 waits for Alex"]}
     assert ("Judge only the last 3 messages of whoever wrote the last one, all of them together: an earlier one can be what "
