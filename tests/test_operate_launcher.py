@@ -418,12 +418,36 @@ def test_a_turn_ends_with_its_files_when_the_disk_is_nearly_full(task):
     assert tree(task.root / "7/work")["repo/new"] == b"b"
 
 
+@pytest.mark.parametrize("leaves, code", [
+    ("Path('log').mkdir(); Path('log/big').write_bytes(bytes(600_000))", 0),
+    ("Path('log').mkdir(); Path('log/big').write_bytes(bytes(3_000_000)); time.sleep(60)", 123),
+    ("Path('tmp/x').mkdir(parents=True); os.chmod('tmp/x', 0)", 0),
+    ("Path('repo/x').mkdir(); os.chmod('repo/x', 0)", 0)],
+    ids=["much beside", "too much beside", "locked beside", "locked among its files"])
+def test_no_folder_that_a_turn_leaves_costs_its_changes(task, leaves, code):
+    """A test that takes rights away and is broken off leaves a locked folder."""
+    small_disk(task)
+    task.fake(f"Path('repo/new').write_text('b'); {leaves}")
+    assert task.turn("7")[0] == code and os.listdir(task.root / "7/work") == ["repo"]
+    code, data, _ = task.run("get", "7")
+    assert code == 0 and {"new", "settings.toml"} <= {name.removeprefix("./") for name in names(data)}
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can read every file")
+def test_a_file_that_a_turn_locked_is_still_named_when_it_is_read(task):
+    small_disk(task)
+    task.fake("os.chmod('repo/settings.toml', 0)")
+    assert task.turn("7")[0] == 0
+    code, _, said = task.run("get", "7")
+    assert code == 1 and "PermissionError" in said           # what the controller tells the model about
+
+
 @pytest.mark.skipif(os.geteuid() == 0, reason="root can read every folder")
 def test_a_folder_that_cannot_be_measured_is_the_doing_of_the_turn(task):
     other = small_disk(task)
     task.fake(f"Path('repo/a').mkdir(); os.chmod('repo/a', 0); Path({other!r}).write_bytes(bytes(1_300_000)); "
               "time.sleep(60)")
-    assert task.turn("7")[0] == 123 and not (task.root / "7/work").exists()
+    assert task.turn("7")[0] == 123 and (task.root / "7/work/repo/a").exists()     # no model runs any more: it is small
 
 
 def test_what_a_turn_leaves_beside_its_files_is_deleted(task):

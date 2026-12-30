@@ -240,12 +240,15 @@ def _free(folder):
     return disk.f_bavail * disk.f_frsize
 
 
-def _size(folder):
-    """The bytes that a folder takes. One that cannot be read is endless: only the model can have made it so."""
+def _size(folder, unlock=False):
+    """The bytes that a folder takes. One that cannot be read is endless: only the model can have made it so. `unlock`
+    gives the right to read back, for when no model runs any more."""
     total, folders = 0, [folder]
     try:
         for place in folders:                                # grows while it runs
             with suppress(FileNotFoundError):                # a command has just deleted it
+                if unlock:
+                    os.chmod(place, 0o700)
                 for entry in os.scandir(place):
                     with suppress(FileNotFoundError):
                         total += entry.stat(follow_symlinks=False).st_blocks * 512
@@ -310,8 +313,10 @@ def _tidy(root, work):
         elif entry.name not in ("repo", "reference"):
             folders.append(entry.path)
     (root / "old").mkdir(exist_ok=True)
-    for folder in [*folders, *[work] * (_size(work) > SPACE // 2)]:
+    for folder in folders:
         _aside(root, folder)
+    if _size(work, unlock=True) > SPACE // 2:                # what is left are only its files
+        _aside(root, work)
     _sweep(root)
     (root / "turn").unlink(missing_ok=True)
 
