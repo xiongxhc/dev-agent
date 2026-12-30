@@ -282,6 +282,14 @@ def test_a_new_wait_replaces_the_one_before(store):
     assert store.waits("oc_group") == {"ou_alex": (1,)}
 
 
+def test_a_wait_counts_for_what_was_written_before_its_end(store):
+    add(store)
+    store.add_wait(1, "ou_sam", "oc_group", "Which port?", 900.0)              # over, it is 1000 now
+    assert store.waits("oc_group") == {}
+    assert store.waits("oc_group", 900.0) == {"ou_sam": (1,)}
+    assert store.waits("oc_group", 900.1) == {}
+
+
 @pytest.mark.parametrize("state", ["done", "dropped"])
 def test_a_closed_task_waits_for_nobody(store, state):
     add(store)
@@ -715,3 +723,15 @@ store.add_plan(7, asked_by="ou_alex", operations=[], files={}, base="c0")
         assert [plan.name for plan in store.plans("proposed")] == ["7a"]
         assert store.plan("7b") is None
         assert propose(store, 7).name == "7b"
+
+
+def test_a_change_waits_only_as_long_as_it_may_for_another_process(tmp_path):
+    path = tmp_path / "operate.db"
+    with closing(Store(path)) as other, closing(Store(path, wait=.1)) as store:
+        other._db.execute("BEGIN IMMEDIATE")
+        begun = time.monotonic()
+        with pytest.raises(sqlite3.OperationalError):
+            store.set("quiet", 1)
+        assert time.monotonic() - begun < 2
+        other._db.execute("ROLLBACK")
+        store.set("quiet", 1)

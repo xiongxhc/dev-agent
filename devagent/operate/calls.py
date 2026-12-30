@@ -1,0 +1,74 @@
+"""How many calls of the model are made, for each day and for each task."""
+
+from collections.abc import Callable
+from datetime import datetime
+from threading import Lock
+
+from devagent.operate.config import Config
+from devagent.operate.store import Store
+
+
+CHECK = "checks"                           # in place of a task: whether a message is meant for the bot
+
+
+class Paused(Exception):
+    """No model call is left. The text says why and how it goes on. `key` stands for this one pause."""
+
+    def __init__(self, text: str, key: str):
+        super().__init__(text)
+        self.key = key
+
+
+class Calls:
+    """Counts every call, for the day and for its task. The count outlives a restart.
+
+    The small checks have a day of their own, three times as large. Somebody who is waited for and talks a lot would
+    take the bot away from everybody else otherwise."""
+
+    def __init__(self, store: Store, config: Config, clock: Callable[[], float]):
+        self.store, self.config, self.clock = store, config, clock
+        self._lock = Lock()                # the approver gives more while a turn is running
+
+    def _used(self, task: int | str | None) -> dict:
+        """What was used for this task, or today. `round` goes up each time the approver gives more."""
+        today = datetime.fromtimestamp(self.clock(), self.config.timezone).date().isoformat()
+        used = self.store.get(_name(task))
+        if used is None or task in (None, CHECK) and used["day"] != today:
+            used = {"day": today, "round": 0, "count": 0}
+        return used
+
+    def missing(self, task: int | str | None) -> str:
+        """Why no call is left for this task, or today. Empty when there is one."""
+        limits, approver = self.config.limits, self.config.approver.name
+        if task is None and self._used(None)["count"] >= limits.turns_per_day:
+            return (f"The limit of {limits.turns_per_day:g} model calls a day is reached. "
+                    f"{approver} can let me go on with `resume`.")
+        if task == CHECK:
+            checks = 3 * limits.turns_per_day
+            return "" if self._used(CHECK)["count"] < checks else (
+                f"The limit of {checks:g} small checks a day is reached. {approver} can let me go on with `resume`.")
+        if task is not None and self._used(task)["count"] >= limits.turns_per_task:
+            return (f"The limit of {limits.turns_per_task:g} model calls for one task is reached. "
+                    f"{approver} can let it go on with `resume {task}`.")
+        return ""
+
+    def spend(self, task: int | str | None) -> None:
+        """Counts a call before it is made. Raises Paused when none is left."""
+        with self._lock:
+            counted = dict.fromkeys((task,) if task == CHECK else (None, task))
+            for each in counted:
+                used = counted[each] = self._used(each)
+                if reason := self.missing(each):
+                    raise Paused(reason, f"pause:{_name(each)}:{used['day']}:{used['round']}")
+            for each, used in counted.items():
+                self.store.set(_name(each), used | {"count": used["count"] + 1})
+
+    def allow_more(self, task: int | None) -> None:
+        with self._lock:
+            for each in (None, CHECK) if task is None else (task,):
+                used = self._used(each)
+                self.store.set(_name(each), used | {"round": used["round"] + 1, "count": 0})
+
+
+def _name(task: int | str | None) -> str:
+    return f"calls:{task or 'day'}"

@@ -100,14 +100,15 @@ def _session(row) -> Session:
 
 
 class Store:
-    def __init__(self, path, clock=time.time):
+    def __init__(self, path, clock=time.time, wait: float = 5):
+        """`wait` is how many seconds a change waits while another process writes."""
         self._clock = clock
         self._lock = threading.RLock()
         # Only its owner can read a new file. An existing one is not opened here: closing it again
         # would take away the locks SQLite holds on it in this process.
         with suppress(FileExistsError):
             Path(path).touch(mode=0o600, exist_ok=False)
-        self._db = sqlite3.connect(path, isolation_level=None, check_same_thread=False)
+        self._db = sqlite3.connect(path, timeout=wait, isolation_level=None, check_same_thread=False)
         version = self._db.execute("PRAGMA user_version").fetchone()[0]
         if version > _VERSION:
             self._db.close()
@@ -257,13 +258,14 @@ class Store:
         """The task's last wait, also when it is answered or expired."""
         return self._one(_wait, "SELECT * FROM waits WHERE task = ?", task)
 
-    def waits(self, chat_id: str) -> dict[str, tuple[int, ...]]:
-        """Person -> the tasks that wait for them in this chat. A closed task waits for nobody."""
+    def waits(self, chat_id: str, at: float | None = None) -> dict[str, tuple[int, ...]]:
+        """Person -> the tasks that wait for them in this chat, now or `at` the time of a message that is read later.
+        A closed task waits for nobody."""
         found: dict[str, tuple[int, ...]] = {}
         for row in self._rows(
                 "SELECT person, task FROM waits WHERE chat_id = ? AND answered_by IS NULL "
                 "AND until >= ? AND task NOT IN (SELECT number FROM tasks WHERE state IN (?, ?)) "
-                "ORDER BY task", chat_id, self._clock(), *_CLOSED):
+                "ORDER BY task", chat_id, self._clock() if at is None else at, *_CLOSED):
             found[row["person"]] = found.get(row["person"], ()) + (row["task"],)
         return found
 

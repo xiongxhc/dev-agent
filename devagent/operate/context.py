@@ -1,0 +1,77 @@
+"""What the model gets to know: who wrote what in the chat, the people, the open tasks, what it can do."""
+
+from dataclasses import replace
+
+from devagent.operate.config import Config, Extensions
+from devagent.operate.entries import Work
+from devagent.operate.feishu import Feishu
+from devagent.operate.plans import Plans
+from devagent.operate.prompt import first_prompt
+from devagent.operate.records import Message
+from devagent.operate.store import OPEN_PLAN_STATES, Store
+
+_LONGEST = 4000                            # characters of a message that is only background
+
+
+class Context:
+    """Everything here comes from the one chat that the work belongs to."""
+
+    def __init__(self, config: Config, store: Store, feishu: Feishu, plans: Plans, extensions: Extensions,
+                 editable: tuple[str, ...]):
+        self.config, self.store, self.feishu, self.plans = config, store, feishu, plans
+        self.extensions, self.editable = extensions, editable
+        self._names = {person.id: person.name for person in (config.bot, config.approver)}
+
+    def messages(self, work: Work) -> list[tuple[str, Message]]:
+        """What was said and is new for the session. A new one gets the request that its task began with too."""
+        if work.session.codex:
+            return self.said(work.chat_id, work.messages, after=self.store.get(f"seen:{work.session.id}", 0.0))
+        task = self.store.task(work.session.task) if work.session.task else None
+        return self.said(work.chat_id, work.messages, first=task and self.store.message(task.message_id))
+
+    def said(self, chat_id: str, last: list[Message], first: Message | None = None,
+             **which) -> list[tuple[str, Message]]:
+        """What was said in this chat, each with the sender's name. The messages in `last` come at the end."""
+        before, end = self.store.recent(chat_id, **which), [each for one in last for each in self._with_quoted(one)]
+        if first and first not in before:
+            before.insert(0, first)
+        known, names = {message.id for message in end}, self._names | self.feishu.names(chat_id)
+        return [(names.get(message.sender, "someone"), message)
+                for message in [*(_cut(message) for message in before if message.id not in known), *end]]
+
+    def _with_quoted(self, message: Message) -> list[Message]:
+        """The message after the one that it quotes, of which Feishu gives only the ID. That one stays a message
+        of its own: its words are not a wish of the person who quotes them."""
+        if not message.parent:
+            return [message]
+        quoted = self.store.message(message.parent) or self.feishu.message(message.parent)
+        if quoted and quoted.chat_id == message.chat_id:
+            return [_cut(quoted), replace(message, text=f"[quotes the message above] {message.text}")]
+        return [replace(message, text=f"[quotes a message that cannot be read] {message.text}")]
+
+    def first_prompt(self, work: Work, messages: list[tuple[str, Message]], now: float) -> str:
+        """The start of a session, or of a new one for a task whose old one is lost."""
+        number = work.session.task
+        return first_prompt(
+            now=now, bot=self.config.bot.name, requester=work.person,
+            is_approver=work.person == self.config.approver.id,
+            task=self.store.task(number) if number else None, plan_state=self.plan_state(number),
+            messages=messages, open_tasks=self.store.tasks(private=work.private), people=self.people(work.chat_id),
+            operations={each.name: (each.approval, each.about) for each in self.plans.registry.values()},
+            looks={name: about for name, (about, _) in self.extensions.looks.items()}, editable=self.editable)
+
+    def plan_state(self, number: int | None) -> str | None:
+        """How the plan of this task stands, for the model."""
+        plan = self.store.newest_plan(number) if number else None
+        more = " A new plan would take its place." if plan and plan.state in OPEN_PLAN_STATES else ""
+        return plan and f"{plan.name} is {plan.state}.{more}"
+
+    def people(self, chat_id: str) -> dict[str, str]:
+        """Who is in this chat, by account. Who wrote here counts too, the list of members is not always readable."""
+        members, writers = self.feishu.names(chat_id), {
+            message.sender for message in self.store.recent(chat_id) if not message.from_bot}
+        return members | {person: (self._names | members).get(person, "someone") for person in writers}
+
+
+def _cut(message: Message) -> Message:
+    return replace(message, text=message.text[:_LONGEST])
