@@ -11,6 +11,7 @@ from devagent.operate.records import Message
 from devagent.operate.store import OPEN_PLAN_STATES, Store
 
 _LONGEST = 4000                            # characters of a message that is only background
+_ASKED = 3 * 86400                         # seconds in which people answer what another program asked them
 
 
 class Context:
@@ -20,14 +21,23 @@ class Context:
                  editable: tuple[str, ...]):
         self.config, self.store, self.feishu, self.plans = config, store, feishu, plans
         self.extensions, self.editable = extensions, editable
-        self._names = {person.id: person.name for person in (config.bot, config.approver)}
+        self._names = {person.id: person.name for person in (config.bot, config.approver)} | {
+            config.app_id: config.bot.name}        # the bot in a listed message
 
     def messages(self, work: Work) -> list[tuple[str, Message]]:
         """What was said and is new for the session. A new one gets the request that its task began with too."""
         if work.session.codex:
             return self.said(work.chat_id, work.messages, after=self.store.get(f"seen:{work.session.id}", 0.0))
         task = self.store.task(work.session.task) if work.session.task else None
-        return self.said(work.chat_id, work.messages, first=task and self.store.message(task.message_id))
+        first = self.store.message(task.message_id) if task else work.messages and self.asked(work.messages[-1])
+        return self.said(work.chat_id, work.messages, first=first or None)
+
+    def asked(self, m: Message) -> Message | None:
+        """What another program asked the sender through the bot's account, until the bot has answered them. For people
+        it is one bot."""
+        answered, _ = self.store.get(f"answered:{m.chat_id}", {}).get(m.sender, (0, None))
+        return self.store.said_to(m.sender, m.chat_id, (self.config.app_id, self.config.bot.id),
+                                  max(m.created - _ASKED, answered), m.created)
 
     def said(self, chat_id: str, last: list[Message], first: Message | None = None,
              **which) -> list[tuple[str, Message]]:

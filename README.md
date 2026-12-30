@@ -394,7 +394,9 @@ works even when nothing can be saved. Whoever's request it cuts off in another c
 says so.
 
 Whoever the bot asks something can answer without a mention, as long as the task on the list says that
-it waits for them. A question that is part of a plan counts for `wait_days`.
+it waits for them. A question that is part of a plan counts for `wait_days`. What another program posts
+through the same Feishu app is the bot's word too: people can quote it, and whoever it mentions can
+answer for three days without a mention.
 
 When the model or GitHub gives no answer, the work is not over. The bot says so once and tries again
 by itself for a day, after 5, 15 and 60 minutes and then every hour. At a limit it goes on as soon as

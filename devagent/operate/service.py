@@ -246,7 +246,13 @@ class Service(Commands):
         return decision
 
     def _addressed(self, m: Message) -> bool:
-        return m.private or self.config.bot.id in m.mentions or bool(m.parent) and self.store.is_ours(m.parent)
+        return m.private or self.config.bot.id in m.mentions or self._quotes_bot(m)
+
+    def _quotes_bot(self, m: Message) -> bool:
+        """Also what another program said through the bot's account."""
+        quoted = self.store.message(m.parent) if m.parent else None
+        return bool(m.parent) and (self.store.is_ours(m.parent) or quoted is not None and quoted.from_bot
+                                   and quoted.sender in (self.config.app_id, self.config.bot.id))
 
     def _as_stop(self, m: Message) -> Message:
         """The approver's message as the command that it means, when it says `stop` to the bot in other words."""
@@ -259,7 +265,7 @@ class Service(Commands):
 
     def _decide(self, m: Message) -> Decision:
         view = View(bot=self.config.bot.id, approver=self.config.approver.id, enabled=m.chat_id in self.config.groups,
-                    parent_is_bot=bool(m.parent) and self.store.is_ours(m.parent),
+                    parent_is_bot=self._quotes_bot(m), asked=self.turns.context.asked(m) is not None,
                     waiting=self.store.waits(m.chat_id, m.created),
                     answered=self.turns.answered(m.chat_id), quiet_until=self.store.get(f"quiet:{m.chat_id}", 0.0))
         return decide(m, view, is_filter=lambda text: parse_filter(text) is not None,

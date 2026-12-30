@@ -23,6 +23,7 @@ class View:
     waiting: dict[str, tuple[int, ...]]    # person -> tasks that wait for them in this chat
     answered: dict[str, float]             # person -> when the bot last answered them in this chat
     quiet_until: float = 0.0               # both times are compared with the time of the message
+    asked: bool = False                    # another program asked the sender something through the bot's account
 
 
 @dataclass(frozen=True)
@@ -77,6 +78,8 @@ def decide(m: Message, view: View, *, is_filter: Callable[[str], bool],
         if m.created < view.quiet_until:
             return Decision("ignore", "follow-up in quiet time")
         return Decision("followup", "the bot just answered the sender")
+    if view.asked:
+        return Decision("followup", "another program asked the sender through the bot")
     return Decision("ignore", "not for the bot")
 
 

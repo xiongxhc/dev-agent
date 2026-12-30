@@ -949,6 +949,47 @@ def test_a_second_question_of_a_task_leaves_the_first_one_open(world):
     assert plan.startswith("Plan 1a") and "still open" not in world.model.prompts[-1]
 
 
+def asked_by_another_program(world):
+    """It posts through the same app, and only a poll brings that."""
+    world.service.catch_up()
+    world.chat.said = [replace(world.write("@Alex can you open port 8790?", mentions=frozenset({ALEX}), from_bot=True),
+                               sender="cli_app")]
+    world.now += 120
+    assert polled(world) == []
+
+
+def test_an_answer_to_what_another_program_asked_through_the_bot_is_heard(world):
+    asked_by_another_program(world)
+    for number in range(60):
+        world.say(f"chatter {number}", sender=KIM)
+    world.now += 16 * 3600
+    assert world.say("lunch?", sender=KIM) == [] and world.say("lunch?", meant("not_for_me", None)) == []
+    assert world.say("done, 8790 is open", meant("other", None), reply("Thanks, I go on.")) == ["Thanks, I go on."]
+    check, turn = world.model.prompts[-2:]
+    assert "| Asked Alex: @Alex can you open port 8790?" in check
+    assert '{"name": "Helper", "id": "cli_app"' in turn and "can you open port 8790?" in turn
+    world.now += 600
+    assert world.say("lunch?") == []                        # he has his answer, so this is not even checked
+
+
+def test_what_another_program_said_can_be_quoted_and_is_over_after_three_days(world):
+    asked_by_another_program(world)
+    parent = world.chat.said[0].id
+    assert world.say("I can do that", reply("Fine."), sender=KIM, parent=parent) == ["Fine."]
+    world.now += 3 * 86400
+    assert world.say("done, 8790 is open") == []
+
+
+def test_whom_the_service_itself_mentions_is_not_asked_by_another_program(world):
+    world.registry["open_port"] = Port()
+    world.say("publish port 8080", propose(), **to_bot())
+    assert world.chat.posts[-1].mention == [SAM.id]
+    world.chat.said = [replace(world.write("Plan 1a", mentions=frozenset({SAM.id}), from_bot=True), sender="cli_app",
+                               id=world.chat.posts[-1].id)]
+    polled(world)
+    assert world.say("lunch?", sender=SAM.id) == []
+
+
 def test_an_answer_counts_also_after_two_weeks(world):
     ask_alex(world)
     pass_by(world, 60)

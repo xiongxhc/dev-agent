@@ -210,6 +210,8 @@ class Turns:
         sender, chat_id = batch.sender, batch.chat_id
         waiting = [f"Task {task}, asked {self.outbox.name(sender, chat_id)}: {self.store.wait(task, sender).what}"
                    for task in self._waiting(batch)]
+        if asked := self.context.asked(batch.messages[-1]):
+            waiting.append(f"Asked {self.outbox.name(sender, chat_id)}: {asked.text}")
         only = tasks[0] if len(tasks) == 1 else None
         try:
             found = self._aside(meant_prompt(
