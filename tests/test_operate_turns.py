@@ -1504,9 +1504,12 @@ def down(bench, code=None):
         raise FeishuError("not now", code)
 
     def later():
+        """What goes out now, without the line that says when it was written."""
         before, bench.chat.send = len(bench.chat.posts), send
         bench.turns.outbox.again()
-        return [post.text for post in bench.chat.posts[before:]]
+        late = [post.text.partition("\n\n") for post in bench.chat.posts[before:]]
+        assert all(line.startswith("Written at ") for line, _, _ in late)
+        return [text for _, _, text in late]
 
     bench.chat.send = refuse
     return later

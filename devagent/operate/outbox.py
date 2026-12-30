@@ -119,8 +119,8 @@ class Outbox:
     def _dated(self, entry: dict) -> dict:
         """The text with a line that says when it was written: what it says may be over by now."""
         then, now = (datetime.fromtimestamp(seconds) for seconds in (entry["since"], self._clock()))
-        shown = f"{then:%H:%M}" if then.date() == now.date() else f"{then:%d %b %H:%M}"
-        return entry | {"text": f"From {shown}, the chat did not take it then.\n\n{entry['text']}"}
+        day = "" if then.date() == now.date() else f" on {then.day} {then:%B}"
+        return entry | {"text": f"Written at {then:%H:%M}{day}, when the chat took no messages.\n\n{entry['text']}"}
 
     def _give_up(self, entry: dict) -> None:
         """Somebody waits for this text, so one line says that it does not come: in its chat, and when

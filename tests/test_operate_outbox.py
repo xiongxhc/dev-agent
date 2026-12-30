@@ -20,7 +20,7 @@ from devagent.operate.store import Store
 BOT, SAM = Person("ou_bot", "Helper"), Person("ou_sam", "Sam")
 
 
-LATE = re.compile(r"\AFrom [\w: ]+, the chat did not take it then\.\n\n")
+LATE = re.compile(r"\AWritten at \d\d:\d\d( on \d+ [A-Z][a-z]+)?, when the chat took no messages\.\n\n")
 
 
 class Chat:
@@ -332,10 +332,10 @@ def test_a_text_that_is_refused_with_a_number_is_no_silence_of_the_chat(outbox, 
         assert outbox.waiting() == since
 
 
-@pytest.mark.parametrize("hours, shown", [(1, "%H:%M"), (24, "%d %b %H:%M")])
+@pytest.mark.parametrize("hours, shown", [(1, "12:00"), (24, "12:00 on 5 January")])
 def test_a_kept_text_says_when_it_was_written(outbox, broken, chat, hours, shown):
     """What it says may be over by now, and it can be the longest that one post holds."""
-    noon = datetime(2027, 1, 15, 12).timestamp()
+    noon = datetime(2027, 1, 5, 12).timestamp()
     longest = "x" * (LONGEST - size(""))
     assert outbox.fits(longest) and not outbox.fits(longest + "x")
     outbox._clock, broken["oc_group"] = lambda: noon, NO_ANSWER
@@ -344,7 +344,7 @@ def test_a_kept_text_says_when_it_was_written(outbox, broken, chat, hours, shown
     outbox._clock = lambda: noon + hours * 3600
     outbox.again()
     text = chat.sent[-1]
-    assert text == f"From {datetime.fromtimestamp(noon):{shown}}, the chat did not take it then.\n\n{longest}"
+    assert text == f"Written at {shown}, when the chat took no messages.\n\n{longest}"
     assert size(text) < 30_000                              # what Feishu takes
 
 
