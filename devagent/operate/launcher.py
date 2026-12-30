@@ -333,9 +333,9 @@ def _tidy_left(root):
 def _turn(root, task, session, request, config, own_user, stdout):
     prompt, schema, model, effort = request
     work, codex = task / "work", config["codex"]
-    if not work.exists():
-        raise End(2, "no such task")
     with _locked(root, own_user) as lock:
+        if not work.exists():                                # not before: what a killed turn left is tidied first
+            raise End(2, "no such task")
         if own_user and not _alone():
             raise End(2, "this user runs other processes, the end of a turn would end them")
         (task / "schema.json").write_text(json.dumps(schema))

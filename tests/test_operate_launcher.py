@@ -522,6 +522,17 @@ def test_what_an_ended_launcher_left_beside_the_files_is_deleted_by_the_next_cal
         assert os.listdir(task.root / "7/work") == ["repo"] and tree(task.root / "7/work")["repo/new"] == b"b"
 
 
+def test_a_turn_after_an_ended_launcher_says_when_its_folder_had_to_go(task):
+    """The tidying before it can delete just this folder, and then the caller has to fill a new one."""
+    small_disk(task)
+    task.fake("Path('repo/big').write_bytes(bytes(600_000)); print('started', flush=True); time.sleep(60)")
+    launcher = begin(task, "7")
+    launcher.kill()
+    launcher.wait()
+    task.fake("")
+    assert task.turn("7") == (2, b"", "no such task\n")
+
+
 def test_stop_without_a_turn_is_fine(box):
     assert box.run("stop") == (0, b"", "")
 
