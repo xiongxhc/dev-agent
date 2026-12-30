@@ -43,8 +43,8 @@ class Turns:
     def __init__(self, config: Config, store: Store, feishu: Feishu, outbox: Outbox, worker: Worker,
                  sources: list[tuple[Repository, GitHub]], plans: Plans, extensions: Extensions, *,
                  run_plan: Callable[[str], None], halted: Callable[[int | None], bool],
-                 later: Callable[[Batch, Exception], bool], clock: Callable[[], float] = time.time):
-        """`later` gets work that failed and says whether it is tried again."""
+                 later: Callable[[Batch, Exception, int | None], bool], clock: Callable[[], float] = time.time):
+        """`later` gets work that failed, with its task, and says whether it is tried again."""
         self.config, self.store, self.feishu, self.outbox, self.worker = config, store, feishu, outbox, worker
         self.plans, self.extensions, self.run_plan, self.halted, self.clock = plans, extensions, run_plan, halted, clock
         self.later = later
@@ -86,7 +86,9 @@ class Turns:
         except _Stopped:
             log.info("Message %s: stopped", last.id)
         except (Paused, WorkerError, Failed, Waiting) as error:
-            if self.later(batch, error):
+            waiting = self._waiting(batch)
+            task = work.session.task if work else waiting[0] if len(waiting) == 1 else None
+            if self.later(batch, error, task):
                 self._say_later(batch, work, error)
                 return True
             self._say_over(batch, work, error)
@@ -112,9 +114,13 @@ class Turns:
         """Says that this is not tried again, to whoever heard that it would be."""
         if work:
             self._stands(work, "planned", f"not finished: {error}")
-        if self.store.sent(_later(batch)) or self.outbox.kept(_later(batch)):
+        if self.promised(batch):
             self._say_why(batch, "I could not finish this.", str(error), "Mention me and ask again.",
                           key=f"{batch.messages[-1].id}:answer")
+
+    def promised(self, batch: Batch) -> bool:
+        """Whether somebody was told that this is tried again."""
+        return bool(self.store.sent(_later(batch))) or self.outbox.kept(_later(batch))
 
     def _stands(self, work: Work, state: str, next: str) -> None:
         """Puts on the list how the bot's own task stands. With a plan or an open question it says that already."""

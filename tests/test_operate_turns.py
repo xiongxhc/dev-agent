@@ -140,7 +140,7 @@ class Bench:
     def halted(self, task):
         return bool(self.stopped & {None, task}) or bool(task) and self.store.task(task).state == "dropped"
 
-    def later(self, batch, error):
+    def later(self, batch, error, task):
         """Whether what failed is tried again."""
         self.why = str(error)
         return not self.over

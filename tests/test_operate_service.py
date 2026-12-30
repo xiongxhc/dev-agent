@@ -1052,6 +1052,71 @@ def test_a_task_that_gets_no_more_calls_for_a_day_is_given_up(tmp_path):
     world.store.close()
 
 
+IS_STOPPED = "I am stopped. Sam can let me go on with `resume`, please write again after that."
+
+
+def test_a_stop_ends_what_waits_for_its_next_try_and_each_person_hears_it(world):
+    for person in (ALEX, KIM):
+        world.say("which port?", BROKEN, **to_bot(sender=person))
+    calls = len(world.model.prompts)
+    world.say("stop", sender=SAM.id, chat=PRIVATE)
+    assert pass_by(world, 3) == [IS_STOPPED, IS_STOPPED]
+    assert [post.reply_to for post in world.chat.posts[-2:]] == ["om_1", "om_2"]
+    assert world.say("resume", sender=SAM.id, chat=PRIVATE) == [GOES_ON]
+    assert pass_by(world, 120) == [] and len(world.model.prompts) == calls and world.store.get("unfinished") == {}
+
+
+def test_what_waits_for_its_next_try_goes_on_when_the_stop_is_over_before_that(world):
+    world.say("which port?", BROKEN, **to_bot())
+    world.say("stop", sender=SAM.id)
+    world.say("resume", sender=SAM.id, **to_bot())
+    assert pass_by(world, 10, reply("Port 80.")) == ["Port 80."]
+
+
+@pytest.mark.parametrize("failed", [[BROKEN], [meant(), BROKEN]], ids=["the check", "the turn"])
+@pytest.mark.parametrize("chat", [TEAM, PRIVATE])
+def test_a_dropped_task_takes_what_waits_for_it_along(world, chat, failed):
+    ask_alex(world)
+    world.say("done, 8080 is open", *failed)
+    calls = len(world.model.prompts)
+    assert world.say("stop 1", sender=SAM.id, chat=chat) == ["Task 1 is dropped."]
+    line = "Sam stopped task 1 before this was finished. Please ask again if it is still needed."
+    assert pass_by(world, 120) == [line] * (chat != TEAM)   # in the same chat the answer to it says enough
+    assert len(world.model.prompts) == calls and world.store.get("unfinished") == {}
+
+
+@pytest.mark.parametrize("second", [1, 30, 35, 40, 50])
+def test_a_new_wish_right_after_the_stop_of_a_task_is_not_lost_with_the_old_one(world, monkeypatch, second):
+    """The clock takes up the old one before, after or while the new one is in its pause."""
+    ask_alex(world)
+    world.say("done, 8080 is open", meant(), BROKEN)
+    world.say("stop 1", sender=SAM.id)
+
+    def turn(id, prompt, session=None, schema=ACTION_SCHEMA):
+        world.model.answers = [meant("other", None) if schema is MEANT_SCHEMA else reply("Port 80.")]
+        return Model.turn(world.model, id, prompt, session, schema)
+
+    monkeypatch.setattr(world.model, "turn", turn)
+    for now in range(90):
+        if now == second:
+            world.service.handle(replace(world.write("then tell me the port", **to_bot()), created=world.now))
+        world.now += 1
+        world.service.tick()
+        world.lanes.run()
+    assert [post.text for post in world.chat.posts][3:] == ["Port 80."] and world.store.get("unfinished") == {}
+
+
+def test_a_restart_in_between_changes_nothing(world):
+    ask_alex(world)
+    assert world.say("done, 8080 is open", meant(), BROKEN) == [LATER]
+    assert restarted(world) == []                           # it is a minute later now
+    assert pass_by(world, 6, meant(), BROKEN) == []
+    world.restart()
+    world.service.start()
+    [plan] = pass_by(world, 20, meant(), propose())
+    assert plan.startswith("Plan 1a") and world.store.get("unfinished") == {}
+
+
 # polls
 
 def polled(world, *answers):

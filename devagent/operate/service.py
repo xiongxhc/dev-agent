@@ -322,7 +322,7 @@ class Service(Commands):
 
     def _take_up(self) -> None:
         """What failed is tried again when its time has come, in the way of a restart."""
-        for m, decision in self.inbox.due(self.turns.went, self.turns.calls.missing):
+        for m, decision in self.inbox.due(self.turns.went, self.turns.calls.missing, self.halted):
             self._dispatch(m, decision)
 
     def _send_again(self) -> None:
@@ -359,7 +359,9 @@ class Service(Commands):
     def _work(self, batch: Batch) -> bool | None:
         self.inbox.at_work(batch.messages)
         self._cut_off, last, again = None, batch.messages[-1], []
-        if batch.decision.kind == "ask":
+        if self._cuts_off(self.inbox.task_of(batch.messages)):
+            pass                           # while it waited for its next try
+        elif batch.decision.kind == "ask":
             again.append(self.turns.batch(batch))
         elif kind := failure(lambda: again.append(self.turns.batch(batch)), f"Message {last.id}"):
             # It may be small talk, so this is said once for each question or answer and not under every message.
@@ -378,15 +380,16 @@ class Service(Commands):
                 f"{who} stopped task {number} before this was finished. Please ask again if it is still needed.",
                 *batch.messages, keep=True)
 
-    def _tried_again(self, batch: Batch, error: Exception) -> bool:
+    def _tried_again(self, batch: Batch, error: Exception, task: int | None) -> bool:
         limit = [error.task] if isinstance(error, Paused) else []
-        return self.inbox.later(batch.messages, self.turns.went, limit)
+        return self.inbox.later(batch.messages, self.turns.went, limit, task)
 
     def _say_stopped(self, batch: Batch) -> None:
-        """Once for each chat, and once for each person who may have answered a question: nobody else would tell them
-        that their answer does not count."""
-        if batch.decision.kind == "followup":
+        """Once for each chat, and once for each person who may have answered a question or was told that it goes on by
+        itself: nobody else would tell them that they have to write again."""
+        promised = self.turns.promised(batch)
+        if batch.decision.kind == "followup" and not promised:
             return
-        key = f"stopped:{self._stopped}:{batch.chat_id}" + f":{batch.sender}" * bool(batch.decision.tasks)
+        key = f"stopped:{self._stopped}:{batch.chat_id}" + f":{batch.sender}" * bool(batch.decision.tasks or promised)
         self.outbox.post(batch.chat_id, f"I am stopped. {self.config.approver.name} can let me go on with `resume`, "
                          "please write again after that.", key=key, reply_to=batch.messages[-1].id, keep=True)

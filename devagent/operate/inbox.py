@@ -30,7 +30,7 @@ class Inbox:
         self._refused: dict[str, int] = {}     # chat -> polls in a row that failed
         # ID -> what was decided, and once the work on it has begun, since when and the last ID of its batch. After
         # work that failed: when, how often, how often `alone`, whether it `waits` for its next try, and at a `limit`
-        # in a list the task whose calls are used up, None for the day.
+        # in a list the task whose calls are used up, None for the day. `task` is the one that the work was for.
         self._open: dict[str, dict] = store.get("unfinished", {})
         self._lock = RLock()
 
@@ -155,7 +155,7 @@ class Inbox:
         begun = {"since": self._clock(), "last": messages[-1].id}
         self._change({m.id: self._open[m.id] | begun for m in messages if m.id in self._open})
 
-    def later(self, messages: list[Message], went: float, limit: list[int | str | None]) -> bool:
+    def later(self, messages: list[Message], went: float, limit: list[int | str | None], task: int | None) -> bool:
         """Notes that the work on these failed, and gives whether it is tried again: for a day, unless it fails `alone`
         while other work goes through. `went` is when that was the case last."""
         def most(name: str) -> float:
@@ -165,19 +165,23 @@ class Inbox:
         if alone == _ALONE or now - most("noted") > _DAY:
             return False
         # It came to no plan, so a later one of this person is not its own.
-        failed = {"since": 0, "failed": now, "tries": most("tries") + 1, "alone": alone, "waits": True, "limit": limit}
+        failed = {"since": 0, "failed": now, "tries": most("tries") + 1, "alone": alone, "waits": True, "limit": limit,
+                  "task": task}
         self._change({m.id: self._open[m.id] | failed for m in messages if m.id in self._open})
         return True
 
-    def due(self, went: float, missing: Callable[[int | str | None], str]) -> list[tuple[Message, Decision]]:
+    def due(self, went: float, missing: Callable[[int | str | None], str],
+            halted: Callable[[int | None], bool]) -> list[tuple[Message, Decision]]:
         """What is tried again now, in the way of `unfinished`. While nothing `went` through since the last failure,
         that is only the oldest: an outage costs one call for each try. After that nobody waits an hour. What came to
-        a limit goes on when no call is `missing` any more."""
+        a limit goes on when no call is `missing` any more. What is `halted` comes at once, and ends."""
         now = self._clock()
         failed = [entry for entry in self._open.values() if entry.get("tries") and not entry["limit"]]
         works = went > max((entry["failed"] for entry in failed), default=0)
 
         def comes(entry: dict) -> bool:
+            if halted(entry["task"]):
+                return True
             if entry["limit"]:
                 return not missing(*entry["limit"]) or now - entry["noted"] > _DAY
             pause = _AGAIN[0 if works else min(entry["tries"], len(_AGAIN)) - 1]
@@ -189,6 +193,11 @@ class Inbox:
         limit: what they want now can be something else."""
         return self._take_up(lambda entry: entry["from"] == [m.sender, m.chat_id]
                              and not any(isinstance(task, int) for task in entry["limit"]))
+
+    def task_of(self, messages: list[Message]) -> int | None:
+        """The task that the last try was for, when it is the same for all of these."""
+        tasks = {self._open.get(m.id, {}).get("task") for m in messages}
+        return tasks.pop() if len(tasks) == 1 else None
 
     def _take_up(self, which: Callable[[dict], bool]) -> list[tuple[Message, Decision]]:
         with self._lock:                   # the listener and the clock can ask at once
