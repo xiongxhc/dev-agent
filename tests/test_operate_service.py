@@ -466,7 +466,8 @@ def test_an_error_is_logged_without_a_word_from_the_chat_and_told_once(world, ca
         raise ValueError("the secret plan")
 
     assert world.say("the secret plan", turn, **to_bot()) == [
-        "Something went wrong on my side (ValueError). Sam can find the place in my log."]
+        "Something went wrong on my side (ValueError). Please try again. If it stays like that, Sam can find the "
+        "place in my log."]
     [line] = [record.getMessage() for record in caplog.records if record.levelname == "ERROR"]
     assert re.fullmatch(r"Message om_1: ValueError in test_operate_service.py, line \d+", line)
     assert "secret" not in caplog.text

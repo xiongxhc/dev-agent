@@ -108,6 +108,9 @@ class Entries:
                 raise Rejected(f"Task {number} was dropped. {only} can take it up again.")
             if plan and state == "dropped":        # that takes the plan back
                 raise Rejected(f"Task {number} has the open plan {plan.name}. {only} can drop it.")
+        if state == "done" and plan:       # the store refuses it too, in words for the command line
+            how = "still waits for approval" if plan.state == "proposed" else "is still at work"
+            raise Rejected(f"Task {number} stays open: plan {plan.name} {how}. `stop {number}` takes it back.")
         if fields.get("state") == "dropped":       # alone, see below
             self.store.change_task(number, by=work.person, state=fields.pop("state"))
         self.store.change_task(number, by=work.person, **fields)

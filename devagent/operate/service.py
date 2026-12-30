@@ -291,7 +291,8 @@ class Service(Commands):
         self.outbox.post(m.chat_id, text, key=f"{m.id}:{what}", reply_to=m.id, keep=keep)
 
     def _wrong(self, kind: str) -> str:
-        return f"Something went wrong on my side ({kind}). {self.config.approver.name} can find the place in my log."
+        return (f"Something went wrong on my side ({kind}). Please try again. If it stays like that, "
+                f"{self.config.approver.name} can find the place in my log.")
 
     def _later(self, text: str, *messages: Message, **how) -> bool:
         """Answers the last of these messages on the lane `say`. A post can last a minute, and what comes next on

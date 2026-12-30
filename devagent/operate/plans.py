@@ -1,6 +1,7 @@
 """A plan from its proposal to its outcome: who approved it, what became of it, who hears of it."""
 
 import logging
+import re
 import time
 from collections.abc import Callable
 from contextlib import suppress
@@ -9,15 +10,15 @@ from itertools import takewhile
 from string import ascii_lowercase
 
 from .approval import Command, refusal
-from .operations import Operation, Outcome, WaitForAnswer, carry_out, check_plan, needs_approval, step_line
+from .operations import OVER, Operation, Outcome, WaitForAnswer, carry_out, check_plan, needs_approval, step_line
 from .outbox import key_in
-from .plantext import describe, plain, plain_lines, proposal
+from .plantext import asked_by, describe, plain, plain_lines, proposal
 from .records import Message, Plan, Rejected, Task, Wait
 
 log = logging.getLogger(__name__)
 
 _GOING = ("approved", "running", "waiting")
-_ENDED = ("done", "undone", "stuck")
+_ENDED = ("done", "undone", "stuck", "replaced", "expired")
 _PATIENCE = 3600                           # seconds that writing a report can take
 _LONG = 3600                               # seconds a plan may wait before the approver hears of it
 _LATER = 600                               # seconds to the next try of what could not be posted
@@ -31,7 +32,7 @@ class Plans:
         self._halted, self._report, self._clock = halted, report, clock
         self._later: dict[str, float] = {}         # key of a message -> when it is tried again
         # Plans that ended before or in this process and the time from which their report is tried again.
-        self._untold = {plan.name: 0.0 for state in (*_ENDED, "replaced") for plan in store.plans(state)
+        self._untold = {plan.name: 0.0 for state in _ENDED for plan in store.plans(state)
                         if self._ended(plan) and not self._told(plan)}
 
     def propose(self, task: Task, *, asked_by: str, chat_id: str, operations, files: dict[str, str],
@@ -61,7 +62,7 @@ class Plans:
             old, stuck = self._takes_back(task, asked_by), self._stuck(task.number)     # it takes minutes
         if needed:
             text, file = proposal(plan, text, diff, notes, old, {
-                other.name: self._store.get(f"outcome:{other.name}") for other in stuck})
+                other.name: self._store.get(f"outcome:{other.name}") for other in stuck}, self._hours)
             if not self._outbox.fits(text):
                 raise Rejected("the plan is too long to be shown in one message")
         kind = key_in(f"{text}\n{file}")
@@ -147,7 +148,8 @@ class Plans:
             # The task first: cut off in between, the same message is handled again and counts again.
             older = self._give_way(plan, "planned", f"plan {plan.name} was rejected")
         elif self._halted(plan.task):
-            return f"Plan {plan.name} stays open: everything or task {plan.task} is stopped.", None
+            return ("Everything is stopped. Mention me with `resume`, then approve again." if self._halted(None)
+                    else f"Task {plan.task} is stopped."), None
         try:
             self._store.change_plan(plan.name, was="proposed", state=state)
         except ValueError:                 # it was decided or replaced in this moment
@@ -202,9 +204,11 @@ class Plans:
             if self._store.plan(plan.name).state != "proposed":
                 continue                   # decided while another one was posted
             if self._clock() - plan.created > self._hours * 3600:
-                self._give_way(plan, "needs approval", f"plan {plan.name} has expired")
+                older = self._give_way(plan, "needs approval", f"plan {plan.name} has expired")
+                goes_on = f"Plan {older} goes on. " * bool(older)
                 with suppress(ValueError):  # approved in the last moment
-                    self._store.change_plan(plan.name, state="expired", was="proposed")
+                    self._end(plan, "expired", "", f"was not approved within {self._hours:g} hours and has expired. "
+                              f"{goes_on}Mention me and ask again if it is still needed", was="proposed")
             elif plan.message_id is None and not self._halted(plan.task):
                 self._offer(plan)
         names = [plan.name for state in _GOING for plan in self._store.plans(state)]
@@ -243,7 +247,9 @@ class Plans:
             self._change_task(plan, "working", f"plan {name} is done")
             return self._end(plan, state, text, "is done" if self._halted(plan.task) else "")
         if state == "undone":
-            by = self._replaced_by(plan)
+            by, (reason, _, rest) = self._replaced_by(plan), text.partition("\n")
+            if (by or stopped()) and f": {reason}".endswith(": stopped"):
+                text = rest                # the first line of the end says it already
             if by and any(step.state == "undone" for step in self._store.steps(name).values()):
                 return self._end(plan, "replaced", text, f"was replaced by plan {by}")
             if by:
@@ -255,12 +261,13 @@ class Plans:
         by = self._replaced_by(plan)
         return self._end(plan, state, text, "is stuck" + f", it was taken back for plan {by}" * bool(by))
 
-    def _end(self, plan: Plan, state: str, text: str, how: str) -> Plan:
+    def _end(self, plan: Plan, state: str, text: str, how: str, was: str | None = None) -> Plan:
         """`how` is for an end that is told as it is, without a model."""
         self._store.set(f"outcome:{plan.name}", text)
         self._store.set(f"how:{plan.name}", how)
+        plan = self._store.change_plan(plan.name, state=state, was=was)
         self._untold[plan.name] = 0.0
-        return self._store.change_plan(plan.name, state=state)
+        return plan
 
     def _ask(self, plan: Plan) -> None:
         """Asks the person whom the plan waits for, once. The operation only stores that it waits."""
@@ -350,9 +357,18 @@ class Plans:
 
     def unapproved(self, plan: Plan) -> str:
         """The first line of every word about the end of a plan that needed no approval: nobody has seen it, and
-        a model may leave it out. Empty for any other plan, and while nothing of it has run."""
-        begun = "" if self._shown(plan)["needs_approval"] else self._begun(plan)
-        return begun and f"Plan {plan.name}, asked by {plan.asked_by}, ran without approval: {begun}."
+        a model may leave it out. It names what would have needed one from anybody else, and is empty when nothing
+        of that has run."""
+        free = [plain(step_line(plan, self.registry, index)) for index in self._store.steps(plan.name)
+                if getattr(self.registry.get(plan.operations[index]["name"]), "approval", "") != "never"]
+        if self._shown(plan)["needs_approval"] or not free:
+            return ""
+        return (f"Plan {plan.name}, {asked_by(plan, self._store.task(plan.task))}, ran without approval: "
+                f"{'; '.join(free)}.")
+
+    def askers(self, plan: Plan) -> list[str]:
+        """Who has to hear how it ended: whoever wanted it first, and whose message led to the plan."""
+        return list(dict.fromkeys([self._store.task(plan.task).asked_by, plan.asked_by]))
 
     def _tell(self, plan: Plan) -> None:
         """Tells the people how the plan ended, once."""
@@ -367,9 +383,10 @@ class Plans:
             self._untold[plan.name] = self._untold[plan.name] or self._clock() + _PATIENCE
             return
         shown, key = self._shown(plan), self._key(plan)
-        told = "\n\n".join(filter(None, [self.unapproved(plan), told]))
+        told = "\n\n".join(filter(None, [self.unapproved(plan), told.strip()]))
         if self._outbox.post(shown["chat_id"], told, key=key,
-                             mention=[self._approver] if plan.state == "stuck" else (),
+                             mention={"stuck": [self._approver], "expired": self.askers(plan)}.get(
+                                 plan.state, re.findall(rf"^(\S+) {OVER}$", text, re.M)),
                              session=shown["session"]):
             return
         self.not_told(plan)
@@ -381,7 +398,7 @@ class Plans:
         how = self._store.get(f"how:{plan.name}") or {"done": "is done", "undone": "was undone"}[plan.state]
         free = " It ran without approval." * bool(self.unapproved(plan))
         text, key = f"Plan {plan.name} {how}.{free} The details could not be posted.", self._key(plan)
-        people = dict.fromkeys([self._approver] * (plan.state == "stuck") + [plan.asked_by])
+        people = dict.fromkeys([self._approver] * (plan.state == "stuck") + self.askers(plan))
         private = self._store.get("private_chat")
         if not (self._outbox.post(self._shown(plan)["chat_id"], text, key=key, mention=people)
                 or private and self._outbox.post(private, text, key=key, mention=[self._approver])):
@@ -396,7 +413,7 @@ class Plans:
 
     def _ended(self, plan: Plan) -> bool:
         """Whether there is an end to tell. A replaced plan has one only when something was undone."""
-        return plan.state in (*_ENDED, "replaced") and self._store.get(f"outcome:{plan.name}") is not None
+        return plan.state in _ENDED and self._store.get(f"outcome:{plan.name}") is not None
 
     def _key(self, plan: Plan) -> str:
         """A plan that is stuck is not at its end, the report can still come."""

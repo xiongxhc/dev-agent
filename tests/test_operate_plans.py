@@ -70,7 +70,7 @@ class World:
         self.outbox = Outbox(self.chat, self.store, bot=BOT, approver=SAM, clock=lambda: self.now,
                              sleep=lambda seconds: None)
         self.plans = Plans(self.store, self.outbox, self.registry, approver="ou_sam", hours=24,
-                           halted=lambda task: self.halted or self.store.task(task).state == "dropped",
+                           halted=lambda task: self.halted or bool(task) and self.store.task(task).state == "dropped",
                            report=self.report, clock=lambda: self.now)
 
     def restart(self):
@@ -154,7 +154,7 @@ Files: services/web/web.service (+2 -1)
 
 Second check: opens port 8080; changes an address
 
-To approve: approve 1a
+To approve within 24 hours: approve 1a
 
 ```diff
 --- a/services/web/web.service
@@ -194,7 +194,7 @@ def test_the_plan_message(world):
 def test_a_plan_without_files_says_nothing_about_files_or_a_second_check(world):
     world.propose("restart")
     assert world.chat.posts[0][1] == ("Plan 1a, asked by Alex: publish port 8080\n\n1. Restart\n\n"
-                                      "To approve: approve 1a")
+                                      "To approve within 24 hours: approve 1a")
     assert world.looks == []
 
 
@@ -214,7 +214,7 @@ def test_a_long_diff_is_a_file(world):
     short, file, long = world.chat.posts
     assert short[1].count("\n+x") == 57
     assert "+x" not in long[1] and "Files: a.txt (+58 -0)\n" in long[1]
-    assert long[1].endswith("To approve: approve 2a\n\nThe changes are in the file 2a.diff")
+    assert long[1].endswith("To approve within 24 hours: approve 2a\n\nThe changes are in the file 2a.diff")
     name, data = file[1]
     assert name == "2a.diff"
     assert data.decode().splitlines() == ["--- /dev/null", "+++ b/a.txt", "@@ -0,0 +1,58 @@", *["+x"] * 58]
@@ -404,7 +404,7 @@ def test_a_plan_that_is_replaced_during_its_approval_says_so(world):
 
 
 @pytest.mark.parametrize("text, fields, hours, reason", [
-    ("approve 1a", {"sender": "ou_alex"}, 0, "Only the approver"),
+    ("approve 1a", {"sender": "ou_alex"}, 0, "Only ou_sam can approve a plan."),
     ("approve 1a", {"edited": True}, 0, "edited"),
     ("approve 1a", {}, 24.1, "expired"),
     ("approve 1b", {}, 0, "no plan 1b"),
@@ -468,9 +468,11 @@ def test_an_approval_from_before_the_diff_was_there_does_not_count(world):
 def test_while_everything_is_stopped_an_approval_is_not_used_up(world):
     world.propose("publish")
     world.halted = True
-    answer, name = decide(world, "approve 1a")
-    assert name is None and "stopped" in answer
+    assert decide(world, "approve 1a") == ("Everything is stopped. Mention me with `resume`, then approve again.", None)
     world.halted = False
+    world.plans._halted = lambda task: task == 1       # its `stop 1` is not saved yet
+    assert decide(world, "approve 1a") == ("Task 1 is stopped.", None)
+    world.plans._halted = lambda task: False
     assert decide(world, "approve 1a")[1] == "1a"
 
 
@@ -583,7 +585,7 @@ def test_a_plan_that_is_stopped_is_taken_back_and_told_without_a_model(world, so
     assert state(world, name) == "undone" and world.reports == []
     [(chat_id, text, mention, _)] = world.chat.posts
     assert (chat_id, mention) == ("oc_group", [])
-    assert text == "Plan 1a was stopped.\n\nPublish: stopped\nUndone: Publish; Restart"
+    assert text == "Plan 1a was stopped.\n\nUndone: Publish; Restart"
 
 
 @pytest.mark.parametrize("fails, shown", [
@@ -843,7 +845,7 @@ def test_an_approved_plan_is_held_until_the_newer_one_is_decided(world, asked_by
     task = waits_for_alex(world)
     plan = world.propose("restart", task=task, asked_by=asked_by)       # needs none otherwise, for ou_sam
     assert plan.state == "proposed"
-    assert "\n\nReplaces plan 1a, which is taken back.\n\nTo approve: " in world.chat.posts[0][1]
+    assert "\n\nReplaces plan 1a, which is taken back.\n\nTo approve within " in world.chat.posts[0][1]
     world.store.answer_wait(1, "ou_alex", "om_5")                  # "yes", but to the new plan
     until_quiet(world)
     assert world.log == [] and state(world, "1a") == "waiting" and len(world.chat.posts) == 1
@@ -945,8 +947,7 @@ def test_what_a_replaced_plan_had_changed_is_told(world):
     world.propose("publish", task=task)
     world.plans.run(decide(world, "approve 1b")[1])
     assert [text for _, text, *_ in world.chat.posts[1:]] == [
-        "Plan 1a was replaced by plan 1b.\n\nWait for Alex: the port: stopped\n"
-        "Undone: Wait for Alex: the port; Restart", "Report on 1b"]
+        "Plan 1a was replaced by plan 1b.\n\nAlex does not need to answer any more\nUndone: Restart", "Report on 1b"]
 
 
 def test_a_replaced_plan_that_had_changed_nothing_is_not_mentioned(world):
@@ -1095,9 +1096,10 @@ def test_a_plan_after_a_stuck_one_starts_with_what_is_open_and_always_needs_appr
     plan = world.propose("restart", task=task, asked_by="ou_sam")       # needs none otherwise
     assert plan.state == "proposed"
     assert world.chat.posts[0][1] == (
-        "Plan 1a is stuck:\nWait for Alex: the port: stopped\nUndone: Wait for Alex: the port\n"
-        "Still open: Restart (the service is gone)\n\nPlan 1c, asked by Sam: publish port 8080\n\n1. Restart\n\n"
-        "To approve: approve 1c")
+        "Plan 1a is stuck:\nWait for Alex: the port: stopped\nAlex does not need to answer any more\n"
+        "Still open: Restart (the service is gone)\n\nPlan 1c, asked by someone, after a message of Sam: "
+        "publish port 8080\n\n1. Restart\n\n"
+        "To approve within 24 hours: approve 1c")
     world.plans.run(decide(world, "approve 1c")[1])
     assert state(world, "1c") == "done" and world.log == ["undo restart", "run restart"]
 
@@ -1115,7 +1117,7 @@ def test_in_a_session_with_others_the_word_of_the_approver_frees_nothing(world, 
     world.plans.run(plan.name)
     assert plan.state == ("approved" if at_once else "proposed")
     assert world.log == ["run restart"] * at_once
-    assert ("To approve: approve 1a" in str(world.chat.posts)) != at_once
+    assert ("To approve within 24 hours: approve 1a" in str(world.chat.posts)) != at_once
 
 
 def test_files_of_others_are_shown_also_when_no_operation_needs_approval(world):
@@ -1129,7 +1131,7 @@ def test_a_plan_that_has_to_be_shown_is_shown_after_a_restart_too(world):
     world.propose("open", files={"a": "1\n"}, mixed=True, asked_by="ou_sam")
     world.restart()
     assert world.plans.look_after() == [] and state(world, "1a") == "proposed"
-    assert "Plan 1a, asked by Sam" in world.chat.posts[0][1]
+    assert "Plan 1a, asked by Alex, after a message of Sam" in world.chat.posts[0][1]
 
 
 def test_nothing_starts_on_top_of_an_old_plan_that_is_stuck(world):
@@ -1152,7 +1154,7 @@ def test_a_plan_that_nobody_decided_expires(world):
     world.now += 24 * 3600
     assert world.plans.look_after() == [] and state(world, "1a") == "proposed"
     world.now += 1
-    assert world.plans.look_after() == [] and state(world, "1a") == "expired"
+    assert world.plans.look_after() == ["1a"] and state(world, "1a") == "expired"
     assert task_of(world, "1a") == ("needs approval", "plan 1a has expired")
     assert "has expired" in decide(world, "approve 1a")[0] and len(world.chat.posts) == 1
 
@@ -1252,7 +1254,7 @@ def test_a_plan_that_is_withdrawn_during_a_step_starts_no_other(world):
     world.registry["restart"].verify = lambda *args: (world.plans.withdraw(name), verify(*args))[1]
     until_quiet(world)                                  # nothing is halted, it was resumed at once
     assert world.log == ["run restart", "undo restart"] and state(world, name) == "undone"
-    assert [text for _, text, *_ in world.chat.posts] == [STOPPED + "Publish: stopped\nUndone: Restart"]
+    assert [text for _, text, *_ in world.chat.posts] == [STOPPED + "Undone: Restart"]
 
 
 @pytest.mark.parametrize("started", [False, True])
@@ -1269,7 +1271,19 @@ def test_a_plan_that_is_withdrawn_between_two_runs_goes_no_further(world, starte
     until_quiet(world)
     assert world.log == ["run restart", "undo restart"] * started and state(world, name) == "undone"
     assert [text for _, text, *_ in world.chat.posts] == [
-        STOPPED + "stopped\n" + ("Undone: Restart" if started else "Nothing had changed yet")]
+        STOPPED + ("Undone: Restart" if started else "Nothing had changed yet")]
+
+
+@pytest.mark.parametrize("answered", [False, True])
+def test_whom_a_stopped_plan_was_waiting_for_hears_that_it_is_over(world, answered):
+    world.plans.run(world.propose(operations=[wait_for("ou_alex", "Is port 8080 free?")]).name)
+    if answered:                           # and the process ends right after that
+        world.store.finish_step("1a", 0, "answered")
+    world.plans.withdraw("1a")
+    world.plans.run("1a")
+    chat_id, text, mention, _ = world.chat.posts[-1]
+    assert (text, mention) == (("Plan 1a was stopped.", []) if answered else (
+        "Plan 1a was stopped.\n\nAlex does not need to answer any more", [("ou_alex", "Alex")]))
 
 
 def test_a_plan_that_was_failing_already_still_says_why(world):
@@ -1543,13 +1557,15 @@ def test_an_end_that_the_turns_could_not_tell_reaches_the_approver(world, fails,
 
 def test_what_ran_without_approval_is_named_and_nothing_else(world):
     """Nobody has seen such a plan, so these words are the first that people read of it."""
-    name = world.propose("open", "restart", asked_by="ou_sam", files={"a": "1\n"}).name
+    world.registry["note"] = Fake("note", world.log, approval="never", stage=0)      # nobody has to agree to that
+    name = world.propose("note", "open", "restart", asked_by="ou_sam", files={"a": "1\n"}).name
     assert world.plans.unapproved(world.store.plan(name)) == ""
     world.registry["restart"].fails["check"] = Failed("web is not running")
     world.plans.run(name)
-    assert world.plans.unapproved(world.store.plan(name)) == "Plan 1a, asked by ou_sam, ran without approval: Open."
+    first = "Plan 1a, asked by ou_alex, after a message of ou_sam, ran without approval"
+    assert world.plans.unapproved(world.store.plan(name)) == f"{first}: Open."
     del world.registry["open"]             # the extensions file is another one after a restart
-    assert world.plans.unapproved(world.store.plan(name)) == "Plan 1a, asked by ou_sam, ran without approval: open."
+    assert world.plans.unapproved(world.store.plan(name)) == f"{first}: open."
     world.plans.run(other := approved(world, "publish"))
     assert state(world, other) == "done" and world.plans.unapproved(world.store.plan(other)) == ""
 
@@ -1568,6 +1584,48 @@ def test_the_line_for_an_end_that_cannot_be_posted_says_too_that_nobody_approved
     world.plans._report = lambda plan, outcome: world.plans.not_told(plan)
     world.plans.run(world.propose("restart", asked_by="ou_sam").name)
     assert world.chat.posts[-1][1] == "Plan 1a is done. It ran without approval. The details could not be posted."
+
+
+@pytest.mark.parametrize("restarts", [False, True])
+def test_a_plan_that_nobody_approved_says_once_that_it_has_expired(world, restarts):
+    """Friday's plan is still waited for on Monday otherwise, and nobody asks again."""
+    world.chat.people["oc_group"]["ou_kim"] = "Kim"
+    session = world.store.add_session("oc_group").id
+    world.propose("publish", task=world.task(asked_by="ou_kim"), session=session)
+    world.chat.posts.clear()
+    world.now += 24 * 3600 + 1
+    names = world.plans.look_after()
+    if restarts:                           # the process ended before it could say it
+        world.restart()
+        names = world.plans.look_after()
+    assert names == ["1a"] and state(world, "1a") == "expired"
+    world.plans.run("1a")
+    assert [(chat_id, text, mention) for chat_id, text, mention, _ in world.chat.posts] == [(
+        "oc_group", "Plan 1a was not approved within 24 hours and has expired. Mention me and ask again if it is still "
+        "needed.", [("ou_kim", "Kim"), ("ou_alex", "Alex")])]
+    assert world.store.session_of_sent("om_bot2") == session
+    assert world.plans.look_after() == [] and task_of(world, "1a") == ("needs approval", "plan 1a has expired")
+
+
+def test_a_plan_that_expires_names_the_older_one_that_goes_on(world):
+    task = world.task()
+    world.plans.run(world.propose(operations=[wait_for("ou_alex", "the port")], task=task).name)
+    world.propose("publish", task=task)
+    world.now += 24 * 3600 + 1
+    world.plans.look_after()
+    world.plans.run("1b")
+    assert world.chat.posts[-1][1] == ("Plan 1b was not approved within 24 hours and has expired. Plan 1a goes on. "
+                                       "Mention me and ask again if it is still needed.")
+
+
+def test_a_plan_names_who_asked_first_and_whose_message_led_to_it(world):
+    """Kim wanted it, and the answer of Alex made a plan of it."""
+    world.chat.people["oc_group"]["ou_kim"] = "Kim"
+    plan = world.propose("publish", task=world.task(asked_by="ou_kim"), asked_by="ou_alex")
+    assert world.chat.posts[0][1].startswith("Plan 1a, asked by Kim, after a message of Alex: publish port 8080\n")
+    assert plan.asked_by == "ou_alex"
+    world.plans.not_told(world.store.change_plan("1a", state="done"))
+    assert world.chat.posts[-1][2] == [("ou_kim", "Kim"), ("ou_alex", "Alex")]
 
 
 def test_a_message_that_nobody_can_get_does_not_hold_up_the_others(world):

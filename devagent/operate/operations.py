@@ -63,6 +63,9 @@ class Operation(Protocol):
         Raises Failed when something is not as it was."""
 
 
+OVER = "does not need to answer any more"       # behind the account of whom a plan that is taken back had asked
+
+
 class Outcome(NamedTuple):
     state: str                             # done, waiting, undone, stuck
     text: str
@@ -214,7 +217,7 @@ def _undo(plan: Plan, registry, store: Store, reason: str) -> Outcome:
     if any(step.state == "done" and plan.operations[index]["name"] in merges
            for index, step in steps.items()):
         return Outcome("stuck", f"{reason}\nNothing was undone, because the merge is done")
-    undone, still_open, merged, not_merged = [], [], False, False
+    undone, still_open, merged, not_merged, over = [], [], False, False, []
     for index, step in sorted(steps.items(), reverse=True):
         name, args = plan.operations[index]["name"], plan.operations[index]["args"]
         line = step_line(plan, registry, index)
@@ -228,12 +231,15 @@ def _undo(plan: Plan, registry, store: Store, reason: str) -> Outcome:
                 store.undo_step(plan.name, index, reason)
             if name in merges:
                 not_merged = True
-            else:
+            elif name != WaitForAnswer.name:
                 undone.append(line)
+            elif step.state == "started":  # not answered yet
+                over.append(f"{args['person']} {OVER}")
         except Exception as error:
             still_open.append(f"{line} ({_reason(error)})")
             merged = merged or name in merges       # it is, or nobody knows
     text = [reason]
+    text += over
     if not_merged:
         text.append("Nothing was merged")
     if undone:

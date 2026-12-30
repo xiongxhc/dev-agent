@@ -73,10 +73,16 @@ def _still_open(outcome: str) -> str:
     return "\n".join(parts)
 
 
+def asked_by(plan: Plan, task: Task) -> str:
+    """Who wanted it first, and whose message led to this plan when that was somebody else: an answer, or a wish of
+    their own. The rights are always those of the second one."""
+    return f"asked by {task.asked_by}" + f", after a message of {plan.asked_by}" * (plan.asked_by != task.asked_by)
+
+
 def describe(plan: Plan, task: Task, before: dict[str, bytes], registry: dict[str, Operation]) -> tuple[str, str]:
     """What the plan does, and its changes."""
     lines = [registry[item["name"]].describe(plan, item["args"]) for item in plan.operations]
-    text = [f"Plan {plan.name}, asked by {plan.asked_by}: {plain(task.what)}",
+    text = [f"Plan {plan.name}, {asked_by(plan, task)}: {plain(task.what)}",
             "\n".join(f"{number}. {plain(line)}" for number, line in enumerate(lines, start=1))]
     changes = [_diff(path, before.get(path), after) for path, after in plan.files.items()]
     if changes:
@@ -84,8 +90,8 @@ def describe(plan: Plan, task: Task, before: dict[str, bytes], registry: dict[st
     return "\n\n".join(text), "\n".join(line for _, lines in changes for line in lines)
 
 
-def proposal(plan: Plan, text: str, diff: str, notes: str, old: list[str],
-             stuck: dict[str, str]) -> tuple[str, str]:
+def proposal(plan: Plan, text: str, diff: str, notes: str, old: list[str], stuck: dict[str, str],
+             hours: float) -> tuple[str, str]:
     """The message that asks for approval, and the changes when they need a file of their own.
     `stuck` holds how each plan ended that could not be taken back."""
     long = diff.count("\n") >= _LINES or size(diff) > _DIFF
@@ -94,7 +100,7 @@ def proposal(plan: Plan, text: str, diff: str, notes: str, old: list[str],
     parts += [f"Replaces plan {name}, which is taken back." for name in old]
     if notes:
         parts.append(f"Second check: {notes}")
-    parts.append(f"To approve: approve {plan.name}")
+    parts.append(f"To approve within {hours:g} hours: approve {plan.name}")
     if diff:
         parts.append(f"The changes are in the file {plan.name}.diff" if long else _code(diff))
     return "\n\n".join(parts), diff if long else ""

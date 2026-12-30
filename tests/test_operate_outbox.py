@@ -20,7 +20,7 @@ from devagent.operate.store import Store
 BOT, SAM = Person("ou_bot", "Helper"), Person("ou_sam", "Sam")
 
 
-LATE = re.compile(r"\AWritten at \d\d:\d\d( on \d+ [A-Z][a-z]+)?, when the chat took no messages\.\n\n")
+LATE = re.compile(r"\AWritten at \d\d:\d\d( on \d+ [A-Z][a-z]+)?, it could not go out earlier\.\n\n")
 
 
 class Chat:
@@ -344,7 +344,7 @@ def test_a_kept_text_says_when_it_was_written(outbox, broken, chat, hours, shown
     outbox._clock = lambda: noon + hours * 3600
     outbox.again()
     text = chat.sent[-1]
-    assert text == f"Written at {shown}, when the chat took no messages.\n\n{longest}"
+    assert text == f"Written at {shown}, it could not go out earlier.\n\n{longest}"
     assert size(text) < 30_000                              # what Feishu takes
 
 
@@ -358,7 +358,7 @@ def test_a_kept_text_can_be_taken_back(outbox, broken, chat):
     assert [text for _, text, *_ in chat.posts] == ["2"] and not outbox.kept("1")
 
 
-HERE = "An answer could not be posted here."
+HERE = "An answer could not be posted here, please ask again."
 THERE = ("oc_private", "An answer could not be posted in the chat it belongs to.", [("ou_sam", "Sam")], None)
 
 

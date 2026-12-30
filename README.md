@@ -394,7 +394,7 @@ These messages take effect at once, also while the model works:
 | `stop` | the approver, also without a mention | nothing new starts, the model ends, every plan at work is taken back |
 | `resume` | the approver, with a mention | it goes on. On a day without model calls left it gets them again, with `resume 7` task 7 gets them |
 | `stop 7` | the approver or whoever asked for task 7 | the task is dropped and its plan taken back. A plan that is stuck is tried again, and its task stays on the list until that works |
-| `approve 7a`, `reject 7a` | the approver | decides about plan 7a, `approve` as a reply to the plan does too |
+| `approve 7a`, `reject 7a` | the approver | decides about plan 7a, `approve` as a reply to the plan does too. A plan that nobody approves within `plan_hours` expires, and the bot says so |
 | `tasks` | everyone | the task list. A state or a word after it is a filter |
 | `quiet` | everyone | for the rest of the day it reacts here only to mentions and to answers it waits for |
 

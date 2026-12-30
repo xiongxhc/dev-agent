@@ -165,8 +165,8 @@ class Turns:
             self.store.set(f"report:{plan.name}", words)
         first = self.plans.unapproved(plan)
         texts = ["\n\n".join(filter(None, (first, text))) for text in (words, outcome.text) if text]
-        posted = any(self._say(work.chat_id, text, key=work.key, mention=[work.person], session=session and session.id)
-                     for text in texts if self.outbox.fits(text))
+        posted = any(self._say(work.chat_id, text, key=work.key, mention=self.plans.askers(plan),
+                               session=session and session.id) for text in texts if self.outbox.fits(text))
         if not posted:
             self.plans.not_told(plan)      # its chat does not take it, so the approver hears of it in private
         elif session:
@@ -203,8 +203,8 @@ class Turns:
                                "with it, otherwise `reply`. Nothing else is carried out now.")
             # The outcome can hold the words of anybody, so it moves nothing but the plan's own task.
             own = [each for each in action["updates"] if each["number"] == plan.task and each["state"] != "dropped"]
-            if own != action["updates"]:
-                work.refused.append("The report of a plan changes only its own task, and does not drop it.")
+            if own != action["updates"]:   # for the model, whoever reads the report has asked for no such thing
+                self.folders.note(work.session, "The report of a plan changes only its own task, and does not drop it.")
             self.folders.note(work.session, self.entries.update(work, own))
         except (_Stopped, Paused, WorkerError, Rejected, Failed, Waiting) as error:
             log.warning("Plan %s is reported without the model (%s)", plan.name, type(error).__name__)
@@ -546,10 +546,12 @@ class Turns:
         return ""
 
     def _give_up(self, work: Work, reason: str) -> None:
-        reason, number = _without_key(reason), work.session.task
+        reason, number, approver = _for_people(_without_key(reason)), work.session.task, self.config.approver
         if number:
-            self._waits_or(number, "planned", reason)
-        for text in (f"That did not work. {reason[:1000]}", "That did not work."):
+            self._waits_or(number, "planned", reason or "could not be done")
+        way = "Please say it in another way" + f" or ask {approver.name}" * (work.person != approver.id) + "."
+        why = [f"I could not do that: {reason[:1000].rstrip('.')}. {way}"] * bool(reason)
+        for text in (*why, f"I could not do that. {way}"):
             with suppress(Rejected):       # twice: a chat that takes nothing at all, the outbox has logged it
                 return self._end(work, text)
 
@@ -583,6 +585,14 @@ def _later(batch: Batch) -> str:
 def _own_words(messages: list[Message]) -> str:
     """What these messages say without what they quote. One that lost its formatting can hold a quote unseen."""
     return "\n\n".join(_QUOTE.sub("", message.text) for message in messages if FORMATTING_LOST not in message.text)
+
+
+def _for_people(reason: str) -> str:
+    """Why an answer of the model was refused, without the name of an operation in front. Empty when it is about the
+    form of the answer: that helps only the model, and has its fields in backticks."""
+    if reason.startswith("there is no operation"):
+        return "there is no operation for it"
+    return "" if "`" in reason else re.sub(r"^[a-z]+(?:_[a-z]+)+: ", "", reason)
 
 
 def _without_key(text: str) -> str:

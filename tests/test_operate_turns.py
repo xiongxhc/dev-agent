@@ -537,7 +537,9 @@ def test_what_is_written_in_private_does_not_reach_the_list_of_a_group(bench):
 def test_a_task_with_an_open_plan_is_never_done_and_not_everybody_can_drop_it(bench, sender, drops, state):
     waiting_task(bench, plan=state)
     [text] = bench.ask("it is done", reply("Closed.", updates=[change(1, state="done")]), sender=sender)
-    assert text.startswith("Closed.\n\nTask 1 has the open plan 1a") and bench.store.task(1).state == "waiting"
+    how = "still waits for approval" if state == "proposed" else "is still at work"
+    assert text == f"Closed.\n\nTask 1 stays open: plan 1a {how}. `stop 1` takes it back."
+    assert bench.store.task(1).state == "waiting"
     [text] = bench.ask("drop it", reply("Dropped.", updates=[change(1, state="dropped")]), sender=sender)
     assert (bench.store.task(1).state == "dropped") == drops and ("open plan 1a" in text) == (not drops)
     bench.store.change_task(1, by=SAM.id, state="dropped")               # that alone rejects a proposed plan
@@ -654,7 +656,7 @@ def test_a_look_that_does_not_exist_is_refused_with_the_ones_that_do(bench):
 def test_three_rejections_end_with_a_message(bench):
     no_person = {"action": "wait", "text": "Which port?"}
     [text] = bench.ask("publish it", no_person, no_person, no_person)
-    assert "did not work" in text and "`wait` needs `person`" in text
+    assert text == "I could not do that. Please say it in another way or ask Sam."
     assert [turn.session for turn in bench.model.turns] == [None, "codex1", "codex1"]
     assert "`wait` needs `person`" in bench.model.turns[1].prompt
     assert bench.ask("try again", no_person, no_person, reply("Which port?")) == ["Which port?"]
@@ -667,7 +669,7 @@ def test_an_answer_that_looks_like_a_key_is_written_again_without_it(bench):
     assert "a GitHub token" in texts[0] and bench.chat.posts[0].chat == PRIVATE       # the approver hears of it
     assert "a GitHub token" in bench.model.turns[1].prompt and key not in str(bench.chat.posts)
     texts = bench.ask("say it", *[reply(key)] * 3)
-    assert "did not work" in texts[-1] and bench.chat.posts[-1].chat == TEAM
+    assert "could not do that" in texts[-1] and bench.chat.posts[-1].chat == TEAM
 
 
 # wait, finish, switch
@@ -767,7 +769,7 @@ def test_drop_it_ends_with_a_word_although_the_chat_refuses_the_first_ones(bench
     key = finish("It was ghp_" + "a1" * 18, updates=[change(1, state=state)])
     more = [reply("Dropped.")] if refused == 1 else []
     texts = bench.ask("drop it", *[key] * refused, *more, sender=SAM.id, parent="om_q")
-    assert texts[-1].startswith("Dropped." if more else "That did not work.") and bench.store.task(1).state == state
+    assert texts[-1].startswith("Dropped." if more else "I could not do that") and bench.store.task(1).state == state
 
 
 def test_when_the_chat_refuses_every_reason_one_fixed_line_goes_out(bench):
@@ -775,12 +777,13 @@ def test_when_the_chat_refuses_every_reason_one_fixed_line_goes_out(bench):
 
     def refuse(chat_id, text, **more):
         tried.append(text)
-        if text != "That did not work.":
+        if not text.startswith("I could not do that. "):
             raise FeishuError("refused", 230022)
         return send(chat_id, text, **more)
 
     bench.chat.send = refuse
-    assert bench.ask("who runs it?", *[reply("Kim, 555 0100.")] * 3) == ["That did not work."]
+    assert bench.ask("who runs it?", *[reply("Kim, 555 0100.")] * 3) == [
+        "I could not do that. Please say it in another way or ask Sam."]
 
 
 def test_dropping_a_task_with_an_open_plan_is_answered_and_the_task_stays_dropped(bench):
@@ -966,9 +969,25 @@ def test_a_rejected_plan_goes_back_to_the_model_and_uses_no_letter(bench):
 
 def test_three_rejected_plans_end_with_a_message_and_the_task_is_planned_again(bench):
     [text] = bench.ask("delete it", *[propose("delete", title="Delete the old page")] * 3)
-    assert text.startswith("That did not work.") and "there is no operation 'delete'" in text
+    assert text == "I could not do that: there is no operation for it. Please say it in another way or ask Sam."
     assert (bench.store.task(1).state, bench.store.newest_plan(1)) == ("planned", None)
-    assert "no operation 'delete'" in bench.store.task(1).next
+    assert bench.store.task(1).next == "there is no operation for it"
+
+
+@pytest.mark.parametrize("answer, sender, said", [
+    (wait("ou_nobody"), ALEX, ". Please say it in another way or ask Sam."),
+    (propose("open", title="x"), SAM.id, ": web is not running. Please say it in another way."),
+    (inspect(name="weather"), KIM,
+     ": There is no such look. There are: service. Please say it in another way or ask Sam.")],
+    ids=["for the model only", "of an operation", "for everybody"])
+def test_people_read_a_reason_only_in_words_for_people(bench, monkeypatch, answer, sender, said):
+    def check(self, plan, args):
+        raise Rejected("web is not running")
+    monkeypatch.setattr(Step, "check", check)
+    monkeypatch.setattr(Step, "__init__", lambda self, *args, init=Step.__init__: (
+        init(self, *args), setattr(self, "name", f"{self.name}_service"))[0])
+    bench.turns.plans.registry["open"].name = "open_service"
+    assert bench.ask("do it", *[answer] * 3, sender=sender) == [f"I could not do that{said}"]
 
 
 def test_three_rejections_do_not_touch_a_task_that_has_an_open_plan(bench):
@@ -1013,7 +1032,8 @@ def test_a_rejected_change_is_not_in_the_approvers_next_plan(bench):
 def test_a_rejected_change_that_the_model_makes_again_by_itself_needs_approval(bench):
     at_work(bench, "rejected")
     [text] = bench.ask("write a note", writes(bench, propose("open")), {"notes": []}, sender=SAM.id, parent="om_bot1")
-    assert text.startswith("Plan 1b, asked by Sam") and "+port=8080" in text and bench.ran == []
+    assert text.startswith("Plan 1b, asked by Alex, after a message of Sam") and "+port=8080" in text
+    assert bench.ran == []
 
 
 def test_a_change_that_is_rejected_while_the_model_works_is_not_in_its_plan(bench):
@@ -1095,7 +1115,7 @@ def test_the_approver_asks_for_something_small_beside_a_change_of_somebody_else(
     at_work(bench, "proposed")
     note = writes(bench, propose("open"), b"Port\n", "services/web/note.txt")
     [text] = bench.ask("and write a note", note, {"notes": []}, sender=SAM.id, parent="om_bot1")
-    assert text.startswith("Plan 1b, asked by Sam") and WEB in text and bench.ran == []
+    assert text.startswith("Plan 1b, asked by Alex, after a message of Sam") and WEB in text and bench.ran == []
 
 
 @pytest.mark.parametrize("state", ["rejected", "proposed"])
@@ -1130,7 +1150,7 @@ def test_separate_work_cannot_change_a_file_of_the_plan_at_work(bench):
 def test_what_somebody_else_asked_for_does_not_start_with_the_approvers_word(bench):
     bench.ask("please restart web", propose())
     [text] = bench.ask("why is it down?", propose(), sender=SAM.id, parent="om_bot1")
-    assert text.startswith("Plan 1b, asked by Sam") and bench.ran == []
+    assert text.startswith("Plan 1b, asked by Alex, after a message of Sam") and bench.ran == []
 
 
 @pytest.mark.parametrize("minutes, starts", [(29, True), (31, False)])
@@ -1777,7 +1797,7 @@ def test_a_long_reason_does_not_keep_the_person_without_an_answer(bench):
 
     bench.turns.plans.registry["restart"].check = check
     [text] = bench.ask("restart web", *[propose()] * 3)
-    assert text.startswith("That did not work.") and len(text) < 1_100
+    assert text.startswith("I could not do that") and len(text) < 1_100
 
 
 def test_a_chat_that_takes_nothing_at_all_ends_the_work_without_an_error(bench):
@@ -1836,6 +1856,13 @@ def test_the_report_of_a_plan_that_nobody_approved_begins_with_what_ran(bench, a
     assert post.text == f"Plan 1a, asked by Sam, ran without approval: restart web.\n\n{said}"
 
 
+def test_a_report_reaches_who_asked_first_and_whose_answer_led_to_the_plan(bench):
+    bench.ask("ask Alex to open port 8080, then publish it", wait(ALEX, "Can you open it?"), sender=KIM)
+    bench.ask("done", meant("answer", 1), propose("merge"), kind="answer", tasks=(1,))
+    [post] = report(bench, reply("Port 8080 is published."))
+    assert post.mention == [KIM, ALEX]
+
+
 def test_a_report_is_written_in_a_folder_without_the_changes_of_the_plan(bench):
     bench.ask("publish port 8080", writes(bench, propose("open")), sender=SAM.id)
     del bench.model.folders[1]
@@ -1869,7 +1896,9 @@ def test_a_report_changes_only_the_task_of_its_plan(bench):
     bench.ask("restart web", propose(), sender=SAM.id)
     updates = [change(1, state="dropped"), change(2, topic="web"), change(2, state="dropped"), change(what="New")]
     [post] = report(bench, finish("It runs.", updates=updates), name="2a")
-    assert post.text.startswith("It runs.\n\nThe report of a plan changes only its own task")
+    assert post.text == "It runs."
+    bench.ask("thanks, and since when?", reply("Since May."), sender=SAM.id)
+    assert "| The report of a plan changes only its own task, and does not drop it." in bench.model.turns[-1].prompt
     assert bench.store.task(1).state == "planned" and bench.store.task(3) is None
     assert (bench.store.task(2).state, bench.store.task(2).topic) == ("done", "web")
 

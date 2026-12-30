@@ -320,8 +320,8 @@ def extension(tmp_path, name="restart", undo="undo", words='["restart"]'):
 
 
 GROUP, APPROVER = "Group oc_team is 'Team', named 'Team' in the settings.", "The approver ou_sam is 'Sam' there."
-PRIVATE = ("The approver has not written to the bot in private yet. Please do that once, for example `tasks`: problems are "
-           "told there.")
+PRIVATE = ("The approver has not written to the bot in private yet. Please do that once, for example `tasks`: problems "
+           "are told there.")
 
 
 def test_check_says_that_all_is_well(run, installed, tmp_path):

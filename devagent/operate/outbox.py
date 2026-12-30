@@ -120,7 +120,7 @@ class Outbox:
         """The text with a line that says when it was written: what it says may be over by now."""
         then, now = (datetime.fromtimestamp(seconds) for seconds in (entry["since"], self._clock()))
         day = "" if then.date() == now.date() else f" on {then.day} {then:%B}"
-        return entry | {"text": f"Written at {then:%H:%M}{day}, when the chat took no messages.\n\n{entry['text']}"}
+        return entry | {"text": f"Written at {then:%H:%M}{day}, it could not go out earlier.\n\n{entry['text']}"}
 
     def _give_up(self, entry: dict) -> None:
         """Somebody waits for this text, so one line says that it does not come: in its chat, and when
@@ -128,7 +128,7 @@ class Outbox:
         if entry["key"].endswith(_GIVEN_UP):
             return                         # it was such a line itself
         line = {**entry, "key": entry["key"] + _GIVEN_UP, "since": self._clock(),
-                "text": "An answer could not be posted here."}
+                "text": "An answer could not be posted here, please ask again."}
         if isinstance(self._send(line, ()), str):
             return
         private = self._store.get("private_chat")

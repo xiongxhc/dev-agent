@@ -42,7 +42,7 @@ def refusal(command: Command, message: Message, plan: Plan | None, *, approver: 
     reply always comes after what it quotes, and a rejection starts nothing.
     """
     if message.sender != approver:         # first, so that nobody else learns which plans exist
-        return f"Only the approver can {command.kind} a plan."
+        return f"Only {approver} can {command.kind} a plan."       # the account becomes a name on its way out
     if message.edited:
         return f"An edited message cannot {command.kind} a plan, send it again as a new one."
     quoted = plan is not None and message.parent is not None and message.parent == plan.message_id
@@ -57,7 +57,8 @@ def refusal(command: Command, message: Message, plan: Plan | None, *, approver: 
     if plan.state not in ("proposed", "expired"):
         return f"Plan {plan.name} was already decided, it is {plan.state}."
     if plan.state == "expired" or now - plan.created > hours * 3600:
-        return f"Plan {plan.name} has expired, it was valid for {hours:g} hours."
+        return (f"Plan {plan.name} has expired, it was valid for {hours:g} hours. Mention me and ask again if it is "
+                "still needed.")
     if command.kind == "approve" and not quoted:
         if shown is None:
             return (f"Plan {plan.name} has not been shown yet, so it cannot be approved. If it appears in a "

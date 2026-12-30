@@ -205,7 +205,7 @@ Bot:  @Sam Plan 7a, asked by Alex: publish port 8080
       3. Merge the pull request
       Files: services/web/web.service (+12 -0)
       Second check: opens port 8080
-      To approve: approve 7a
+      To approve within 24 hours: approve 7a
 Sam:  @Bot approve 7a
 ```
 
