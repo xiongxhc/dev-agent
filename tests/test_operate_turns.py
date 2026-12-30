@@ -1316,10 +1316,10 @@ LATER = "I cannot go on at the moment. The model took too long. I try again by m
 
 
 def test_a_failed_worker_gives_one_message_with_the_reason_and_is_tried_again(bench):
-    assert bench.ask("which port?", BROKEN) == [LATER] and bench.why == "The model took too long."
+    assert bench.ask("which port?", BROKEN) == [LATER] and str(bench.why) == "The model took too long."
     assert bench.chat.posts[-1].reply_to == "om_1" and bench.turns.answered(TEAM) == {}      # that was no answer
     assert bench.again(BROKEN) == [] and bench.why
-    assert bench.again(reply("Port 80.")) == ["Port 80."] and bench.why == ""
+    assert bench.again(reply("Port 80.")) == ["Port 80."] and bench.why is None
     assert {turn.folder for turn in bench.model.turns} == {1}                # not a new folder for each try
     bench.ask("publish it", wait(), sender=KIM)
     assert bench.ask("go on", inspect(), BROKEN, sender=KIM) == [LATER]
@@ -1345,7 +1345,7 @@ def test_files_that_cannot_be_read_give_one_message_with_the_reason(bench):
     bench.web.head = head
     assert bench.ask("which port?") == ["I cannot go on at the moment. GitHub cannot be reached at the moment. I try "
                                         "again by myself, nobody has to write again."]
-    assert bench.why == "GitHub cannot be reached at the moment"
+    assert str(bench.why) == "GitHub cannot be reached at the moment"
 
 
 def test_a_lost_session_starts_again_with_the_record_and_keeps_the_folder(bench):
@@ -1452,7 +1452,7 @@ def test_the_21st_call_of_a_task_says_once_that_it_pauses(bench):
 def test_a_limit_in_the_middle_of_the_work_ends_it_with_the_message(bench):
     use_up(bench, 58)
     [text] = bench.ask("is it up?", inspect(), inspect())
-    assert text.startswith("The limit of 60") and bench.why in text and len(bench.model.turns) == 2
+    assert text.startswith("The limit of 60") and str(bench.why) in text and len(bench.model.turns) == 2
 
 
 @pytest.mark.parametrize("failure", [BROKEN, {"meaning": "maybe"}, None], ids=["broken", "odd", "limit"])

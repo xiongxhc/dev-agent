@@ -222,6 +222,8 @@ class Service(Commands):
             stops = decision.kind == "stop" and m.sender == self.config.approver.id
             self._on("stop" if stops else "chat", lambda: command(m), m)
         else:
+            for each in self.inbox.joins(m) if decision.kind != "ignore" else ():
+                self._pause.add(*each, self.clock())
             self._pause.add(m, decision, self.clock())
 
     def _meant(self, m: Message, decision: Decision) -> Decision:
@@ -319,7 +321,7 @@ class Service(Commands):
 
     def _take_up(self) -> None:
         """What failed is tried again when its time has come, in the way of a restart."""
-        for m, decision in self.inbox.due():
+        for m, decision in self.inbox.due(self.turns.went):
             self._dispatch(m, decision)
 
     def _send_again(self) -> None:
@@ -366,8 +368,9 @@ class Service(Commands):
             self._on("say", lambda: self.outbox.post(batch.chat_id, self._wrong(kind), key=key, reply_to=last.id,
                                                      keep=True))
         if any(why):
-            self.inbox.later(batch.messages)
-            return True                    # they are not finished
+            if self.inbox.later(batch.messages, self.turns.went):
+                return True                # they are not finished
+            self.turns.give_up(batch, *why)
         stop = self._cut_off
         if stop and stop.chat_id != batch.chat_id:     # in the same chat the answer to it says enough
             who, number = self.outbox.name(stop.sender, batch.chat_id), self._number(stop)

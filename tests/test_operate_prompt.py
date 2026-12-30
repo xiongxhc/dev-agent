@@ -154,6 +154,12 @@ def test_only_the_last_words_of_the_person_who_was_asked_count():
             "the end. Everything before that is background.") in prompt
 
 
+def test_what_was_written_in_pieces_is_judged_together():
+    given = {"bot": "Dev Agent", "messages": MESSAGES, "waiting": ["task 7 waits for Alex"]}
+    assert ("Judge only the last 3 messages of whoever wrote the last one, all of them together: an earlier one can be what "
+            "you wait for. Everything before that is background.") in " ".join(meant_prompt(**given, together=3).split())
+
+
 def test_a_new_plan_replaces_the_one_of_the_same_task():
     plan = " ".join(first_prompt(**GIVEN).split("- `propose_plan`: ")[1].split("- `wait`: ")[0].split())
     assert ("If the task already has a plan that is approved, running or waiting, the new one replaces it and the approver has "

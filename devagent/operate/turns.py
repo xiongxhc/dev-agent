@@ -50,6 +50,7 @@ class Turns:
         self.folders = Folders(store, worker, sources)
         self.context = Context(config, store, feishu, plans, extensions, self.folders.editable)
         self.running: int | None = None    # the task that the model works for at this moment
+        self.went = 0.0                    # when the work on a message last came to its end
         self._batches = 0
         self._failures: dict[int, str] = {}        # batch -> why the model failed in it, since a call worked
         self._actions = {"reply": self._reply, "inspect": self._inspect, "search_team": self._search,
@@ -66,31 +67,31 @@ class Turns:
         """Gives the day or a task its full number of calls again."""
         self.calls.allow_more(task)
 
-    def batch(self, batch: Batch) -> str:
+    def batch(self, batch: Batch) -> Exception | None:
         """Works on what one person wrote. The messages are in the store already. Gives why it has to be tried again,
-        empty when it has ended."""
+        None when it has ended."""
         last, work, self._batches = batch.messages[-1], None, self._batches + 1
         try:
             meaning, task = self._meaning(batch)
             if meaning == "not_for_me" or meaning == "answer" and self._continues(batch, task):
-                return ""
+                return None
             private = last.private or batch.chat_id == self.store.get("private_chat")
             work = Work(batch.sender, batch.chat_id, private, batch.messages, f"{last.id}:answer",
                         self._session(batch, task))
             with self._typing(last):
                 self._open(work, work.session)
                 self._go_on(work)
+            self.went = self.clock()
         except _Stopped:
             log.info("Message %s: stopped", last.id)
         except (Paused, WorkerError, Failed, Waiting) as error:
             self._say_later(batch, work, error)
-            return str(error)
-        return ""
+            return error
 
     def _say_later(self, batch: Batch, work: Work | None, error: Exception) -> None:
         """One message for each batch that says why it does not go on now. Without `work` the small check failed: then
         only somebody hears it whom a task waits for, everybody else may as well talk to other people."""
-        limit, reason, waiting = isinstance(error, Paused), f"{str(error).rstrip('.')}.", self._waiting(batch)
+        limit, reason, waiting = isinstance(error, Paused), str(error), self._waiting(batch)
         if work:
             begin, end = ("", "I go on by myself as soon as I have calls again.") if limit else (
                 "I cannot go on at the moment.", "I try again by myself, nobody has to write again.")
@@ -99,10 +100,19 @@ class Turns:
             end, reason = "I look at it again as soon as I can.", reason * limit
         else:
             return
-        for why in (reason, ""):           # the chat can refuse the words of an error
-            if self._say(batch.chat_id, " ".join(filter(None, (begin, why, end))), key=_later(batch),
-                         mention=[] if work else [batch.sender], session=work and work.session.id,
-                         reply_to=batch.messages[-1].id):
+        self._say_why(batch, begin, reason, end, key=_later(batch), mention=[] if work else [batch.sender],
+                      session=work and work.session.id)
+
+    def give_up(self, batch: Batch, error: Exception) -> None:
+        """Says that this is not tried again, to whoever heard that it would be."""
+        if self.store.sent(_later(batch)) or self.outbox.kept(_later(batch)):
+            self._say_why(batch, "I could not finish this.", str(error), "Mention me and ask again.",
+                          key=f"{batch.messages[-1].id}:answer")
+
+    def _say_why(self, batch: Batch, begin: str, reason: str, end: str, **how) -> None:
+        for why in (reason and f"{reason.rstrip('.')}.", ""):          # the chat can refuse the words of an error
+            text = " ".join(filter(None, (begin, why, end)))
+            if self._say(batch.chat_id, text, reply_to=batch.messages[-1].id, **how):
                 break
 
     def report(self, plan: Plan, outcome: Outcome) -> None:
@@ -182,7 +192,7 @@ class Turns:
         only = tasks[0] if len(tasks) == 1 else None
         try:
             found = self._aside(meant_prompt(
-                bot=self.config.bot.name, waiting=waiting,
+                bot=self.config.bot.name, waiting=waiting, together=len(batch.messages),
                 messages=self.context.said(chat_id, batch.messages, limit=10)), MEANT_SCHEMA)
         except (Paused, WorkerError) as error:
             log.warning("Message %s could not be checked: %s", batch.messages[-1].id, error)

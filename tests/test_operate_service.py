@@ -923,6 +923,87 @@ def test_a_call_that_fails_after_the_awaited_answer_is_not_the_end_of_the_work(w
     assert world.registry["open_port"].log == ["open 8080"] and world.store.get("unfinished") == {}
 
 
+def in_order(world, *texts):
+    """Whether the last prompt has the last of them at its end and each one once, in this order."""
+    prompt = world.model.prompts[-1]
+    places = [prompt.rindex(text) for text in texts]
+    return places == sorted(places) and all(prompt.count(f'"text": "{text}"') == 1 for text in texts)
+
+
+def test_a_new_message_takes_along_what_failed_before(world):
+    assert world.say("publish port 8080", BROKEN, **to_bot()) == [LATER]
+    assert world.say("lunch?") == [] and world.say("which port?", BROKEN, sender=KIM, **to_bot()) == [LATER]
+    assert world.say("on the test host, please", reply("I do that."), **to_bot()) == ["I do that."]
+    assert in_order(world, "publish port 8080", "on the test host, please")
+    assert pass_by(world, 10, reply("Port 80.")) == ["Port 80."]         # only what Kim wrote is left
+    assert world.store.get("unfinished") == {}
+
+
+def test_an_answer_that_could_not_be_checked_is_not_lost_behind_the_next_words(world):
+    ask_alex(world)
+    assert "whether this answers my question for task 1" in world.say("done, 8080 is open", BROKEN)[0]
+    assert world.say("lunch?", meant(), reply("Thanks.")) == ["Thanks."]
+    assert "Judge only the last 2 messages" in world.model.prompts[-2]
+    assert in_order(world, "done, 8080 is open", "lunch?")
+
+
+def test_what_one_person_wrote_during_the_work_that_failed_comes_back_together(world):
+    def slow():
+        world.service.handle(world.write("on the test host, please", **to_bot()))
+        world.now += 120
+        return BROKEN
+
+    assert world.say("publish port 8080", slow, **to_bot()) == [LATER]
+    assert pass_by(world, 1, BROKEN) == [LATER]              # work of its own, a minute later
+    assert pass_by(world, 10, reply("I do that.")) == ["I do that."]
+    assert in_order(world, "publish port 8080", "on the test host, please")
+
+
+GIVEN_UP = "I could not finish this. The model did not finish this turn. Mention me and ask again."
+
+
+def test_an_outage_costs_one_call_for_each_try_and_then_everybody_gets_an_answer(world, monkeypatch):
+    for person in (ALEX, KIM, SAM.id):
+        assert world.say(f"which port, asks {person}?", BROKEN, **to_bot(sender=person)) == [LATER]
+    tries = []
+    with monkeypatch.context() as patch:
+        patch.setattr(world.model, "turn", lambda id, prompt, *more: tries.append(prompt) or raising(BROKEN))
+        assert pass_by(world, 6 * 60) == []
+    assert len(tries) == 7 and all("asks ou_alex" in prompt.splitlines()[-1] for prompt in tries)
+    assert pass_by(world, 65, reply("Port 80."), reply("Port 81."), reply("Port 82.")) == [
+        "Port 80.", "Port 81.", "Port 82."]
+    assert [post.reply_to for post in world.chat.posts[-3:]] == ["om_1", "om_2", "om_3"]
+
+
+def test_when_other_work_goes_through_again_nobody_waits_an_hour(world):
+    world.say("which port?", BROKEN, **to_bot())
+    assert pass_by(world, 100, *[BROKEN] * 3) == []         # the next try is almost an hour away
+    assert world.say("is it up?", reply("Yes."), sender=KIM, **to_bot()) == ["Yes."]
+    assert pass_by(world, 2, reply("Port 80.")) == ["Port 80."]
+
+
+def test_what_fails_again_and_again_while_other_work_goes_through_is_given_up(world):
+    world.say("publish port 8080", BROKEN, **to_bot())
+    said = []
+    for _ in range(3):
+        assert world.say("which port?", reply("Port 80."), sender=KIM, **to_bot()) == ["Port 80."]
+        said += pass_by(world, 10, BROKEN)
+    assert said == [GIVEN_UP] and world.chat.posts[-1].reply_to == "om_1"
+    assert pass_by(world, 24 * 60) == restarted(world) == [] and world.store.get("unfinished") == {}
+
+
+def test_after_a_day_it_is_given_up(world, monkeypatch):
+    monkeypatch.setattr(world.model, "turn", lambda *args: raising(BROKEN))
+    assert world.say("which port?", **to_bot()) == [LATER] and pass_by(world, 23 * 60) == []
+    assert pass_by(world, 3 * 60) == [GIVEN_UP] and world.store.get("unfinished") == {}
+
+
+def test_small_talk_that_could_not_be_checked_for_a_day_gets_no_word(world, monkeypatch):
+    world.say("which port?", reply("Port 80."), **to_bot())
+    monkeypatch.setattr(world.model, "turn", lambda *args: raising(BROKEN))
+    assert world.say("thanks") == pass_by(world, 26 * 60) == [] and world.store.get("unfinished") == {}
+
+
 # polls
 
 def polled(world, *answers):

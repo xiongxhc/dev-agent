@@ -242,11 +242,11 @@ def test_a_connection_that_brings_newer_messages_again_is_not_dead(bench):
 def failed(bench, *messages):
     """Work on these messages began and failed. The minutes until they come back."""
     bench.inbox.at_work(messages)
-    bench.inbox.later(messages)
+    assert bench.inbox.later(messages, 0)
     begun = bench.now
-    while not (due := bench.inbox.due()):
+    while not (due := bench.inbox.due(0)):
         bench.now += 60
-    assert due == [(message, ASK) for message in messages] and bench.inbox.due() == []
+    assert due == [(message, ASK) for message in messages] and bench.inbox.due(0) == []
     return (bench.now - begun) / 60
 
 
@@ -264,16 +264,16 @@ def test_what_failed_comes_back_after_5_15_and_60_minutes_and_then_every_hour(be
     third, = noted(bench, 1)                                # it joins the others and does not begin again at 5
     assert failed(bench, first, second, third) == 60
     bench.inbox.end([first, second, third])
-    assert bench.inbox.due() == bench.inbox.unfinished() == []
+    assert bench.inbox.due(0) == bench.inbox.unfinished() == []
 
 
 def test_a_restart_does_not_try_again_before_its_time(bench):
     waits, begun = noted(bench, 2)
-    bench.inbox.later([waits])
+    bench.inbox.later([waits], 0)
     bench.restart()
-    assert bench.inbox.unfinished() == [(begun, ASK)] and bench.inbox.due() == []
+    assert bench.inbox.unfinished() == [(begun, ASK)] and bench.inbox.due(0) == []
     bench.now += 300
-    assert bench.inbox.due() == [(waits, ASK)]
+    assert bench.inbox.due(0) == [(waits, ASK)]
     bench.restart()                                         # it died right after it had taken them
     assert bench.inbox.unfinished() == [(waits, ASK), (begun, ASK)]
 
@@ -281,9 +281,9 @@ def test_a_restart_does_not_try_again_before_its_time(bench):
 def test_a_plan_from_other_work_of_the_same_person_does_not_end_what_failed(bench):
     message, = noted(bench, 1)
     bench.inbox.at_work([message])
-    bench.inbox.later([message])
+    bench.inbox.later([message], 0)
     task = bench.store.add_task("Publish a port", who="Helper", asked_by=ALEX, chat_id="oc_other", message_id="",
                                 by=ALEX).number
     bench.store.add_plan(task, asked_by=ALEX, operations=[], files={}, base="c0")
     bench.now += 300
-    assert bench.inbox.due() == [(message, ASK)]
+    assert bench.inbox.due(0) == [(message, ASK)]

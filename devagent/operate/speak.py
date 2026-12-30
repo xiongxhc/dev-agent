@@ -118,4 +118,7 @@ class Pause:
     def due(self, now: float) -> list[Batch]:
         with self._lock:
             keys = [key for key, (last, _) in self._open.items() if now - last >= self.seconds]
-            return [self._open.pop(key)[1] for key in keys]
+            found = [self._open.pop(key)[1] for key in keys]
+        for batch in found:                # what failed before joins at the end
+            batch.messages.sort(key=lambda m: m.created)
+        return found

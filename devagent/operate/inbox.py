@@ -4,7 +4,7 @@ import logging
 from collections.abc import Callable, Iterable
 from dataclasses import replace
 from datetime import datetime, tzinfo
-from threading import Lock
+from threading import RLock
 
 from devagent.operate.feishu import FeishuError
 from devagent.operate.records import PLAN_STATES, Message
@@ -18,6 +18,7 @@ _PAGE = 500                                # messages that one `since` gives at 
 _OVERLAP = 60                              # seconds read again, a message can appear in the list after a newer one
 _LATE = 60                                 # seconds after which the listener should have brought a message
 _AGAIN = (300, 900, 3600)                  # seconds to the next try of work that failed, the last one stays
+_ALONE = 3                                 # failures beside other work that goes through, then it is given up
 
 
 class Inbox:
@@ -28,9 +29,9 @@ class Inbox:
         self.dead = ""                     # why the listener's connection cannot be alive
         self._refused: dict[str, int] = {}     # chat -> polls in a row that failed
         # ID -> what was decided, and once the work on it has begun, since when and the last ID of its batch. After
-        # work that failed, how often it did and when it is tried `again`.
+        # work that failed: when, how often, how often `alone`, and whether it `waits` for its next try.
         self._open: dict[str, dict] = store.get("unfinished", {})
-        self._lock = Lock()
+        self._lock = RLock()
 
     def heard(self, m: Message) -> None:
         """The listener brought this message, so its connection was alive after everything older."""
@@ -147,25 +148,46 @@ class Inbox:
     def begin(self, m: Message, decision: Decision) -> None:
         """Notes a message before it is saved. One that is only noted comes again."""
         self._change({m.id: {"kind": decision.kind, "reason": decision.reason, "tasks": decision.tasks,
-                             "noted": self._clock()}})
+                             "noted": self._clock(), "from": [m.sender, m.chat_id]}})
 
     def at_work(self, messages: list[Message]) -> None:
         begun = {"since": self._clock(), "last": messages[-1].id}
         self._change({m.id: self._open[m.id] | begun for m in messages if m.id in self._open})
 
-    def later(self, messages: list[Message]) -> None:
-        """Notes when work that failed is tried again. It came to no plan, so a later one of this person is not its
-        own."""
-        tries = 1 + max(self._open.get(m.id, {}).get("tries", 0) for m in messages)
-        again = {"since": 0, "tries": tries, "again": self._clock() + _AGAIN[min(tries, len(_AGAIN)) - 1]}
-        self._change({m.id: self._open[m.id] | again for m in messages if m.id in self._open})
+    def later(self, messages: list[Message], went: float) -> bool:
+        """Notes that the work on these failed, and gives whether it is tried again: for a day, unless it fails `alone`
+        while other work goes through. `went` is when that was the case last."""
+        def most(name: str) -> float:
+            return max((self._open[m.id].get(name, 0) for m in messages if m.id in self._open), default=0)
 
-    def due(self) -> list[tuple[Message, Decision]]:
-        """What is tried again now, in the way of `unfinished`."""
-        now = self._clock()
-        found = self._left(lambda entry: 0 < entry.get("again", 0) <= now)
-        self._change({m.id: self._open[m.id] | {"again": 0} for m, _ in found})
-        return found
+        now, alone = self._clock(), most("alone") + (0 < most("failed") < went)
+        if alone == _ALONE or now - most("noted") > _DAY:
+            return False
+        # It came to no plan, so a later one of this person is not its own.
+        failed = {"since": 0, "failed": now, "tries": most("tries") + 1, "alone": alone, "waits": True}
+        self._change({m.id: self._open[m.id] | failed for m in messages if m.id in self._open})
+        return True
+
+    def due(self, went: float) -> list[tuple[Message, Decision]]:
+        """What is tried again now, in the way of `unfinished`. While nothing `went` through since the last failure,
+        that is only the oldest: an outage costs one call for each try. After that nobody waits an hour."""
+        now, failed = self._clock(), [entry for entry in self._open.values() if entry.get("tries")]
+        works = went > max((entry["failed"] for entry in failed), default=0)
+
+        def comes(entry: dict) -> bool:
+            pause = _AGAIN[0 if works else min(entry["tries"], len(_AGAIN)) - 1]
+            return (works or entry["from"] == failed[0]["from"]) and entry["failed"] + pause <= now
+        return self._take_up(comes)
+
+    def joins(self, m: Message) -> list[tuple[Message, Decision]]:
+        """What failed of the same person in the same chat. Their next message takes it along."""
+        return self._take_up(lambda entry: entry["from"] == [m.sender, m.chat_id])
+
+    def _take_up(self, which: Callable[[dict], bool]) -> list[tuple[Message, Decision]]:
+        with self._lock:                   # the listener and the clock can ask at once
+            found = self._left(lambda entry: entry.get("waits", False) and which(entry))
+            self._change({m.id: self._open[m.id] | {"waits": False} for m, _ in found})
+            return found
 
     def end(self, messages: Iterable[Message]) -> None:
         self._change({m.id: None for m in messages if m.id in self._open})
@@ -178,7 +200,7 @@ class Inbox:
 
     def unfinished(self) -> list[tuple[Message, Decision]]:
         """What the last process left behind, with what was decided about it. What failed waits for its time."""
-        return self._left(lambda entry: not entry.get("again"))
+        return self._left(lambda entry: not entry.get("waits"))
 
     def _left(self, which: Callable[[dict], bool]) -> list[tuple[Message, Decision]]:
         found = []
