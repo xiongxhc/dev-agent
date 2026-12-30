@@ -24,7 +24,8 @@ from devagent.operate.records import PLAN_STATES, Message, Rejected
 from devagent.operate.speak import Batch, Decision
 from devagent.operate.store import Store
 from devagent.operate.turns import Turns
-from devagent.operate.worker import ACTION_SCHEMA, NoFolder, SessionLost, Turn, WorkerError, _check, action_of
+from devagent.operate.worker import (_BUSY, _GONE, ACTION_SCHEMA, NoFolder, SessionLost, Turn, WorkerError, _check,
+                                     action_of)
 
 BOT, SAM, ALEX, KIM = Person("ou_bot", "Helper"), Person("ou_sam", "Sam"), "ou_alex", "ou_kim"     # Sam approves
 TEAM, OTHER_TEAM, PRIVATE = "oc_team", "oc_other", "oc_private"
@@ -1891,6 +1892,14 @@ def test_after_its_report_no_task_says_that_the_bot_is_at_work(bench, fields, st
     report(bench, reply("It runs.", updates=[change(1, state="working", **fields)]))
     assert bench.store.task(1).state == state
     assert (bench.store.task(1).next == "plan 1a is done") == (state == "planned")
+
+
+@pytest.mark.parametrize("fault", [_GONE, _BUSY], ids=["no folder", "busy"])
+def test_a_fault_of_the_worker_asks_nobody_to_write_again(bench, fault):
+    """The next try fetches the files, and the bot says itself that nobody has to do anything."""
+    assert bench.ask("which port?", WorkerError(fault)) == [
+        f"I cannot go on at the moment. {fault} I try again by myself, nobody has to write again."]
+    assert "again" not in fault
 
 
 def test_a_report_that_looks_like_a_plan_gives_way_to_the_outcome(bench):

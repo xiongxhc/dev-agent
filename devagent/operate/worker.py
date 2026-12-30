@@ -362,7 +362,8 @@ class NoFolder(WorkerError):
 _ENDED = {122: "The disk is nearly full, so the work was stopped.",
           123: "The work used too much space on the disk and was stopped.",
           124: "The model took too long and was stopped."}
-_GONE = "The files for this conversation are gone. Please write again and I will fetch them."
+# Without a word about what to do: whoever says it knows whether it is tried again.
+_GONE, _BUSY = "The files for this conversation are gone.", "The worker is busy right now."
 
 
 class _TooMuch(WorkerError):
@@ -479,7 +480,7 @@ class Worker:
         with self._alone:
             code, output, said = self._run(*argv, **options)
         if code == 75:
-            raise WorkerError("The worker is busy right now. Please try again in a moment.")
+            raise WorkerError(_BUSY)
         if code == 124:
             raise WorkerError("The worker took too long and was stopped.")
         return code, output, said

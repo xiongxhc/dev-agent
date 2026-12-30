@@ -852,7 +852,7 @@ def test_files_that_cannot_be_read_are_a_reason_for_the_model(launcher, made):
 
 def test_a_missing_folder_is_told_apart(launcher, made):
     launcher.prints("get", "", "no such task\n", 2)
-    with pytest.raises(NoFolder, match="^The files for this conversation are gone. Please write again and I will fetch them.$"):
+    with pytest.raises(NoFolder, match="^The files for this conversation are gone.$"):
         made.files(7)
 
 
@@ -872,7 +872,7 @@ def test_a_launcher_that_fails_itself_is_not_blamed_on_a_file(launcher, made):
 
 def test_a_turn_without_a_folder_is_told_apart_too(launcher, made):
     launcher.prints("turn", "", "no such task\n", 2)
-    with pytest.raises(NoFolder, match="^The files for this conversation are gone. Please write again and I will fetch them.$"):
+    with pytest.raises(NoFolder, match="^The files for this conversation are gone.$"):
         made.turn(7, "Look")
 
 
@@ -914,7 +914,7 @@ def test_what_fails_says_so_in_neutral_words(launcher, made, call):
         assert "/" not in str(caught.value)
 
 
-@pytest.mark.parametrize("code, text", [(75, "The worker is busy right now. Please try again in a moment."),
+@pytest.mark.parametrize("code, text", [(75, "The worker is busy right now."),
                                         (124, "The worker took too long and was stopped.")])
 @pytest.mark.parametrize("call", [
     lambda made: made.put(7, {}), lambda made: made.files(7), lambda made: made.drop(7),
