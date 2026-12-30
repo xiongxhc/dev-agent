@@ -305,7 +305,9 @@ def test_only_the_approver_stops_everything(world):
     assert not world.service.halted(None) and world.model.stops == 0
 
 
-@pytest.mark.parametrize("text", ["please stop", "Stop now!!", "stop everything", "stop all", "停一下", "暂停。"])
+@pytest.mark.parametrize("text", [
+    "please stop", "Stop now!!", "stop everything", "stop all", "Stop, please", "stop please now", "停一下", "暂停。", "停下",
+    "请停一下", "请停止", "先停一下", "请先停一下！"])
 def test_a_stop_in_other_words_counts_when_it_is_said_to_the_bot(world, text):
     assert world.say(text, sender=SAM.id) == [] and not world.service.halted(None)     # can be said to somebody else
     world.say(text, reply("Only Sam can stop everything."), **to_bot())
@@ -313,12 +315,19 @@ def test_a_stop_in_other_words_counts_when_it_is_said_to_the_bot(world, text):
     assert world.say(text, sender=SAM.id, **to_bot()) == [STOPPED] and world.service.halted(None)
 
 
-@pytest.mark.parametrize("text", ["please stop 1", "stop 1 please", "Stop task 1."])
+@pytest.mark.parametrize("text", ["please stop 1", "stop 1 please", "Stop task 1.", "stop plan 1a", "stop 1a, please"])
 def test_a_stop_of_a_task_in_other_words_counts_too(world, text):
     add_task(world)
     assert world.say(text, sender=SAM.id, **to_bot()) == ["Task 1 is dropped."]
     assert world.say("please stop using port 80", reply("Which one then?"), sender=SAM.id, **to_bot()) == [
         "Which one then?"]
+
+
+def test_a_stop_in_other_words_that_mentions_somebody_else_stays_as_it_was_written(world):
+    both = {"sender": SAM.id, "mentions": frozenset({BOT.id, KIM})}
+    assert world.say("please stop", reply("Kim, this is for you."), **both) == ["Kim, this is for you."]
+    assert "please stop" in world.model.prompts[-1] and not world.service.halted(None)
+    assert world.store.message(f"om_{world.count}").text == "please stop"
 
 
 APPROVES = "This does not count as a command. To approve, write `approve 1a` and nothing else."
@@ -2622,6 +2631,12 @@ def test_an_approval_from_before_a_stop_has_to_be_sent_again(world):
 @pytest.mark.parametrize("text", ["**stop**", "*stop*", "_stop_", "<u>stop</u>", "- stop", "1. stop", "* **stop**"])
 def test_a_command_in_bold_or_in_a_list_gets_a_word(world, text):
     assert "plain text" in world.say(text, sender=SAM.id)[0] and not world.service.halted(None)
+
+
+@pytest.mark.parametrize("text", ["**please stop**", "*Stop, please*", "- 请停一下", "`stop plan 1a`"])
+def test_a_stop_in_other_words_with_formatting_gets_the_same_word(world, text):
+    assert world.say(text, sender=SAM.id) == []             # can be said to somebody else
+    assert "plain text" in world.say(text, sender=SAM.id, **to_bot())[0] and not world.service.halted(None)
 
 
 def test_an_option_with_a_number_is_an_answer(world):

@@ -243,7 +243,7 @@ class Service(Commands):
                 return replace(decision, kind="ask")           # a sentence that begins like the command
         plain = replace(m, text=_MARKS.sub("", m.text.replace(FORMATTING_LOST, "")).strip())
         if (m.sender == self.config.approver.id and plain.text != m.text
-                and self._decide(plain).kind in ("approval", "stop", "resume")):
+                and self._decide(self._as_stop(plain)).kind in ("approval", "stop", "resume")):
             return Decision("not plain", "a command with formatting, or without the one it had")
         if decision.kind in ("ask", "followup", "ignore") and self._nearly(m) and (
                 not decision.tasks or self.store.plan_for_message(m.parent)):      # a quote says what it is about
@@ -260,8 +260,9 @@ class Service(Commands):
                                    and quoted.sender in (self.config.app_id, self.config.bot.id))
 
     def _as_stop(self, m: Message) -> Message:
-        """The approver's message as the command that it means, when it says `stop` to the bot in other words."""
-        stop = nearly_stop(m.text) if m.sender == self.config.approver.id and not m.from_bot else ""
+        """The approver's message as the command that it means, when it says `stop` in other words to the bot alone."""
+        others = m.from_bot or m.mentions - {self.config.bot.id}
+        stop = nearly_stop(m.text) if m.sender == self.config.approver.id and not others else ""
         return replace(m, text=stop) if stop and self._addressed(m) else m
 
     def _is_stop(self, m: Message) -> bool:

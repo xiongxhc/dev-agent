@@ -9,7 +9,8 @@ from .records import Message
 
 _QUIET = "quiet|be quiet|安静|别说话|不用回复"
 # `stop` in other words. It counts only when it is said to the bot, not every "please stop" is.
-_STOPS = r"(?:please )?stop(?: now| everything| all|(?: task)? ([0-9]{1,6}))?(?: please| now)?|停一下|暂停"
+_STOPS = (r"(?:please[\s,]+)?stop(?:[\s,]+(?:now|everything|all|(?:task |plan )?([0-9]{1,6}[a-z]?)))?"
+          r"(?:[\s,]+(?:please|now))*|请?先?(?:停一下|停下|停止|停|暂停)")
 _ORDER = ("ask", "answer", "followup", "ignore")       # in a batch, the one further left wins
 
 
