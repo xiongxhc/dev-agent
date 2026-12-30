@@ -16,7 +16,7 @@ from threading import Event, Lock, Thread
 
 from devagent.operate.approval import parse_command
 from devagent.operate.calls import Paused
-from devagent.operate.commands import Commands
+from devagent.operate.commands import Commands, awaits
 from devagent.operate.config import Config, Extensions
 from devagent.operate.feishu import FORMATTING_LOST, FeishuError
 from devagent.operate.inbox import Inbox
@@ -234,7 +234,7 @@ class Service(Commands):
     def _meant(self, m: Message, decision: Decision) -> Decision:
         """The decision, or another one where a text only looks like a command, or looks like none and is meant as
         one."""
-        if (decision.kind in ("approval", "resume") and self._can_be_answer(m, decision.kind)
+        if (decision.kind in ("approval", "resume") and self._can_be_answer(m, decision)
                 and (decision.tasks or self.turns.context.asked(m))):
             return replace(decision, kind="ask")
         if decision.kind == "tasks":
@@ -245,8 +245,7 @@ class Service(Commands):
         if (m.sender == self.config.approver.id and plain.text != m.text
                 and self._decide(self._as_stop(plain)).kind in ("approval", "stop", "resume")):
             return Decision("not plain", "a command with formatting, or without the one it had")
-        if decision.kind in ("ask", "followup", "ignore") and self._nearly(m) and (
-                not decision.tasks or self.store.plan_for_message(m.parent)):      # a quote says what it is about
+        if self._nearly(m, decision.tasks):
             return Decision("not plain", "nearly an approval")
         return decision
 
@@ -277,15 +276,16 @@ class Service(Commands):
         return decide(m, view, is_filter=lambda text: parse_filter(text) is not None,
                       followup_seconds=self.config.limits.follow_up_minutes * 60)
 
-    def _can_be_answer(self, m: Message, kind: str) -> bool:
+    def _can_be_answer(self, m: Message, decision: Decision) -> bool:
         """Whether a command of somebody who was asked something leaves open what it is about. 同意 and 继续 are
         also what people answer."""
         name = parse_command(m.text).name
-        if name and not (kind == "approval" and name.isdigit()):      # 同意 2 is an option, only 同意 2a a plan
-            return False
-        if kind == "approval":
-            return self.store.plan_for_message(m.parent) is None
-        return m.sender != self.config.approver.id or not (self.halted(None) or self.turns.calls.today())
+        if decision.kind == "approval":
+            if plan := self.store.plan_for_message(m.parent) or name and self.store.plan(name):
+                return awaits(plan, name, decision.tasks)
+            return not name or name.isdigit()  # 同意 2 is an option, only 同意 2a a plan
+        return not name and (
+            m.sender != self.config.approver.id or not (self.halted(None) or self.turns.calls.today()))
 
     def _say(self, m: Message, text: str, what: str = "answer", keep: bool = False) -> None:
         """Answers a message, once. After its `answer` went out it counts as finished, also after a restart. `keep`

@@ -430,6 +430,32 @@ def test_a_near_approval_is_the_answer_when_a_task_waits_for_the_approver(world,
     assert world.store.plan("1a").state == "proposed"
 
 
+@pytest.mark.parametrize("text", ["yes, go ahead with 1a", "同意1a，谢谢"])
+def test_a_yes_that_names_a_plan_gets_the_words_also_while_a_task_waits_for_the_approver(world, text):
+    """No small check is made, it could take this for small talk, and the plan would expire."""
+    open_plans(world, "8080")
+    add_task(world, "change the title")
+    wait_for(world, 2)
+    asked = len(world.model.prompts)
+    assert world.say(text, sender=SAM.id) == [APPROVES] and len(world.model.prompts) == asked
+    assert world.store.wait(2, SAM.id).answered_by is None
+
+
+@pytest.mark.parametrize("quotes, text", [
+    (True, "yes"), (True, "ok, go ahead"), (True, "同意"), (False, "yes, 1a"), (False, "approve 1a")])
+@pytest.mark.parametrize("asks", [True, False], ids=["it asks the approver", "it waits for something else"])
+def test_a_yes_to_a_plan_that_waits_for_it_is_the_answer(world, asks, quotes, text):
+    waiting_plan(world)
+    world.store._run("UPDATE plans SET operations = ?", json.dumps(
+        [{"name": "open_port", "args": {"port": "8080", "what": "Shall I go on?"}}]))
+    add_task(world, "change the title")
+    wait_for(world, 1 if asks else 2)
+    parent = world.store.plan("1a").message_id if quotes else None
+    said = world.say(text, *[meant()] * asks, sender=SAM.id, parent=parent)
+    assert said == ([] if asks else ["Plan 1a was already decided, it is waiting."])
+    assert (world.store.wait(1 if asks else 2, SAM.id).answered_by is not None) is asks
+
+
 def test_a_private_plan_is_not_named_to_a_group_that_nearly_approves_it(world):
     world.registry["open_port"] = Port()
     world.say("publish port 8080", propose(), sender=SAM.id, chat=PRIVATE)

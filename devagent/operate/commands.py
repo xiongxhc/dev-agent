@@ -8,7 +8,7 @@ from string import ascii_lowercase
 
 from devagent.operate.approval import Command, parse_command, refusal
 from devagent.operate.lanes import failure
-from devagent.operate.records import Message, Task
+from devagent.operate.records import Message, Plan, Task
 from devagent.operate.tasklist import parse_filter, render
 
 _GOING = ("approved", "running", "waiting")     # states of a plan at work
@@ -22,6 +22,12 @@ _NAME = re.compile(r"(?<![0-9])[0-9]{1,6}[a-z](?![a-z0-9])")
 _SAID = re.compile(r"(?:(?P<no>reject(?:ed)?|拒绝|不同意)"
                    r"|(?P<yes>app?rov(?:ed?)?|agreed?|go ahead|yes|okay|ok|批准|同意|好的?|可以)"
                    r"|thank you|thanks|please|with|and|now|plan|the|it|i|计划|请|谢谢|和|吧|[^\w?]|_)+")
+
+
+def awaits(plan: Plan, name: str | None, tasks: tuple[int, ...]) -> bool:
+    """Whether a yes or a no that quotes this plan or has its name is the answer that the plan waits for. `tasks` wait
+    for whoever wrote it."""
+    return name in (None, plan.name) and plan.state == "waiting" and plan.task in tasks
 
 
 class Commands:
@@ -199,7 +205,7 @@ class Commands:
         self.store.set(f"quiet:{m.chat_id}", datetime.combine(tomorrow, datetime.min.time(), zone).timestamp())
         self._say(m, "I am quiet here for the rest of the day. A mention still reaches me.")
 
-    def _nearly(self, m: Message) -> str:
+    def _nearly(self, m: Message, tasks: tuple[int, ...] = ()) -> str:
         """What the approver hears when a yes or a no to a plan misses the exact words, empty when it is something else.
         They get the words only for plans that they named or quoted. Those for another one they would copy, and approve
         what they never meant. For a plan that is not open any more they hear what the exact words would get."""
@@ -214,11 +220,14 @@ class Commands:
         plans = {name: self.store.plan(name) for name in names}
         if quoted and quoted.name not in names:
             plans = {names[0] if names else None: quoted}
+        plans = {name: plan for name, plan in plans.items() if plan and self._task(m, plan.task)}
+        if all(awaits(plan, name, tasks) for name, plan in plans.items()):
+            return ""                      # also when it is about none
         # Why the exact words would not count either. Whether the plan was shown before is for them to find out.
         why = {plan.name: refusal(Command(kind, name), m, plan, approver=self.config.approver.id, now=self.clock(),
                                   shown=m.created, hours=self.config.limits.plan_hours)
-               for name, plan in plans.items() if plan and self._task(m, plan.task)}
-        if why and len(names) > 1 and all(said.groups()):  # "approve 1a, reject 2a"
+               for name, plan in plans.items()}
+        if len(names) > 1 and all(said.groups()):          # "approve 1a, reject 2a"
             return f"{_NO_COMMAND} Send one message for each plan."
         words, lines = [f"`{kind} {name}`" for name in why if not why[name]][:3], [*filter(None, why.values())][:3]
         if words:
