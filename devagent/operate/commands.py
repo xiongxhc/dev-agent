@@ -150,7 +150,7 @@ class Commands:
         if stopped:
             if not self.halted(None):      # otherwise a `stop` was written after it
                 self._say(m, "I go on. What was asked in the meantime has to be asked again.")
-        elif self.turns.calls.missing(None):
+        elif self.turns.calls.today():
             self.turns.allow_more(None)
             self._say(m, "I can use the model again today.")
         else:

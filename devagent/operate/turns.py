@@ -64,7 +64,7 @@ class Turns:
     def pause(self) -> str:
         """Why no call of the model is possible now, empty when nothing speaks against it. One failed batch alone
         does not: until somebody writes again, nothing would show that it was only that one."""
-        return self.calls.missing(None) or (list(self._failures.values())[-1] if len(self._failures) > 1 else "")
+        return self.calls.today() or (list(self._failures.values())[-1] if len(self._failures) > 1 else "")
 
     def allow_more(self, task: int | None) -> None:
         """Gives the day or a task its full number of calls again."""

@@ -17,6 +17,7 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
+from devagent.operate.calls import CHECK
 from devagent.operate.config import Config, Extensions, Limits, Person, Repository
 from devagent.operate.feishu import FORMATTING_LOST, FeishuError
 from devagent.operate.operations import Failed, WaitForAnswer, Waiting
@@ -1088,6 +1089,20 @@ def test_an_answer_at_the_limit_of_the_day_waits_for_new_calls_and_not_for_a_per
         assert world.say("resume", **to_bot(sender=SAM.id)) == ["I can use the model again today."]
     [plan] = pass_by(world, 3 if by == "resume" else 65, meant(), propose())
     assert plan.startswith("Plan 1a") and world.store.get("unfinished") == {}
+    world.store.close()
+
+
+def test_resume_gives_the_small_checks_again_too(tmp_path):
+    world = World(tmp_path, turns_per_day=5)
+    ask_alex(world)
+    for _ in range(15):
+        world.service.turns.calls.spend(CHECK)
+    [said] = world.say("done, 8080 is open")
+    assert "The limit of 15 small checks a day is reached. Sam can let me go on with `resume`. I look at it" in said
+    found = status(world)
+    assert found["state"] == "paused" and "15 small checks" in found["reason"]
+    assert world.say("继续", sender=SAM.id, **to_bot()) == ["I can use the model again today."]
+    assert pass_by(world, 3, meant(), propose())[0].startswith("Plan 1a") and status(world)["state"] == "running"
     world.store.close()
 
 

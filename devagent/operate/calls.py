@@ -52,6 +52,10 @@ class Calls:
                     f"{approver} can let it go on with `resume {task}`.")
         return ""
 
+    def today(self) -> str:
+        """Why no call is left today, of one kind or the other."""
+        return self.missing(None) or self.missing(CHECK)
+
     def spend(self, task: int | str | None) -> None:
         """Counts a call before it is made. Raises Paused when none is left."""
         with self._lock:

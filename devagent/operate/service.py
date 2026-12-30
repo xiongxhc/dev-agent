@@ -273,7 +273,7 @@ class Service(Commands):
             return False
         if kind == "approval":
             return self.store.plan_for_message(m.parent) is None
-        return m.sender != self.config.approver.id or not (self.halted(None) or self.turns.calls.missing(None))
+        return m.sender != self.config.approver.id or not (self.halted(None) or self.turns.calls.today())
 
     def _say(self, m: Message, text: str, what: str = "answer", keep: bool = False) -> None:
         """Answers a message, once. After its `answer` went out it counts as finished, also after a restart. `keep`
