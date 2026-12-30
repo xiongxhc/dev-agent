@@ -261,30 +261,48 @@ def test_waits_names_the_open_waits_of_a_chat_by_person(store, clock):
 
 def test_only_the_first_answer_to_a_wait_counts(store):
     store.add_wait(1, "ou_sam", "oc_group", "the backend address", 2000.0)
-    assert store.wait(1) == Wait(1, "ou_sam", "oc_group", "the backend address", 2000.0)
-    assert store.answer_wait(1, "om_5") is True
-    assert store.answer_wait(1, "om_6") is False
-    assert store.wait(1) == Wait(1, "ou_sam", "oc_group", "the backend address", 2000.0, "om_5")
+    assert store.wait(1, "ou_sam") == Wait(1, "ou_sam", "oc_group", "the backend address", 2000.0, 1000.0)
+    assert store.answer_wait(1, "ou_sam", "om_5") is True
+    assert store.answer_wait(1, "ou_sam", "om_6") is False
+    assert store.wait(1, "ou_sam") == Wait(1, "ou_sam", "oc_group", "the backend address", 2000.0, 1000.0, "om_5")
     assert store.waits("oc_group") == {}
 
 
 def test_without_a_wait_there_is_nothing_to_answer(store):
-    assert store.wait(1) is None
-    assert store.answer_wait(1, "om_5") is False
-    assert store.answer_wait(10 ** 20, "om_5") is False             # a number from the model
+    assert store.wait(1, "ou_sam") is None and store.questions(1) == []
+    assert store.answer_wait(1, "ou_sam", "om_5") is False
+    assert store.answer_wait(10 ** 20, "ou_sam", "om_5") is False   # a number from the model
 
 
-def test_a_new_wait_replaces_the_one_before(store):
+def test_a_new_wait_replaces_the_one_before_for_the_same_person(store):
     store.add_wait(1, "ou_sam", "oc_group", "the backend address", 2000.0)
-    store.answer_wait(1, "om_5")
+    store.answer_wait(1, "ou_sam", "om_5")
+    store.add_wait(1, "ou_sam", "oc_group", "a decision", 3000.0)
+    assert store.questions(1) == [Wait(1, "ou_sam", "oc_group", "a decision", 3000.0, 1000.0)]
+    assert store.waits("oc_group") == {"ou_sam": (1,)}
+
+
+def test_a_task_can_wait_for_several_people(store, clock):
+    store.add_wait(1, "ou_sam", "oc_group", "the backend address", 2000.0)
     store.add_wait(1, "ou_alex", "oc_group", "a decision", 3000.0)
-    assert store.wait(1) == Wait(1, "ou_alex", "oc_group", "a decision", 3000.0)
-    assert store.waits("oc_group") == {"ou_alex": (1,)}
+    assert [wait.what for wait in store.questions(1)] == ["the backend address", "a decision"]
+    assert store.waits("oc_group") == {"ou_sam": (1,), "ou_alex": (1,)}
+    store.answer_wait(1, "ou_alex", "om_5")
+    assert [wait.person for wait in store.questions(1)] == ["ou_sam"] and store.wait(1, "ou_alex").answered_by == "om_5"
+    clock.now = 2000.1
+    assert store.questions(1) == [] and store.wait(1, "ou_sam").answered_by is None         # over, not answered
 
 
-def test_a_wait_counts_for_what_was_written_before_its_end(store):
-    add(store)
-    store.add_wait(1, "ou_sam", "oc_group", "Which port?", 900.0)              # over, it is 1000 now
+def test_a_wait_counts_for_what_was_written_a_minute_before_it_at_most(store):
+    """The clock of the chat can be behind this one, and a question is there before its post has come back."""
+    store.add_wait(1, "ou_sam", "oc_group", "Which port?", 2000.0)             # it is 1000 now
+    assert store.waits("oc_group", 940.0) == {"ou_sam": (1,)} and store.waits("oc_group", 939.9) == {}
+
+
+def test_a_wait_counts_for_what_was_written_before_its_end(store, clock):
+    clock.now = 800.0
+    store.add_wait(1, "ou_sam", "oc_group", "Which port?", 900.0)
+    clock.now = 1000.0
     assert store.waits("oc_group") == {}
     assert store.waits("oc_group", 900.0) == {"ou_sam": (1,)}
     assert store.waits("oc_group", 900.1) == {}

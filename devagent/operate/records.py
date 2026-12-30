@@ -49,6 +49,7 @@ class Wait:
     chat_id: str
     what: str
     until: float
+    asked: float                           # when, in seconds since 1970
     answered_by: str | None = None         # ID of the message that answered it
 
 

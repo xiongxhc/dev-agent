@@ -41,8 +41,8 @@ CREATE TABLE IF NOT EXISTS history (
     change TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS waits (
-    task INTEGER PRIMARY KEY, person TEXT NOT NULL, chat_id TEXT NOT NULL, what TEXT NOT NULL,
-    until REAL NOT NULL, answered_by TEXT
+    task INTEGER NOT NULL, person TEXT NOT NULL, chat_id TEXT NOT NULL, what TEXT NOT NULL,
+    until REAL NOT NULL, asked REAL NOT NULL, answered_by TEXT, PRIMARY KEY (task, person)
 );
 CREATE TABLE IF NOT EXISTS plans (
     name TEXT PRIMARY KEY, task INTEGER NOT NULL, asked_by TEXT NOT NULL, operations TEXT NOT NULL,
@@ -251,30 +251,40 @@ class Store:
     # waits
 
     def add_wait(self, task: int, person: str, chat_id: str, what: str, until: float) -> None:
-        self._run("INSERT OR REPLACE INTO waits (task, person, chat_id, what, until) "
-                  "VALUES (?, ?, ?, ?, ?)", task, person, chat_id, what, until)
+        """A task has one question for each person, a new one takes the place of the last."""
+        self._run("INSERT OR REPLACE INTO waits (task, person, chat_id, what, until, asked) "
+                  "VALUES (?, ?, ?, ?, ?, ?)", task, person, chat_id, what, until, self._clock())
 
-    def wait(self, task: int) -> Wait | None:
-        """The task's last wait, also when it is answered or expired."""
-        return self._one(_wait, "SELECT * FROM waits WHERE task = ?", task)
+    def wait(self, task: int, person: str) -> Wait | None:
+        """The task's last question to this person, also when it is answered or expired."""
+        return self._one(_wait, "SELECT * FROM waits WHERE task = ? AND person = ?", task, person)
+
+    def questions(self, task: int) -> list[Wait]:
+        """The task's open questions, the oldest first."""
+        return [_wait(row) for row in self._rows(
+            "SELECT * FROM waits WHERE task = ? AND answered_by IS NULL AND until >= ? ORDER BY rowid",
+            task, self._clock())]
 
     def waits(self, chat_id: str, at: float | None = None) -> dict[str, tuple[int, ...]]:
         """Person -> the tasks that wait for them in this chat, now or `at` the time of a message that is read later.
-        A closed task waits for nobody."""
+        A question that was asked after it does not count, but the clocks can be a minute apart, and a question is
+        there before its post comes back. A closed task waits for nobody."""
+        at = self._clock() if at is None else at
         found: dict[str, tuple[int, ...]] = {}
         for row in self._rows(
                 "SELECT person, task FROM waits WHERE chat_id = ? AND answered_by IS NULL "
-                "AND until >= ? AND task NOT IN (SELECT number FROM tasks WHERE state IN (?, ?)) "
-                "ORDER BY task", chat_id, self._clock() if at is None else at, *_CLOSED):
+                "AND until >= ? AND asked - 60 <= ? "
+                "AND task NOT IN (SELECT number FROM tasks WHERE state IN (?, ?)) ORDER BY task",
+                chat_id, at, at, *_CLOSED):
             found[row["person"]] = found.get(row["person"], ()) + (row["task"],)
         return found
 
-    def answer_wait(self, task: int, message_id: str) -> bool:
+    def answer_wait(self, task: int, person: str, message_id: str) -> bool:
         """True for the first answer only. If it came in time is for the caller to know: `waits`
         leaves out what has expired."""
         try:
-            return self._run("UPDATE waits SET answered_by = ? WHERE task = ? "
-                             "AND answered_by IS NULL", message_id, task).rowcount == 1
+            return self._run("UPDATE waits SET answered_by = ? WHERE task = ? AND person = ? "
+                             "AND answered_by IS NULL", message_id, task, person).rowcount == 1
         except OverflowError:           # a number from the model, larger than any task can have
             return False
 
