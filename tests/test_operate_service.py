@@ -384,7 +384,18 @@ def test_a_yes_to_a_plan_that_is_not_open_any_more_gets_the_answer_of_the_exact_
     assert exact[0].startswith("Plan 1a ") and state in exact[0]
     for text in ("approved", "ok", "同意，谢谢", "yes, approve 1a please"):
         assert world.say(text, sender=SAM.id, parent=old) == exact
+    for fields in ({}, to_bot()):                           # silence would look like an approval
+        assert world.say("approved 1a", sender=SAM.id, **fields) == exact == world.say("approve 1a", sender=SAM.id)
     assert world.say("approved 2a", sender=SAM.id, parent=old) == ["Your message quotes plan 1a but names 2a."]
+
+
+def test_each_plan_that_an_approval_names_gets_its_answer_also_when_only_some_are_open(world):
+    open_plans(world, "8080", "8081", "8082")
+    done, rejected = (world.say(f"approve {world.store.change_plan(name, state=state).name}", sender=SAM.id)[0]
+                      for name, state in (("1a", "done"), ("2a", "rejected")))
+    assert world.say("approve 1a and 2a", sender=SAM.id) == [f"{done} {rejected}"]
+    assert world.say("approve 2a, 3a", sender=SAM.id) == [APPROVES.replace("1a", "3a") + f" {rejected}"]
+    assert world.say("approve 1a, reject 2a", sender=SAM.id) == [ONE_BY_ONE]
 
 
 @pytest.mark.parametrize("text", ["approved", "I approve", "同意，谢谢"])
@@ -425,6 +436,8 @@ def test_a_private_plan_is_not_named_to_a_group_that_nearly_approves_it(world):
     for text in ("approved", "approve plan 1a"):
         assert world.say(text, reply("Which plan?"), sender=SAM.id, **to_bot()) == ["Which plan?"]
     assert world.say("approve plan 1a", sender=SAM.id, chat=PRIVATE) == [APPROVES]
+    world.store.change_plan("1a", state="done")
+    assert world.say("approved 1a", reply("Which plan?"), sender=SAM.id, **to_bot()) == ["Which plan?"]
 
 
 def test_an_edited_stop_counts(world):
@@ -2328,7 +2341,7 @@ def test_what_somebody_waits_for_is_said_when_the_chat_works_again(world):
     world.chat.down = True
     assert world.say("approve 1a", reply("Port 8080 is open."), sender=SAM.id) == [] and world.port.log == ["open 8080"]
     assert world.say("which port?", lambda: raising(ValueError()), sender=KIM, **to_bot()) == []
-    assert world.say("`approve 1a`", sender=SAM.id) == []
+    assert world.say("`stop 1`", sender=SAM.id) == []
     world.chat.down = False
     said = polled(world)
     assert any("1a" in text for text in said) and any("went wrong" in text for text in said)
