@@ -522,7 +522,7 @@ def test_resume_can_be_the_awaited_answer(world, sender, stopped, is_answer):
     kind = world.store._rows("SELECT kind FROM messages WHERE id = ?", f"om_{world.count}")[0][0]
     assert kind == ("ask" if is_answer else "resume")
     assert world.service.halted(None) is (stopped and is_answer)
-    assert (world.store.wait(1).answered_by is not None) is (is_answer and not stopped)
+    assert (world.store.wait(1, sender).answered_by is not None) is (is_answer and not stopped)
 
 
 # stop for one task
@@ -668,7 +668,7 @@ def test_an_approval_can_be_the_awaited_answer(world):
     add_task(world)
     wait_for(world, 1)
     assert world.say("同意", meant(), reply("Then I go on."), sender=SAM.id, **to_bot()) == ["Then I go on."]
-    assert world.store.wait(1).answered_by == f"om_{world.count}"
+    assert world.store.wait(1, SAM.id).answered_by == f"om_{world.count}"
 
 
 def test_the_task_list_holds_no_private_task_in_a_group(world):
@@ -881,9 +881,27 @@ def test_an_awaited_answer_that_was_noted_is_not_lost(world, by_plan):
             [{"name": "open_port", "args": {"port": "8080", "what": question}}]))
     wait_for(world, 1, ALEX, question)
     world.say("yes", wait=False)
-    assert world.store.answer_wait(1, f"om_{world.count}")   # and the process ends right after it
+    assert world.store.answer_wait(1, ALEX, f"om_{world.count}")   # and the process ends right after it
     said = restarted(world, *[] if by_plan else [meant("not_for_me"), reply("Then I go on.")])
     assert said == ([] if by_plan else ["Then I go on."])
+
+
+def question(person, text):
+    return {"action": "wait", "text": text, "person": person, "updates": []}
+
+
+def test_a_second_question_of_a_task_leaves_the_first_one_open(world):
+    """Kim wants something that Alex has to prepare, and says a little more a minute later."""
+    world.registry["open_port"] = Port()
+    world.say("connect port 8080 for me", question(ALEX, "Can you open port 8080?"), **to_bot(sender=KIM))
+    world.say("use the test host please", meant("other", None), question(KIM, "Which one, a or b?"), sender=KIM)
+    assert world.store.task(1).next == "Alex: Can you open port 8080?; Kim: Which one, a or b?"
+    world.say("host a", meant(), reply("I go on when Alex has opened the port."), sender=KIM)
+    assert (world.store.task(1).state, world.store.task(1).next) == ("waiting", "Alex: Can you open port 8080?")
+    assert "Questions of this task that are still open: Alex: Can you open port 8080?" in world.model.prompts[-1]
+    world.now += 1800
+    [plan] = world.say("done, 8080 is open", meant(), propose())
+    assert plan.startswith("Plan 1a") and "still open" not in world.model.prompts[-1]
 
 
 # work that failed
@@ -914,7 +932,7 @@ def ask_alex(world):
 def test_a_call_that_fails_after_the_awaited_answer_is_not_the_end_of_the_work(world):
     ask_alex(world)
     assert world.say("done, 8080 is open", meant(), BROKEN) == [LATER]
-    assert pass_by(world, 4) == [] and world.store.wait(1).answered_by == "om_2"
+    assert pass_by(world, 4) == [] and world.store.wait(1, ALEX).answered_by == "om_2"
     assert world.store.task(1).next == "paused: The model did not finish this turn."
     [plan] = pass_by(world, 4, meant(), propose())
     assert plan.startswith("Plan 1a") and world.chat.posts[-1].mention == [SAM.id]
@@ -1528,9 +1546,9 @@ def test_a_message_from_before_the_question_is_not_its_answer(world):
     for message, answers in ((early, []), (early_to_bot, [reply("Yes to what?")])):
         world.service.handle(message)
         assert polled(world, *answers) == [answer["text"] for answer in answers]
-        assert world.store.wait(1).answered_by is None
+        assert world.store.wait(1, ALEX).answered_by is None
     assert world.say("yes", meant(), reply("Then I go on.")) == ["Then I go on."]
-    assert world.store.wait(1).answered_by == f"om_{world.count}"
+    assert world.store.wait(1, ALEX).answered_by == f"om_{world.count}"
 
 
 def test_nobody_else_can_hold_up_the_stop_of_the_approver(world):
@@ -2143,7 +2161,7 @@ def test_an_approval_as_a_reply_to_the_plan_is_no_answer_to_another_question(wor
     add_task(world)
     wait_for(world, 2)
     world.say("同意", reply(), sender=SAM.id, parent=world.store.plan("1a").message_id)
-    assert world.port.log == ["open 8080"] and world.store.wait(2).answered_by is None
+    assert world.port.log == ["open 8080"] and world.store.wait(2, SAM.id).answered_by is None
 
 
 def test_a_resume_that_cannot_be_saved_lets_nothing_go_on(world, monkeypatch):
@@ -2239,7 +2257,7 @@ def test_a_question_that_goes_out_after_an_hour_still_waits_for_its_answer(world
     assert asked_in_vain(world, hours=1) == "answer"
     question, answer = (post.text for post in world.chat.posts)
     assert question.endswith("\n\nWhich port?") and answer == "Port 80, thanks."
-    assert world.store.wait(1).answered_by == f"om_{world.count}"
+    assert world.store.wait(1, KIM).answered_by == f"om_{world.count}"
 
 
 @pytest.mark.parametrize("lane", ["turn", "plan"])

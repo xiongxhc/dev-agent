@@ -263,7 +263,7 @@ class WaitForAnswer:
             raise Rejected("the task has no chat in which somebody could answer")
 
     def before(self, plan: Plan, args: dict) -> dict:
-        wait = self.store.wait(plan.task)
+        wait = self.store.wait(plan.task, args["person"])
         return {"until": wait and wait.until}
 
     def run(self, plan: Plan, args: dict) -> None:
@@ -272,7 +272,7 @@ class WaitForAnswer:
     def verify(self, plan: Plan, args: dict, before: dict) -> str:
         if not self._is_ours(plan, args, before):
             raise Failed("the question is gone or another question took its place")
-        if self.store.wait(plan.task).answered_by is None:
+        if self.store.wait(plan.task, args["person"]).answered_by is None:
             raise Waiting(f"waiting for {args['person']}: {args['what']}")
         return "answered"
 
@@ -289,11 +289,10 @@ class WaitForAnswer:
         return self.store.task(plan.task).chat_id or (session.chat_id if session else "")
 
     def _is_ours(self, plan: Plan, args: dict, before: dict) -> bool:
-        """A task has one wait. The model can ask something else in the meantime, and an earlier
-        plan can have asked the same."""
-        wait = self.store.wait(plan.task)
-        return (wait is not None and wait.until != before["until"]
-                and (wait.person, wait.what) == (args["person"], args["what"]))
+        """A task has one question for each person. The model can ask something else in the meantime, and an
+        earlier plan can have asked the same."""
+        wait = self.store.wait(plan.task, args["person"])
+        return wait is not None and wait.until != before["until"] and wait.what == args["what"]
 
 
 class MessageGroup:

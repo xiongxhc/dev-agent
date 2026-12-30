@@ -156,15 +156,15 @@ class Turns:
     def look_after(self) -> None:
         """Every 30 seconds after `Outbox.again`, on the lane `turn`: nobody can answer a question that was given up."""
         asked = self.store.get("asked", {})
-        for number, (key, question) in list(asked.items()):
+        for key, (task, person, question) in list(asked.items()):
             if self.outbox.kept(key):
                 continue
-            wait = self.store.wait(int(number))
-            if not self.store.sent(key) and wait and wait.what == question and wait.answered_by is None:
-                self.store.add_wait(wait.task, wait.person, wait.chat_id, question, 0)
-                if self.store.task(wait.task).state not in CLOSED:
-                    self.entries.move(wait.task, "planned", f"The question could not be posted: {question}")
-            del asked[number]
+            wait = self.store.wait(task, person)
+            if not self.store.sent(key) and wait.what == question and wait.answered_by is None:
+                self.store.add_wait(task, person, wait.chat_id, question, 0)
+                if self.store.task(task).state not in CLOSED:
+                    self._waits_or(task, "planned", f"The question could not be posted: {question}")
+            del asked[key]
             self.store.set("asked", asked)
 
     def _told(self, work: Work, plan: Plan, outcome: Outcome) -> str:
@@ -207,7 +207,7 @@ class Turns:
         if kind == "ask" and not tasks:
             return "other", None
         sender, chat_id = batch.sender, batch.chat_id
-        waiting = [f"Task {task}, asked {self.outbox.name(sender, chat_id)}: {self.store.wait(task).what}"
+        waiting = [f"Task {task}, asked {self.outbox.name(sender, chat_id)}: {self.store.wait(task, sender).what}"
                    for task in self._waiting(batch)]
         only = tasks[0] if len(tasks) == 1 else None
         try:
@@ -230,15 +230,28 @@ class Turns:
 
     def _continues(self, batch: Batch, task: int | None) -> bool:
         """Notes the awaited answer. True when a plan asked for it and goes on, so nothing is left to say."""
-        if task not in self._waiting(batch) or not self.store.answer_wait(task, batch.messages[-1].id):
+        if (task not in self._waiting(batch)
+                or not self.store.answer_wait(task, batch.sender, batch.messages[-1].id)):
             return False                   # answered by an earlier message
-        question = self.store.wait(task).what
+        question = self.store.wait(task, batch.sender).what
         for plan in self.store.plans("waiting"):
             if plan.task == task and any(item["args"].get("what") == question for item in plan.operations):
                 self.run_plan(plan.name)
                 return True
-        self.store.change_task(task, by=batch.sender, state="working", next="")
+        self._waits_or(task, "working", "")
         return False
+
+    def _waits_or(self, number: int, state: str, next: str) -> None:
+        """Puts on the list for whom a task still waits, or this state when no question is open. While it has a plan,
+        that says how it stands."""
+        if waits := self._questions(number):
+            state, next = "waiting", "; ".join(text[:202 // len(waits) - 2] for text in waits)
+        if not self.entries.open_plan(number):
+            self.entries.move(number, state, next)
+
+    def _questions(self, number: int) -> list[str]:
+        """Who was asked what for this task and has not answered yet."""
+        return [f"{self.outbox.name(wait.person, wait.chat_id)}: {wait.what}" for wait in self.store.questions(number)]
 
     # sessions
 
@@ -302,7 +315,9 @@ class Turns:
         session, note = work.session, f"note:{work.session.id}"
         messages = [] if work.read and session.codex else self.context.messages(work)
         plan = self.context.plan_state(session.task) if messages and session.codex else None
-        told = "\n\n".join(filter(None, (self.store.get(note), result, plan and f"Plan {plan}"))) or None
+        waits = self._questions(session.task) if messages and session.task else []
+        asked = f"Questions of this task that are still open: {'; '.join(waits)}" if waits else None
+        told = "\n\n".join(filter(None, (self.store.get(note), result, plan and f"Plan {plan}", asked))) or None
         if session.codex:
             prompt = next_prompt(now=self.clock(), messages=messages, result=told)
         else:
@@ -435,9 +450,9 @@ class Turns:
         except Rejected:
             self.store.add_wait(task.number, person, work.chat_id, question, 0)      # over since long ago
             raise
-        self.entries.move(task.number, "waiting", f"{people[person]}: {question}")
+        self._waits_or(task.number, "waiting", "")
         if self.outbox.kept(work.key):     # it can still be given up
-            self.store.set("asked", self.store.get("asked", {}) | {str(task.number): [work.key, question]})
+            self.store.set("asked", self.store.get("asked", {}) | {work.key: [task.number, person, question]})
 
     def _finish(self, work: Work, action: dict) -> None:
         if work.session.task and self.store.task(work.session.task).state in CLOSED:

@@ -350,25 +350,25 @@ def test_a_message_that_is_not_meant_for_the_bot_gives_no_message_and_no_sign(be
     assert (check.folder, check.session, check.schema) == (0, None, MEANT_SCHEMA)
     assert "Kim, lunch?" in check.prompt
     assert bench.model.dropped == [(0, "codex1")]           # nothing of it stays with the worker
-    assert bench.store.wait(1).answered_by is None
+    assert bench.store.wait(1, ALEX).answered_by is None
 
 
 def test_the_awaited_answer_continues_the_plan_without_a_full_turn(bench):
     waiting_task(bench, plan="waiting")
     assert bench.ask("10.0.0.5", meant("answer", 1), kind="answer", tasks=(1,)) == []
-    assert bench.ran == ["1a"] and bench.store.wait(1).answered_by == "om_1"
+    assert bench.ran == ["1a"] and bench.store.wait(1, ALEX).answered_by == "om_1"
     assert "Which address has the backend?" in bench.model.turns[0].prompt and len(bench.model.turns) == 1
 
 
 def test_an_answer_counts_by_the_time_when_it_was_written(bench, clock):
     waiting_task(bench, plan="waiting")
-    end = bench.store.wait(1).until
+    end = bench.store.wait(1, ALEX).until
     clock.now = end - 3600
     message = bench.hear("10.0.0.5")
     clock.now = end + 3600                                       # the bot was away
     bench.model.answers = [meant("answer", 1)]
     bench.turns.batch(Batch(ALEX, TEAM, Decision("answer", "test", (1,)), [message]))
-    assert bench.ran == ["1a"] and bench.store.wait(1).answered_by == message.id
+    assert bench.ran == ["1a"] and bench.store.wait(1, ALEX).answered_by == message.id
 
 
 def test_an_answer_goes_to_the_plan_that_waits_also_below_a_newer_one(bench):
@@ -388,14 +388,14 @@ def test_an_answer_to_a_task_without_a_plan_is_a_turn_in_its_session(bench):
     waiting_task(bench)
     assert bench.ask("10.0.0.5", meant("answer", 1), reply("Thanks."), kind="answer", tasks=(1,)) == ["Thanks."]
     assert bench.model.turns[-1].folder == 1 and bench.ran == []
-    assert (bench.store.task(1).state, bench.store.wait(1).answered_by) == ("planned", "om_1")
+    assert (bench.store.task(1).state, bench.store.wait(1, ALEX).answered_by) == ("planned", "om_1")
 
 
 def test_an_answer_that_changes_the_wish_is_a_turn_and_does_not_count_as_the_answer(bench):
     waiting_task(bench, plan="waiting")
     assert bench.ask("make it 8081 instead", meant("other"), reply("Fine."), kind="answer", tasks=(1,)) == ["Fine."]
     assert bench.model.turns[-1].folder == 1 and "1a is waiting" in bench.model.turns[-1].prompt
-    assert bench.ran == [] and bench.store.wait(1).answered_by is None
+    assert bench.ran == [] and bench.store.wait(1, ALEX).answered_by is None
 
 
 def test_not_yet_is_no_answer_and_leaves_the_plan_waiting(bench):
@@ -428,14 +428,14 @@ def test_the_number_of_a_task_counts_only_for_one_that_waits_for_the_sender(benc
     answers = [meant("answer", number)] + ([] if answered else [reply()])
     bench.ask("10.0.0.5", *answers, kind="answer", tasks=(1, 2))
     assert bench.ran == answered
-    assert bench.store.wait(3).answered_by is None and bench.model.turns[-1].folder != 3
+    assert bench.store.wait(3, KIM).answered_by is None and bench.model.turns[-1].folder != 3
 
 
-def test_an_answer_does_not_count_for_a_question_that_went_to_somebody_else_since(bench):
+def test_an_answer_does_not_count_for_a_question_that_is_over_since(bench):
     waiting_task(bench, plan="waiting")
-    bench.store.add_wait(1, KIM, TEAM, "Which address has the backend?", bench.clock.now + 60)
-    bench.ask("10.0.0.5", meant("answer", 1), reply("Kim was asked."), kind="answer", tasks=(1,))
-    assert bench.ran == [] and bench.store.wait(1).answered_by is None
+    bench.store.add_wait(1, ALEX, TEAM, "Which address has the backend?", 0)
+    bench.ask("10.0.0.5", meant("answer", 1), reply("That is settled."), kind="answer", tasks=(1,))
+    assert bench.ran == [] and bench.store.wait(1, ALEX).answered_by is None
 
 
 def test_a_second_answer_does_not_continue_the_plan_again(bench):
@@ -677,7 +677,7 @@ def propose(*names, title="Restart the web service", **more):
 def test_wait_asks_one_person_and_the_task_waits_for_the_answer(bench, clock):
     assert bench.ask("publish port 8080\nfor the new page", wait()) == ["Which address has the backend?"]
     assert (bench.chat.posts[-1].mention, bench.chat.posts[-1].reply_to) == ([KIM], "om_1")
-    task, waiting = bench.store.task(1), bench.store.wait(1)
+    task, waiting = bench.store.task(1), bench.store.wait(1, KIM)
     assert (task.what, task.who, task.state) == ("publish port 8080", "Helper", "waiting")
     assert (task.next, task.asked_by, task.message_id) == ("Kim: Which address has the backend?", ALEX, "om_1")
     assert (waiting.person, waiting.chat_id, waiting.what) == (KIM, TEAM, "Which address has the backend?")
@@ -718,10 +718,10 @@ def test_finish_closes_the_task_with_the_result(bench):
 @pytest.mark.parametrize("state", ["proposed", "approved", "running", "waiting"])
 def test_wait_and_finish_are_refused_while_a_plan_is_open(bench, answer, state):
     waiting_task(bench, plan=state)
-    before = bench.store.wait(1)
+    before = bench.store.wait(1, ALEX)
     bench.ask("go on", meant("other"), answer, reply("Plan 1a is open."), tasks=(1,))
     assert f"open plan 1a, it is {state}" in bench.model.turns[-1].prompt
-    assert bench.store.wait(1) == before and bench.store.task(1).state == "waiting"
+    assert bench.store.wait(1, ALEX) == before and bench.store.task(1).state == "waiting"
 
 
 def test_a_closed_task_takes_no_new_work(bench):
@@ -1280,7 +1280,7 @@ def test_a_changed_wish_leads_to_the_next_letter(bench):
     [text] = bench.ask("make it 8081 instead", meant("other"), propose(title="Publish port 8081"),
                        kind="answer", tasks=(1,))
     assert text.startswith("Plan 1b, asked by Alex") and bench.model.turns[-1].folder == 1
-    assert bench.ran == [] and bench.store.wait(1).answered_by is None
+    assert bench.ran == [] and bench.store.wait(1, ALEX).answered_by is None
     assert bench.store.plan("1b").state == "proposed"
 
 
@@ -1355,7 +1355,7 @@ def test_the_list_says_why_a_task_is_paused_until_it_goes_on(bench):
 def test_a_call_that_fails_changes_nothing_that_the_list_says_of_other_work(bench, fields, plan, over):
     waiting_task(bench, plan=plan)
     bench.store.change_task(1, by=BOT.id, **{"state": "planned"} | fields)
-    bench.store.answer_wait(1, "om_0")
+    bench.store.answer_wait(1, ALEX, "om_0")
     before, bench.over = on_the_list(bench), over
     bench.store.mark_sent("a line", "om_line", 1)
     bench.ask("how is it going?", BROKEN, parent="om_line")
@@ -1503,7 +1503,7 @@ def test_an_answer_that_cannot_be_checked_is_looked_at_again_and_one_message_say
     assert text.endswith("I look at it again as soon as I can.") and bench.chat.posts[-1].mention == [ALEX]
     assert "`meaning`" not in bench.chat.posts[-1].text and 0 not in bench.model.folders
     assert failure != {"meaning": "maybe"} or bench.model.dropped == [(0, "codex1"), (0, "codex2")]
-    assert bench.ran == [] and bench.store.wait(1).answered_by is None
+    assert bench.ran == [] and bench.store.wait(1, ALEX).answered_by is None
 
 
 def test_small_talk_of_somebody_who_is_waited_for_takes_the_bot_from_nobody(bench):
@@ -1580,14 +1580,14 @@ def test_the_task_waits_before_the_question_is_posted(bench, clock):
     send, seen, asked = bench.chat.send, [], clock.now + 1                 # when the message is written
 
     def slow(*args, **more):
-        seen.append(bench.store.wait(1))
+        seen.append(bench.store.wait(1, KIM))
         clock.now += 60                                                    # the person answers in this time
         return send(*args, **more)
 
     bench.chat.send = slow
     bench.ask("publish it", wait())
     assert (seen[0].person, seen[0].until) == (KIM, asked + 7 * 86400)
-    assert bench.store.wait(1) == seen[0] and bench.store.waits(TEAM) == {KIM: (1,)}
+    assert bench.store.wait(1, KIM) == seen[0] and bench.store.waits(TEAM) == {KIM: (1,)}
 
 
 @pytest.mark.parametrize("text, code", [
@@ -1641,6 +1641,17 @@ def test_a_question_that_is_given_up_waits_for_nobody(bench, clock):
     bench.store.change_task(1, by=ALEX, state="working")
     bench.turns.look_after()
     assert bench.store.task(1).state == "working"                          # said once
+
+
+def test_a_question_that_is_given_up_leaves_the_other_ones_of_its_task(bench, clock):
+    bench.ask("publish it", wait(KIM, "Which port?"))
+    down(bench)
+    bench.ask("and ask Alex for the host", wait(ALEX, "Which host?"))
+    assert bench.store.task(1).next == "Kim: Which port?; Alex: Which host?"
+    clock.now += 25 * 3600
+    bench.turns.outbox.again()
+    bench.turns.look_after()
+    assert (bench.store.task(1).state, bench.store.task(1).next) == ("waiting", "Kim: Which port?")
 
 
 @pytest.mark.parametrize("newer", [False, True])
@@ -1744,7 +1755,7 @@ def test_without_words_of_the_model_the_outcome_is_sent_as_it_is(bench, answer):
     posts = report(bench, *answers, state="undone", text="Undone: restart web")
     assert (posts[-1].chat, posts[-1].text, posts[-1].mention) == (TEAM, "Undone: restart web", [ALEX])
     assert bench.store.sent("1a:report") == posts[-1].id
-    assert bench.store.newest_plan(1).name == "1a" and bench.store.wait(1) is None and bench.looked == []
+    assert bench.store.newest_plan(1).name == "1a" and bench.store.wait(1, ALEX) is None and bench.looked == []
 
 
 def test_a_report_is_written_in_a_folder_without_the_changes_of_the_plan(bench):

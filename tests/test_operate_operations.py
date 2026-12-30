@@ -567,12 +567,12 @@ def test_a_plan_waits_for_the_named_person_and_goes_on_with_the_answer(store, lo
                               by_approver=False)
     waiting = Outcome("waiting", "waiting for ou_sam: Which port is free?")
     assert carry_out(plan, known, store, clock=clock) == waiting
-    assert store.wait(plan.task) == Wait(plan.task, "ou_sam", "oc_group", "Which port is free?",
-                                         1000.0 + 7 * 86400)
+    assert store.wait(plan.task, "ou_sam") == Wait(plan.task, "ou_sam", "oc_group", "Which port is free?",
+                                                   1000.0 + 7 * 86400, 1000.0)
     assert store.waits("oc_group") == {"ou_sam": (plan.task,)}
     clock.now += 6 * 86400
     assert carry_out(plan, known, store, clock=clock) == waiting and "run web" not in log
-    store.answer_wait(plan.task, "om_2")
+    store.answer_wait(plan.task, "ou_sam", "om_2")
     assert carry_out(plan, known, store, clock=clock) == Outcome(
         "done", "Wait for ou_sam: Which port is free?: answered\nChange web: web answers")
 
@@ -583,13 +583,13 @@ def test_a_task_without_a_chat_waits_in_the_chat_of_its_session(store, clock):
     store.add_session("oc_other")                            # one that works on something else
     with pytest.raises(Rejected, match="no chat"):
         check_plan(plan, known)
-    assert carry_out(plan, known, store, clock=clock).state == "undone" and store.wait(plan.task) is None
+    assert carry_out(plan, known, store, clock=clock).state == "undone" and store.wait(plan.task, "ou_sam") is None
     plan = store.add_plan(plan.task, asked_by="ou_alex", files={}, base="b" * 40, operations=[ASK])
     store.add_session("oc_web", plan.task)
     check_plan(plan, known)
     assert carry_out(plan, known, store, clock=clock).state == "waiting"
     assert store.waits("oc_web") == {"ou_sam": (plan.task,)}
-    store.answer_wait(plan.task, "om_2")
+    store.answer_wait(plan.task, "ou_sam", "om_2")
     assert carry_out(plan, known, store, clock=clock).state == "done"
 
 
@@ -609,24 +609,25 @@ def test_stop_also_ends_the_wait(store, clock):
     assert store.waits("oc_group") == {}
 
 
-@pytest.mark.parametrize("person, what", [("ou_alex", ASK["args"]["what"]), ("ou_sam", "Something else?")],
-                         ids=["another person", "another question"])
-def test_the_answer_to_another_question_does_not_count(store, clock, person, what):
+@pytest.mark.parametrize("person, what, state", [
+    ("ou_alex", ASK["args"]["what"], "waiting"), ("ou_sam", "Something else?", "undone")],
+    ids=["another person", "another question"])
+def test_the_answer_to_another_question_does_not_count(store, clock, person, what, state):
     plan = make_plan(store, ASK)
     known = registry(WaitForAnswer(store, 7, clock=clock))
     carry_out(plan, known, store, clock=clock)
     store.add_wait(plan.task, person, "oc_group", what, 9999.0)
-    store.answer_wait(plan.task, "om_2")
-    state, text = carry_out(plan, known, store, clock=clock)
-    assert state == "undone" and "another question" in text
-    assert store.wait(plan.task) == Wait(plan.task, person, "oc_group", what, 9999.0, "om_2")   # not ours to end
+    store.answer_wait(plan.task, person, "om_2")
+    found, text = carry_out(plan, known, store, clock=clock)
+    assert found == state and ("another question" in text) == (state == "undone")
+    assert store.wait(plan.task, person) == Wait(plan.task, person, "oc_group", what, 9999.0, 1000.0, "om_2")
 
 
 def test_an_old_answer_does_not_count_for_the_same_question_asked_again(store, log, clock):
     task = make_plan(store, ASK).task
     waits = WaitForAnswer(store, 7, clock=clock)
     carry_out(store.newest_plan(task), registry(waits), store, clock=clock)
-    store.answer_wait(task, "om_2")
+    store.answer_wait(task, "ou_sam", "om_2")
     again = store.add_plan(task, asked_by="ou_alex", files={}, base="b" * 40,
                            operations=[ASK, {"name": "web", "args": {}}])
     known, run, clock.now = registry(waits, Fake("web", log)), waits.run, 2000.0
@@ -636,7 +637,7 @@ def test_an_old_answer_does_not_count_for_the_same_question_asked_again(store, l
     waits.run = run
     state, text = carry_out(again, known, store, clock=clock)
     assert state == "undone" and "the question is gone" in text and "run web" not in log
-    assert store.wait(task).answered_by == "om_2"            # the old one stays as it was
+    assert store.wait(task, "ou_sam").answered_by == "om_2"            # the old one stays as it was
 
 
 @pytest.mark.parametrize("args", [

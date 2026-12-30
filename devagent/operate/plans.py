@@ -314,7 +314,7 @@ class Plans:
         question, or one that is over."""
         for index, step in self._store.steps(plan.name).items():
             if step.state == "started" and plan.operations[index]["name"] == WaitForAnswer.name:
-                wait = self._store.wait(plan.task)
+                wait = self._store.wait(plan.task, plan.operations[index]["args"]["person"])
                 return index, wait if wait and wait.answered_by is None else None
         return -1, None
 

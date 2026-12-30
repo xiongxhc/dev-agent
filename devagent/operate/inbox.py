@@ -240,12 +240,12 @@ class Inbox:
                                                 for state in PLAN_STATES for plan in self._store.plans(state))
 
     def _answered(self, m: Message, task: int) -> bool:
-        wait = self._store.wait(task)
+        wait = self._store.wait(task, m.sender)
         return wait is not None and wait.answered_by == m.id
 
     def _a_plan_goes_on(self, m: Message, decision: Decision) -> bool:
         """Whether this was the answer that a plan had asked for. The plan goes on without the message."""
-        return any(item["args"].get("what") == self._store.wait(task).what
+        return any(item["args"].get("what") == self._store.wait(task, m.sender).what
                    for task in decision.tasks if self._answered(m, task)
                    for state in PLAN_STATES for plan in self._store.plans(state) if plan.task == task
                    for item in plan.operations)

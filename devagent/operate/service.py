@@ -248,17 +248,11 @@ class Service(Commands):
 
     def _decide(self, m: Message) -> Decision:
         view = View(bot=self.config.bot.id, approver=self.config.approver.id, enabled=m.chat_id in self.config.groups,
-                    parent_is_bot=bool(m.parent) and self.store.is_ours(m.parent), waiting=self._waiting(m),
+                    parent_is_bot=bool(m.parent) and self.store.is_ours(m.parent),
+                    waiting=self.store.waits(m.chat_id, m.created),
                     answered=self.turns.answered(m.chat_id), quiet_until=self.store.get(f"quiet:{m.chat_id}", 0.0))
         return decide(m, view, is_filter=lambda text: parse_filter(text) is not None,
                       followup_seconds=self.config.limits.follow_up_minutes * 60)
-
-    def _waiting(self, m: Message) -> dict[str, tuple[int, ...]]:
-        """Which tasks waited for whom in this chat when this message was written. A question that was asked after it
-        does not count, but the clocks can be a minute apart, and a question is there before its post comes back."""
-        lasts = self.config.limits.wait_days * 86400
-        return {person: tuple(task for task in tasks if self.store.wait(task).until - lasts - 60 <= m.created)
-                for person, tasks in self.store.waits(m.chat_id, m.created).items()}
 
     def _can_be_answer(self, m: Message, kind: str) -> bool:
         """Whether a command of somebody for whom a task waits leaves open what it is about. 同意 and 继续 are also
@@ -327,8 +321,8 @@ class Service(Commands):
 
     def _send_again(self) -> None:
         """What the chat did not take, without the questions of tasks that are over."""
-        for number, (key, _) in self.store.get("asked", {}).items():
-            if self.store.task(int(number)).state in ("dropped", "done"):
+        for key, (task, *_) in self.store.get("asked", {}).items():
+            if self.store.task(task).state in ("dropped", "done"):
                 self.outbox.forget(key)
         self.outbox.again()
 
@@ -365,7 +359,7 @@ class Service(Commands):
             again.append(self.turns.batch(batch))
         elif kind := failure(lambda: again.append(self.turns.batch(batch)), f"Message {last.id}"):
             # It may be small talk, so this is said once for each question or answer and not under every message.
-            about = [self.store.wait(task).until for task in batch.decision.tasks] or self.turns.answered(
+            about = [self.store.wait(task, batch.sender).asked for task in batch.decision.tasks] or self.turns.answered(
                 batch.chat_id).get(batch.sender)
             key = f"error:{batch.chat_id}:{batch.sender}:{about}"
             self._on("say", lambda: self.outbox.post(batch.chat_id, self._wrong(kind), key=key, reply_to=last.id,

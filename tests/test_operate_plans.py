@@ -740,7 +740,7 @@ def test_the_question_of_a_wait_is_asked_once_and_the_answer_goes_on(world):
     assert world.store.session_of_sent("om_bot1") == session
     assert task_of(world, name) == ("waiting", "waiting for Alex: the address")
     assert world.store.waits("oc_group") == {"ou_alex": (1,)}
-    world.store.answer_wait(1, "om_5")
+    world.store.answer_wait(1, "ou_alex", "om_5")
     world.plans.run(name)
     assert state(world, name) == "done" and world.log == ["run publish"]
 
@@ -762,7 +762,7 @@ def test_a_task_from_the_command_line_asks_in_the_chat_of_its_session(world, pri
 def test_each_wait_of_a_plan_has_its_own_question(world):
     name = world.propose(operations=[wait_for("ou_alex", "the address"), wait_for("ou_sam", "the time")]).name
     world.plans.run(name)
-    world.store.answer_wait(1, "om_5")
+    world.store.answer_wait(1, "ou_alex", "om_5")
     world.now += 30
     world.plans.run(name)
     assert [mention for _, _, mention, _ in world.chat.posts] == [[("ou_alex", "Alex")], [("ou_sam", "Sam")]]
@@ -772,7 +772,7 @@ def test_a_question_that_did_not_go_out_is_not_asked_after_the_answer(world):
     name = world.propose(operations=[wait_for("ou_alex", "the address"), wait_for("ou_sam", "the time")]).name
     world.chat.failures = 4
     world.plans.run(name)
-    world.store.answer_wait(1, "om_5")
+    world.store.answer_wait(1, "ou_alex", "om_5")
     world.now += 30
     world.plans.run(name)
     assert [mention for _, _, mention, _ in world.chat.posts] == [[("ou_sam", "Sam")]]
@@ -832,7 +832,7 @@ def test_an_approved_plan_is_held_until_the_newer_one_is_decided(world, asked_by
     plan = world.propose("restart", task=task, asked_by=asked_by)       # needs none otherwise, for ou_sam
     assert plan.state == "proposed"
     assert "\n\nReplaces plan 1a, which is taken back.\n\nTo approve: " in world.chat.posts[0][1]
-    world.store.answer_wait(1, "om_5")                  # "yes", but to the new plan
+    world.store.answer_wait(1, "ou_alex", "om_5")                  # "yes", but to the new plan
     until_quiet(world)
     assert world.log == [] and state(world, "1a") == "waiting" and len(world.chat.posts) == 1
     assert task_of(world, "1b") == ("needs approval", "plan 1b")
@@ -854,7 +854,7 @@ def test_an_approved_plan_goes_on_when_the_newer_one_does_not_come(world, end):
     assert state(world, "1b") == end and task_of(world, "1a") == ("working", "plan 1a")
     until_quiet(world)
     assert task_of(world, "1a") == ("waiting", "waiting for Alex: the port")
-    world.store.answer_wait(1, "om_5")
+    world.store.answer_wait(1, "ou_alex", "om_5")
     until_quiet(world)
     assert world.log == ["run publish"] and task_of(world, "1a") == ("working", "plan 1a is done")
 
@@ -950,7 +950,7 @@ def test_somebody_else_cannot_stop_an_approved_plan_with_a_new_one(world):
     task = waits_for_alex(world)
     with pytest.raises(Rejected, match="plan 1a .* new task"):
         world.propose("publish", task=task, asked_by="ou_kim")
-    world.store.answer_wait(1, "om_5")
+    world.store.answer_wait(1, "ou_alex", "om_5")
     with pytest.raises(Rejected, match="plan 1a .* new task"):      # it does not wait for Alex any more
         world.propose("publish", task=task, asked_by="ou_alex")
     world.plans.run("1a")
@@ -1011,7 +1011,7 @@ def test_older_plans_are_taken_back_the_last_one_first(world, name):
 
 def test_a_plan_that_ends_while_a_newer_one_comes_is_still_reported(world):
     task = waits_for_alex(world)
-    world.store.answer_wait(1, "om_5")
+    world.store.answer_wait(1, "ou_alex", "om_5")
     world.registry["publish"].verify = lambda *args: world.propose("publish", task=task, asked_by="ou_sam").name
     world.plans.run("1a")
     assert state(world, "1a") == "done" and [name for name, *_ in world.reports] == ["1a"]
@@ -1402,7 +1402,7 @@ def test_such_a_plan_only_asks_its_question_when_it_waits_for_a_person(world):
     world.plans.run(name)
     assert [text for _, text, *_ in world.chat.posts] == ["Plan 1a waits for your answer: the port"]
     world.registry["restart"].fails["verify"] = Waiting("waiting for the service")
-    world.store.answer_wait(1, "om_5")
+    world.store.answer_wait(1, "ou_alex", "om_5")
     world.plans.run(name)
     assert world.chat.posts[1][1] == ("Plan 1a has started: Wait for Alex: the port; Restart. "
                                       "Now: waiting for the service")
@@ -1430,7 +1430,7 @@ def test_a_plan_that_waits_for_a_person_or_moves_on_says_nothing(world):
     rounds(world, hours=0.75)
     del world.registry["open"].fails["verify"]
     rounds(world, hours=48)
-    world.store.answer_wait(1, "om_5")
+    world.store.answer_wait(1, "ou_alex", "om_5")
     world.registry["publish"].fails["verify"] = Waiting("waiting for the port")
     rounds(world, hours=0.75)
     assert [text for _, text, *_ in world.chat.posts] == ["Plan 1a waits for your answer: the port"]
@@ -1560,7 +1560,7 @@ def test_a_plan_that_nobody_could_see_can_be_rejected_so_that_the_older_one_goes
     task = waits_for_alex(world)
     refuses(world, "oc_group")
     world.propose("publish", task=task)
-    world.store.answer_wait(1, "om_5")
+    world.store.answer_wait(1, "ou_alex", "om_5")
     assert decide(world, "reject 1b") == ("Plan 1b is rejected. Plan 1a goes on.", None)
     rounds(world, hours=0.1)
     assert state(world, "1a") == "done"
@@ -1615,7 +1615,7 @@ def live(world, stop):
             decide(world, "approve 1a")
         if "1a:question:0" in world.chat.keys:
             world.halted = stop
-            world.store.answer_wait(1, "om_5")
+            world.store.answer_wait(1, "ou_alex", "om_5")
         for name in world.plans.look_after():
             world.plans.run(name)
         world.now += 30
@@ -1677,7 +1677,7 @@ def test_a_restart_at_any_point_repeats_and_loses_nothing(tmp_path, fails, stop,
             world.restart()
             live(world, stop)
         # An operation that was cut off before it did anything counts as failed: it is never run again.
-        asked, ran = world.store.wait(1) is not None, world.log.count("run publish")
+        asked, ran = world.store.wait(1, "ou_alex") is not None, world.log.count("run publish")
         assert ran <= 1, point
         assert sorted(world.chat.keys) == ["1a", "1a.diff", *["1a:question:0"] * asked, "1a:stuck" if world.registry["publish"].fails.get("undo") and asked else "1a:report"], point
         assert state(world, "1a") == (ending if asked and (ran or ending != "done") else "undone"), point
