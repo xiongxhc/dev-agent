@@ -1134,6 +1134,16 @@ def test_the_small_check_knows_the_last_three_questions_of_other_programs(world)
     assert world.model.prompts[-1].count("@Alex three?") == 1
 
 
+def test_an_answer_ends_what_another_program_asked_only_when_it_is_the_only_question(world):
+    world.service.catch_up()
+    for text in ("@Alex is finding 1 real?", "@Alex is finding 2 real?"):
+        world.chat.said.append(replace(world.write(text, mentions=frozenset({ALEX}), from_bot=True), sender="cli_app"))
+    assert polled(world) == []
+    for text in ("finding 1 is real", "finding 2 is not"):  # nobody can tell which one an answer was for
+        assert world.say(text, meant("answer", None), reply("Noted.")) == ["Noted."]
+        world.now += 360
+
+
 def test_an_answer_to_another_program_leaves_the_question_of_a_task_open(world):
     ask_alex(world)
     asked_by_another_program(world)

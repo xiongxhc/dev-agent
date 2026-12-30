@@ -47,7 +47,10 @@ class Context:
             m.sender, m.chat_id, (self.config.app_id, self.config.bot.id), max(m.created - _ASKED, settled), m.created)]
 
     def settle(self, m: Message) -> None:
-        """This message was the answer to all that `asked` gives for it."""
+        """This message was the answer to what `asked` gives for it. With several nobody can tell which one it was for,
+        so they stay open."""
+        if len(self.asked(m)) > 1:
+            return
         settled = self.store.get(f"settled:{m.chat_id}", {})
         settled[m.sender] = max(m.created, settled.get(m.sender, 0))       # a late try can be of an older message
         self.store.set(f"settled:{m.chat_id}", settled)
