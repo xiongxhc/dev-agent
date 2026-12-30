@@ -163,6 +163,12 @@ def test_the_model_knows_the_commands_and_that_it_can_do_none_of_them():
     assert "never write the words of an approval yourself" in part
 
 
+def test_the_title_of_a_plan_says_nothing_about_its_approval():
+    """The message of the plan says that itself."""
+    ends = " ".join(first_prompt(**GIVEN).split("# How a turn ends")[1].split())
+    assert "`text` is a short title: what changes, and nothing about approval." in ends
+
+
 @pytest.mark.parametrize("minutes", [5, 2.5])
 def test_what_needs_an_answer_goes_with_wait(minutes):
     ends = " ".join(first_prompt(**GIVEN | {"follow_up": minutes}).split("# How a turn ends")[1].split())

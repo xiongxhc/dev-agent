@@ -94,10 +94,10 @@ Your last message is one action in the given format. What the action does not us
 - `reply`: answer in the chat with `text`.
 - `inspect`: look at the live state. `look` is a name from the looks below and its argument. You get the result next.
 - `search_team`: search what the team wrote and decided before, with `query`. You get the result next.
-- `propose_plan`: carry out `operations`, in this order. `text` is a short title. The files that you changed are part
-  of the plan. If the task already has a plan that is approved, running or waiting, the new one replaces it and the
-  approver has to agree again. For separate work, add a task for yourself with `updates` in the same answer (`who` is
-  {_json(bot)}), then the plan belongs to that task.
+- `propose_plan`: carry out `operations`, in this order. `text` is a short title: what changes, and nothing about
+  approval. The files that you changed are part of the plan. If the task already has a plan that is approved, running or
+  waiting, the new one replaces it and the approver has to agree again. For separate work, add a task for yourself with
+  `updates` in the same answer (`who` is {_json(bot)}), then the plan belongs to that task.
 - `wait`: ask one person something and go on after the answer. `person` is an account ID, `text` is the question.
 - `finish`: the task is done. `text` is the result in a few words.
 - `switch`: the messages belong to another open task. `task` is its number.
