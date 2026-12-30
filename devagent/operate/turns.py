@@ -489,12 +489,15 @@ class Turns:
         if person not in people:
             raise Rejected("`person` must be the account ID of someone in this chat.")
         task = self._without_plan(work)
+        earlier = self.store.wait(task.number, person)
         # Before the post: an answer can come while it is still running. It has no end, the task waits for it.
         self.store.add_wait(task.number, person, work.chat_id, question, inf)
         try:
             self._end(work, question, mention=[person])
-        except Rejected:
-            self.store.add_wait(task.number, person, work.chat_id, question, 0)      # over since long ago
+        except Rejected:                   # nobody has seen it: an earlier one is still open, or none is
+            still = earlier and not earlier.answered_by
+            what, until = (earlier.what, earlier.until) if still else (question, 0)
+            self.store.add_wait(task.number, person, work.chat_id, what, until)
             raise
         self._waits_or(task.number, "waiting", "")
         if self.outbox.kept(work.key):     # it can still be given up

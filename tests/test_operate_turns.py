@@ -1629,6 +1629,15 @@ def test_a_question_that_cannot_go_out_leaves_no_wait(bench, text, code):
     assert bench.store.waits(TEAM) == {} and bench.store.task(1).state == "planned"
 
 
+def test_a_question_that_cannot_go_out_leaves_the_earlier_one_open(bench):
+    bench.ask("publish it", wait())
+    assert bench.ask("on the test host", wait(text="Is it ghp_" + "a1" * 18), reply("I wait."),
+                     parent="om_bot1")[-1] == "I wait."
+    [asked] = bench.store.questions(1)
+    assert (asked.person, asked.what, asked.until) == (KIM, wait()["text"], inf)
+    assert bench.store.task(1).next == "Kim: Which address has the backend?"
+
+
 def test_what_the_bot_says_by_itself_is_kept_too(bench):
     waiting_task(bench)
     later = down(bench)
