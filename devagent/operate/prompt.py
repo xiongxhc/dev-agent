@@ -165,8 +165,8 @@ def meant_prompt(*, bot: str, messages: Iterable[tuple[str, Message]], waiting: 
     many messages the last sender wrote in one go."""
     judged = "what the sender of the last message wrote at the end"
     if together > 1:
-        judged = (f"the last {together} messages of whoever wrote the last one,\nall of them together: an earlier one can "
-                  "be what you wait for")
+        judged = (f"the last {together} messages of whoever wrote the last one,\nall of them together: an earlier one "
+                  "can be what you wait for")
     return f"""\
 You are {bot}, a member of a team that works in a group chat. Decide only whether what was written last is meant for
 you or gives what you wait for. Do not carry out anything and do not run a command.

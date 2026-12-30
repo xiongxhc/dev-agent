@@ -29,7 +29,8 @@ class Inbox:
         self.dead = ""                     # why the listener's connection cannot be alive
         self._refused: dict[str, int] = {}     # chat -> polls in a row that failed
         # ID -> what was decided, and once the work on it has begun, since when and the last ID of its batch. After
-        # work that failed: when, how often, how often `alone`, and whether it `waits` for its next try.
+        # work that failed: when, how often, how often `alone`, whether it `waits` for its next try, and at a `limit`
+        # in a list the task whose calls are used up, None for the day.
         self._open: dict[str, dict] = store.get("unfinished", {})
         self._lock = RLock()
 
@@ -154,34 +155,40 @@ class Inbox:
         begun = {"since": self._clock(), "last": messages[-1].id}
         self._change({m.id: self._open[m.id] | begun for m in messages if m.id in self._open})
 
-    def later(self, messages: list[Message], went: float) -> bool:
+    def later(self, messages: list[Message], went: float, limit: list[int | str | None]) -> bool:
         """Notes that the work on these failed, and gives whether it is tried again: for a day, unless it fails `alone`
         while other work goes through. `went` is when that was the case last."""
         def most(name: str) -> float:
             return max((self._open[m.id].get(name, 0) for m in messages if m.id in self._open), default=0)
 
-        now, alone = self._clock(), most("alone") + (0 < most("failed") < went)
+        now, alone = self._clock(), most("alone") + (not limit and 0 < most("failed") < went)
         if alone == _ALONE or now - most("noted") > _DAY:
             return False
         # It came to no plan, so a later one of this person is not its own.
-        failed = {"since": 0, "failed": now, "tries": most("tries") + 1, "alone": alone, "waits": True}
+        failed = {"since": 0, "failed": now, "tries": most("tries") + 1, "alone": alone, "waits": True, "limit": limit}
         self._change({m.id: self._open[m.id] | failed for m in messages if m.id in self._open})
         return True
 
-    def due(self, went: float) -> list[tuple[Message, Decision]]:
+    def due(self, went: float, missing: Callable[[int | str | None], str]) -> list[tuple[Message, Decision]]:
         """What is tried again now, in the way of `unfinished`. While nothing `went` through since the last failure,
-        that is only the oldest: an outage costs one call for each try. After that nobody waits an hour."""
-        now, failed = self._clock(), [entry for entry in self._open.values() if entry.get("tries")]
+        that is only the oldest: an outage costs one call for each try. After that nobody waits an hour. What came to
+        a limit goes on when no call is `missing` any more."""
+        now = self._clock()
+        failed = [entry for entry in self._open.values() if entry.get("tries") and not entry["limit"]]
         works = went > max((entry["failed"] for entry in failed), default=0)
 
         def comes(entry: dict) -> bool:
+            if entry["limit"]:
+                return not missing(*entry["limit"]) or now - entry["noted"] > _DAY
             pause = _AGAIN[0 if works else min(entry["tries"], len(_AGAIN)) - 1]
             return (works or entry["from"] == failed[0]["from"]) and entry["failed"] + pause <= now
         return self._take_up(comes)
 
     def joins(self, m: Message) -> list[tuple[Message, Decision]]:
-        """What failed of the same person in the same chat. Their next message takes it along."""
-        return self._take_up(lambda entry: entry["from"] == [m.sender, m.chat_id])
+        """What failed of the same person in the same chat. Their next message takes it along, but not to a task at its
+        limit: what they want now can be something else."""
+        return self._take_up(lambda entry: entry["from"] == [m.sender, m.chat_id]
+                             and not any(isinstance(task, int) for task in entry["limit"]))
 
     def _take_up(self, which: Callable[[dict], bool]) -> list[tuple[Message, Decision]]:
         with self._lock:                   # the listener and the clock can ask at once

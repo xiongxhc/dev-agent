@@ -15,6 +15,7 @@ from math import inf
 from threading import Event, Lock, Thread
 
 from devagent.operate.approval import parse_command
+from devagent.operate.calls import Paused
 from devagent.operate.commands import Commands
 from devagent.operate.config import Config, Extensions
 from devagent.operate.feishu import FORMATTING_LOST, FeishuError
@@ -321,7 +322,7 @@ class Service(Commands):
 
     def _take_up(self) -> None:
         """What failed is tried again when its time has come, in the way of a restart."""
-        for m, decision in self.inbox.due(self.turns.went):
+        for m, decision in self.inbox.due(self.turns.went, self.turns.calls.missing):
             self._dispatch(m, decision)
 
     def _send_again(self) -> None:
@@ -368,7 +369,8 @@ class Service(Commands):
             self._on("say", lambda: self.outbox.post(batch.chat_id, self._wrong(kind), key=key, reply_to=last.id,
                                                      keep=True))
         if any(why):
-            if self.inbox.later(batch.messages, self.turns.went):
+            limit = [error.task for error in why if isinstance(error, Paused)]
+            if self.inbox.later(batch.messages, self.turns.went, limit):
                 return True                # they are not finished
             self.turns.give_up(batch, *why)
         stop = self._cut_off

@@ -1004,6 +1004,53 @@ def test_small_talk_that_could_not_be_checked_for_a_day_gets_no_word(world, monk
     assert world.say("thanks") == pass_by(world, 26 * 60) == [] and world.store.get("unfinished") == {}
 
 
+@pytest.mark.parametrize("by", ["a new day", "resume"])
+def test_an_answer_at_the_limit_of_the_day_waits_for_new_calls_and_not_for_a_person(tmp_path, by):
+    world = World(tmp_path, turns_per_day=1)
+    ask_alex(world)
+    assert world.say("done, 8080 is open", meant()) == [
+        "The limit of 1 model calls a day is reached. Sam can let me go on with `resume`. I go on by myself as soon as I "
+        "have calls again."]
+    calls = len(world.model.prompts)
+    assert pass_by(world, 14 * 60) == [] and len(world.model.prompts) == calls       # not one call to find out
+    if by == "resume":
+        assert world.say("resume", **to_bot(sender=SAM.id)) == ["I can use the model again today."]
+    [plan] = pass_by(world, 3 if by == "resume" else 65, meant(), propose())
+    assert plan.startswith("Plan 1a") and world.store.get("unfinished") == {}
+    world.store.close()
+
+
+def at_its_limit(tmp_path):
+    """Task 1 has used up its calls when the awaited answer comes."""
+    world = World(tmp_path, turns_per_task=1)
+    add_task(world)
+    world.store.add_session(TEAM, 1)
+    world.service.turns.calls.spend(1)
+    wait_for(world, 1, ALEX)
+    [said] = world.say("port 81", meant())
+    assert said.startswith("The limit of 1 model calls for one task is reached. Sam can let it go on with `resume 1`. I go")
+    return world
+
+
+def test_a_task_at_its_limit_waits_for_its_own_resume_and_holds_up_nothing_else(tmp_path):
+    world = at_its_limit(tmp_path)
+    world.now += 600
+    assert world.say("which port?", reply("Port 80."), **to_bot()) == ["Port 80."]
+    assert pass_by(world, 60) == []
+    world.say("resume 1", sender=SAM.id, **to_bot())
+    assert pass_by(world, 3, meant(), reply("Port 81 then.")) == ["Port 81 then."]
+    world.store.close()
+
+
+def test_a_task_that_gets_no_more_calls_for_a_day_is_given_up(tmp_path):
+    world = at_its_limit(tmp_path)
+    assert pass_by(world, 23 * 60) == []
+    [said] = pass_by(world, 65, meant())
+    assert said.startswith("I could not finish this. The limit of 1 model calls for one task is reached. Sam can let it")
+    assert said.endswith("`resume 1`. Mention me and ask again.") and world.store.get("unfinished") == {}
+    world.store.close()
+
+
 # polls
 
 def polled(world, *answers):

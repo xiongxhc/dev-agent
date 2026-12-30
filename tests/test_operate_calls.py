@@ -89,21 +89,18 @@ def test_the_small_checks_have_a_day_of_their_own_three_times_as_large(store, cl
 def test_more_calls_are_given_to_the_day_or_to_one_task(store, clock):
     calls = Calls(store, settings(turns_per_day=3, turns_per_task=1), clock)
 
-    def pause(task):
+    def limit(task):
         with pytest.raises(Paused) as caught:
             calls.spend(task)
-        return caught.value.key
+        return caught.value.task
 
     calls.spend(7)
     calls.spend(8)
-    first = pause(7)
-    assert pause(7) == first != pause(8)            # the key says which pause it is
+    assert (limit(7), limit(8)) == (7, 8)
     calls.allow_more(7)
     calls.spend(7)
-    assert pause(8)
-    day = pause(7)
+    assert limit(7) is limit(8) is None             # the day
     calls.allow_more(None)
-    second = pause(7)
-    assert len({first, second, day}) == 3           # a new pause is said again
+    assert limit(7) == 7
     calls.allow_more(7)
     calls.spend(7)

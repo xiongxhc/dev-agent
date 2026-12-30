@@ -12,11 +12,11 @@ CHECK = "checks"                           # in place of a task: whether a messa
 
 
 class Paused(Exception):
-    """No model call is left. The text says why and how it goes on. `key` stands for this one pause."""
+    """No model call is left for this task, or today. The text says why and how it goes on."""
 
-    def __init__(self, text: str, key: str):
+    def __init__(self, text: str, task: int | str | None):
         super().__init__(text)
-        self.key = key
+        self.task = task
 
 
 class Calls:
@@ -30,11 +30,11 @@ class Calls:
         self._lock = Lock()                # the approver gives more while a turn is running
 
     def _used(self, task: int | str | None) -> dict:
-        """What was used for this task, or today. `round` goes up each time the approver gives more."""
+        """What was used for this task, or today."""
         today = datetime.fromtimestamp(self.clock(), self.config.timezone).date().isoformat()
         used = self.store.get(_name(task))
         if used is None or task in (None, CHECK) and used["day"] != today:
-            used = {"day": today, "round": 0, "count": 0}
+            used = {"day": today, "count": 0}
         return used
 
     def missing(self, task: int | str | None) -> str:
@@ -59,15 +59,14 @@ class Calls:
             for each in counted:
                 used = counted[each] = self._used(each)
                 if reason := self.missing(each):
-                    raise Paused(reason, f"pause:{_name(each)}:{used['day']}:{used['round']}")
+                    raise Paused(reason, each)
             for each, used in counted.items():
                 self.store.set(_name(each), used | {"count": used["count"] + 1})
 
     def allow_more(self, task: int | None) -> None:
         with self._lock:
             for each in (None, CHECK) if task is None else (task,):
-                used = self._used(each)
-                self.store.set(_name(each), used | {"round": used["round"] + 1, "count": 0})
+                self.store.set(_name(each), self._used(each) | {"count": 0})
 
 
 def _name(task: int | str | None) -> str:
