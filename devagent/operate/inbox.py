@@ -185,20 +185,24 @@ class Inbox:
     def due(self, went: float, missing: Callable[[int | str | None], str],
             halted: Callable[[int | None], bool]) -> list[tuple[Message, Decision]]:
         """What is tried again now, in the way of `unfinished`. While nothing `went` through since the last failure,
-        that is only the oldest: an outage costs one call for each try. After that nobody waits an hour. What came to
-        a limit goes on when no call is `missing` any more. What is `halted` comes at once, and ends."""
+        that is only the one whose last try is longest ago: an outage costs one call for each try, and what always
+        fails holds up nobody. After that nobody waits an hour. What came to a limit goes on when no call is `missing`
+        any more. What is `halted` comes at once, and ends."""
         now = self._clock()
-        failed = [entry for entry in self._open.values() if entry.get("tries") and not entry["limit"]]
-        works = went > max((entry["failed"] for entry in failed), default=0)
+        failed = sorted((entry for entry in self._open.values() if entry.get("tries") and not entry["limit"]),
+                        key=lambda entry: entry["failed"])
+        works = not failed or went > failed[-1]["failed"]
 
         def comes(entry: dict) -> bool:
             if halted(entry["task"]):
                 return True
             if entry["limit"]:
                 return not missing(*entry["limit"]) or now - entry["noted"] > _DAY
-            pause = _AGAIN[0 if works else min(entry["tries"], len(_AGAIN)) - 1]
-            first = works or (entry["from"], entry["meant"]) == (failed[0]["from"], failed[0]["meant"])
-            return first and entry["failed"] + pause <= now
+            if works:
+                return entry["failed"] + _AGAIN[0] <= now
+            pause = _AGAIN[min(entry["tries"], len(_AGAIN)) - 1]
+            return ((entry["from"], entry["meant"]) == (failed[0]["from"], failed[0]["meant"])
+                    and failed[-1]["failed"] + pause <= now)
         return self._take_up(comes)
 
     def joined(self, m: Message, decision: Decision) -> list[tuple[Message, Decision]]:

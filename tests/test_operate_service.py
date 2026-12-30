@@ -1121,7 +1121,9 @@ def test_an_answer_to_another_question_is_heard_beside_the_work_that_failed(worl
     tries = []
     with monkeypatch.context() as patch:
         patch.setattr(world.model, "turn", lambda id, prompt, *more: tries.append(prompt) or raising(BROKEN))
-        assert pass_by(world, 60) == [] and len(tries) == 2             # still one call for each try
+        assert pass_by(world, 60) == []
+    assert [json.loads(re.findall(r'"text": (".*?")', prompt)[-1]) for prompt in tries] == [
+        "done", "8081 is open too"] * 2                              # one call for each try, in turn
     first, second = pass_by(world, 70, propose(), propose("8081"))
     assert first.startswith("Plan 1a") and second.startswith("Plan 2a")
 
@@ -1190,10 +1192,11 @@ def test_an_outage_costs_one_call_for_each_try_and_then_everybody_gets_an_answer
     with monkeypatch.context() as patch:
         patch.setattr(world.model, "turn", lambda id, prompt, *more: tries.append(prompt) or raising(BROKEN))
         assert pass_by(world, 6 * 60) == []
-    assert len(tries) == 7 and all("asks ou_alex" in prompt.splitlines()[-1] for prompt in tries)
+    assert [re.search(r"asks (\w+)", prompt.splitlines()[-1])[1] for prompt in tries] == [
+        *(ALEX, KIM, SAM.id) * 3, ALEX]
     assert pass_by(world, 65, reply("Port 80."), reply("Port 81."), reply("Port 82.")) == [
         "Port 80.", "Port 81.", "Port 82."]
-    assert [post.reply_to for post in world.chat.posts[-3:]] == ["om_1", "om_2", "om_3"]
+    assert sorted(post.reply_to for post in world.chat.posts[-3:]) == ["om_1", "om_2", "om_3"]
 
 
 def test_an_outage_of_20_hours_uses_up_none_of_the_calls_of_the_task(world, monkeypatch):
@@ -1207,6 +1210,19 @@ def test_an_outage_of_20_hours_uses_up_none_of_the_calls_of_the_task(world, monk
     assert world.store.task(1).next == "paused: The model did not finish this turn."
     [plan] = pass_by(world, 65, propose())
     assert plan.startswith("Plan 1a") and world.store.get("calls:1")["count"] == 1
+
+
+def test_a_request_that_always_fails_holds_up_nobody_after_an_outage(world, monkeypatch):
+    for person in (ALEX, KIM, SAM.id):
+        assert world.say(f"which port, asks {person}?", BROKEN, **to_bot(sender=person)) == [LATER]
+
+    def turn(id, prompt, session=None, schema=ACTION_SCHEMA):
+        world.model.answers = [BROKEN if "asks ou_alex" in prompt.splitlines()[-1] else reply("Port 80.")]
+        return Model.turn(world.model, id, prompt, session, schema)
+
+    monkeypatch.setattr(world.model, "turn", turn)
+    assert pass_by(world, 15) == ["Port 80.", "Port 80."]
+    assert [post.reply_to for post in world.chat.posts[-2:]] == ["om_2", "om_3"]
 
 
 def test_when_other_work_goes_through_again_nobody_waits_an_hour(world):
