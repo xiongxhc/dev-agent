@@ -86,6 +86,21 @@ def test_the_small_checks_have_a_day_of_their_own_three_times_as_large(store, cl
     assert calls.missing(None) == calls.missing(CHECK) == ""
 
 
+def test_a_call_that_failed_counts_for_its_day_and_not_for_its_task(store, clock):
+    calls = Calls(store, settings(turns_per_day=4, turns_per_task=1), clock)
+    for task in (7, 7, 7, None, *[CHECK] * 12):
+        calls.spend(task)
+        calls.give_back(task)
+    assert "model calls a day" in calls.missing(None) and "small checks a day" in calls.missing(CHECK)
+    assert calls.missing(7) == ""
+    calls.allow_more(None)
+    calls.spend(7)
+    calls.allow_more(7)                             # while this call runs
+    calls.give_back(7)
+    calls.spend(7)
+    assert "for one task" in calls.missing(7)
+
+
 def test_more_calls_are_given_to_the_day_or_to_one_task(store, clock):
     calls = Calls(store, settings(turns_per_day=3, turns_per_task=1), clock)
 

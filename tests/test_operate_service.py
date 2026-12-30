@@ -1142,6 +1142,17 @@ def test_an_outage_costs_one_call_for_each_try_and_then_everybody_gets_an_answer
     assert [post.reply_to for post in world.chat.posts[-3:]] == ["om_1", "om_2", "om_3"]
 
 
+def test_an_outage_of_20_hours_uses_up_none_of_the_calls_of_the_task(world, monkeypatch):
+    ask_alex(world)
+    assert world.say("done, 8080 is open", meant(), BROKEN) == [LATER]
+    with monkeypatch.context() as patch:
+        patch.setattr(world.model, "turn", lambda *args: raising(BROKEN))
+        assert pass_by(world, 20 * 60) == []
+    assert world.store.task(1).next == "paused: The model did not finish this turn."
+    [plan] = pass_by(world, 65, meant(), propose())
+    assert plan.startswith("Plan 1a") and world.store.get("calls:1")["count"] == 1
+
+
 def test_when_other_work_goes_through_again_nobody_waits_an_hour(world):
     world.say("which port?", BROKEN, **to_bot())
     assert pass_by(world, 100, *[BROKEN] * 3) == []         # the next try is almost an hour away

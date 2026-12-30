@@ -20,7 +20,7 @@ class Paused(Exception):
 
 
 class Calls:
-    """Counts every call, for the day and for its task. The count outlives a restart.
+    """Counts every call, for the day and, unless it fails, for its task. The count outlives a restart.
 
     The small checks have a day of their own, three times as large. Somebody who is waited for and talks a lot would
     take the bot away from everybody else otherwise."""
@@ -74,6 +74,14 @@ class Calls:
                     raise Paused(reason, each)
             for each, used in counted.items():
                 self.store.set(_name(each), used | {"count": used["count"] + 1})
+
+    def give_back(self, task: int | str | None) -> None:
+        """For a call that failed: it counts for the day, and not for its task. An outage would use up the calls of
+        the task otherwise."""
+        if isinstance(task, int):
+            with self._lock:
+                used = self._used(task)
+                self.store.set(_name(task), used | {"count": max(0, used["count"] - 1)})
 
     def allow_more(self, task: int | None) -> None:
         with self._lock:

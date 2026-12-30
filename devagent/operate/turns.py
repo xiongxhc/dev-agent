@@ -388,6 +388,7 @@ class Turns:
             self._failures.clear()
             return turn
         except WorkerError as error:
+            self.calls.give_back(task)
             if not self.halted(task):
                 self._failures[self._batches] = str(error)
             raise
