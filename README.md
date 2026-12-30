@@ -378,7 +378,8 @@ python -m devagent.operate --config FILE check   # prints what it found, and wha
 python -m devagent.operate --config FILE serve   # runs the service, unless `check` finds something
 ```
 
-`check` says how Feishu names the groups and the approver behind the IDs of the file. Compare them
+`check` also asks GitHub once for each repository, which finds a wrong name, branch or token. It says
+how Feishu names the groups and the approver behind the IDs of the file. Compare them
 once: with a wrong ID somebody else could approve, or the bot would read another group. A name that
 differs does not keep `serve` from starting, because people rename groups. The approver should also
 write to the bot in private once. After that it tells them there what goes wrong.

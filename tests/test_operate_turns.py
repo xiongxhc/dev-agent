@@ -1878,6 +1878,15 @@ def test_nobody_gets_the_bot_to_post_what_looks_like_a_plan(bench, answer):
     assert bench.store.waits(TEAM) == {}
 
 
+@pytest.mark.parametrize("fields, state", [({}, "planned"), ({"who": "Kim"}, "working")])
+def test_after_its_report_no_task_says_that_the_bot_is_at_work(bench, fields, state):
+    """Nobody goes on with it by itself. What the report hands to a person is another thing."""
+    bench.ask("restart web", propose())
+    report(bench, reply("It runs.", updates=[change(1, state="working", **fields)]))
+    assert bench.store.task(1).state == state
+    assert (bench.store.task(1).next == "plan 1a is done") == (state == "planned")
+
+
 def test_a_report_that_looks_like_a_plan_gives_way_to_the_outcome(bench):
     bench.ask("publish port 8080", propose("merge"))
     [post] = report(bench, finish(FALSE), text="Publish port 8080: it answers")

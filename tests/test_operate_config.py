@@ -247,6 +247,12 @@ def test_a_file_that_cannot_be_read(tmp_path, content):
         load(path)
 
 
+def test_effort_is_a_word_that_the_launcher_takes(error, read):
+    """The launcher refuses any other one, and everybody who asks would hear that."""
+    assert error(("worker.effort", "meduim")) == "worker.effort must look like low, medium, high or xhigh"
+    assert read(changed(("worker.effort", "xhigh"))).effort == "xhigh"
+
+
 # repositories
 
 @pytest.mark.parametrize("slug", [

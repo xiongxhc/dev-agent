@@ -18,6 +18,9 @@ _HIDDEN = re.compile("[\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180f\u2800\u3164\u
                      "\U000e0100-\U000e01ef]")
 
 
+_BLANKS = re.compile(r"[ \t]{20,}")
+
+
 def plain_lines(text: str) -> str:
     return "\n".join(map(plain, text.splitlines()))
 
@@ -53,6 +56,8 @@ def _diff(path: str, before: bytes | None, after: str) -> tuple[str, list[str]]:
     names = "/dev/null" if before is None else f"a/{path}", f"b/{path}"
     lines = list(difflib.unified_diff(_visible(old), _visible(after), *names, lineterm=""))
     lines = lines or [f"--- {names[0]}", f"+++ {names[1]}"]     # a new file that is empty
+    # A long run of blanks would push what comes after it out of sight.
+    lines = [_BLANKS.sub(lambda run: f"<{len(run[0])} blanks>", line) if line[0] in "+-" else line for line in lines]
     signs = [line[0] for line in lines[2:] if line[1:] != _NO_BREAK]
     return f"{plain(path)} (+{signs.count('+')} -{signs.count('-')})", lines
 

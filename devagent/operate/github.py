@@ -18,6 +18,7 @@ from urllib.error import HTTPError
 from urllib.parse import urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
+from devagent.operate.config import REPOSITORY
 from devagent.operate.operations import Failed, Waiting, inside
 
 _LARGEST_FILE = 500_000
@@ -45,7 +46,7 @@ urlopen = build_opener(_NoRedirect).open
 
 class GitHub:
     def __init__(self, slug: str, token_file, *, branch: str = "main"):
-        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_][A-Za-z0-9_.-]*", slug):
+        if not re.fullmatch(REPOSITORY, slug):
             raise ValueError(f"not a repository name: {slug!r}")
         self.slug, self.branch = slug, _name(branch)
         self._token = _read_token(token_file)

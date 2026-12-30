@@ -15,6 +15,8 @@ import pytest
 from devagent.operate.__main__ import main, registry
 from devagent.operate.config import Extensions, load
 from devagent.operate.feishu import Chat, FeishuError
+from devagent.operate.github import GitHub
+from devagent.operate.operations import Failed, Waiting
 from devagent.operate.service import Service
 from devagent.operate.store import Store
 from devagent.operate.tasklist import render
@@ -246,6 +248,7 @@ class Outside:
         self.worker, self.feishu, self.tenants, self.stopped, self.listened = [], None, {"oc_team": "tenant_1"}, 0, 0
         self.closed, self.told, self.off = set(), [], ""
         self.name, self.people = "Team", {"ou_sam": "Sam", "ou_alex": "Alex"}
+        self.github = None
 
     def __call__(self, *args, **kwargs):
         return self
@@ -262,6 +265,11 @@ class Outside:
 
     def clock(self):
         return self.off
+
+    def head(self):
+        if self.github:
+            raise self.github
+        return "c0"
 
     def listen(self, on_message):
         self.listened += 1
@@ -344,6 +352,30 @@ def test_check_shows_who_stands_behind_the_ids_and_it_holds_up_nothing(run, inst
     store.set("private_chat", "oc_private")
     vars(outside).update(change)
     assert run("check") == (0, "\n".join([*said, "Nothing speaks against starting.\n"]), "")
+
+
+@pytest.mark.parametrize("wrong", [Failed("GitHub answered 404 to GET /repos/example/web"), Waiting("no answer")])
+def test_check_asks_each_repository_once_and_serve_starts_without(run, installed, outside, store, wrong):
+    """Otherwise the first request finds the wrong name. But an outage of GitHub is no reason to stay away."""
+    store.set("private_chat", "oc_private")
+    outside.github = wrong
+    code, out, _ = run("check")
+    assert (code, out.splitlines()[-1]) == (1, f"The repository example/web, branch main: {wrong}")
+    run("serve")
+    assert outside.listened == 1
+
+
+@pytest.mark.parametrize("change, said", [
+    (lambda key, found: found.update(branch="a b"), "repositories[0]: not a branch name: 'a b'"),
+    (lambda key, found: key.write_text("two words"), "repositories[0]: {key} does not hold a token"),
+    (lambda key, found: key.rename(key.with_suffix(".old")).__class__ and key.symlink_to(key.with_suffix(".old")),
+     "repositories[0]: Too many levels of symbolic links")], ids=["branch", "key", "link"])
+def test_what_github_cannot_use_is_one_line(run, installed, config, tmp_path, monkeypatch, change, said):
+    monkeypatch.setattr("devagent.operate.__main__.GitHub", GitHub)
+    key, found = tmp_path / "web.key", json.loads(config.read_text())
+    change(key, found["repositories"][0])
+    config.write_text(json.dumps(found))
+    assert run("check") == (1, f"{said.format(key=key)}\n", "")
 
 
 def test_check_says_nothing_about_groups_while_feishu_does_not_answer(run, installed, outside, store):

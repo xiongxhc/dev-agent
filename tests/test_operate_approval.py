@@ -201,7 +201,8 @@ def test_commands(text, kind, name):
     "批准了 7a",
     "stop it",
     "停车",
-    "approve" + " " * 100_000 + "x",       # read at once, so a long message cannot block the bot
+    # Read at once, so a long message cannot block the bot.
+    pytest.param("approve" + " " * 100_000 + "x", id="very long"),
 ])
 def test_no_command(text):
     assert parse_command(text) is None

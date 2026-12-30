@@ -284,7 +284,7 @@ def test_a_turn_starts_codex_exactly_as_tested(task, session):
         "-c", 'approval_policy="never"', "-c", 'model_reasoning_effort="low"', "-c", 'web_search="disabled"',
         "-c", "project_doc_max_bytes=0", "--disable", "apps", "--disable", "plugins", "--disable", "view_image",
         "--disable", "browser_use", "--disable", "computer_use", "--disable", "image_generation",
-        "--disable", "multi_agent", "--output-schema", schema, *extra, "-"]
+        "--disable", "multi_agent", "--disable", "memories", "--output-schema", schema, *extra, "-"]
 
 
 def test_a_turn_passes_on_what_codex_says_and_its_exit_code(task):

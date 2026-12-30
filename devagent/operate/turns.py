@@ -215,6 +215,9 @@ class Turns:
         dropped = self.store.task(plan.task).state in CLOSED       # by somebody in the meantime
         if action["action"] == "finish" and not dropped and not self.entries.open_plan(plan.task):
             self.entries.move(plan.task, "done", action["text"])
+        task = self.store.task(plan.task)
+        if task.state == "working" and task.who == self.config.bot.name and not self.entries.open_plan(plan.task):
+            self.entries.move(plan.task, "planned", f"plan {plan.name} is {plan.state}")      # nobody goes on with it
         return "\n\n".join([action["text"], *work.refused])
 
     @contextmanager

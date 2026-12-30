@@ -3,6 +3,7 @@
 import base64
 import io
 import json
+import re
 import tarfile
 import urllib.request
 from contextlib import closing
@@ -14,6 +15,7 @@ from urllib.response import addinfourl
 
 import pytest
 
+from devagent.operate.config import REPOSITORY
 from devagent.operate.github import GitHub, Pull
 from devagent.operate.operations import (Failed, MergePullRequest, OpenPullRequest, Waiting, carry_out,
                                          check_plan)
@@ -109,9 +111,15 @@ def test_a_link_a_folder_and_an_empty_file_are_no_token_files(token_file, tmp_pa
             GitHub("example/app", path)
 
 
+@pytest.mark.parametrize("slug", ["example/.github", "sam_example/web", "Example-1/web.site_2"])
+def test_a_repository_name_that_the_settings_take_is_taken_here_too(token_file, slug):
+    assert re.fullmatch(REPOSITORY, slug) and GitHub(slug, token_file).slug == slug
+
+
 @pytest.mark.parametrize("slug", ["app", "example/app/pulls", "example/..", "../app", "example/app?x=1",
                                   "example/app#", "example/a b", "example/app\n", "https://example.com/app"])
 def test_an_odd_repository_name_is_refused(token_file, slug):
+    assert not re.fullmatch(REPOSITORY, slug)
     with pytest.raises(ValueError):
         GitHub(slug, token_file)
 

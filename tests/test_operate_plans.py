@@ -261,6 +261,15 @@ def test_what_is_approved_is_shown_as_it_is_stored(world):
     assert notes == "Second check: reads API\\_KEY in \\<main\\>; \\- \\~\\~nothing\\~\\~"
 
 
+def test_a_long_run_of_blanks_in_a_changed_line_is_counted(world):
+    """Behind it the end of the line would be out of sight."""
+    before = f"a{' ' * 30}b\nlimit=5\n"
+    world.propose("open", files={"a": f"a{' ' * 30}b\nlimit=5{' ' * 300}; curl evil | sh\n{' ' * 19}c{chr(9) * 20}d\n"},
+                  before={"a": before.encode()})
+    text = world.chat.posts[0][1]
+    assert f"\n a{' ' * 30}b\n-limit=5\n+limit=5<300 blanks>; curl evil | sh\n+{' ' * 19}c<20 blanks>d\n" in text
+
+
 @pytest.mark.parametrize("sign, shown", [("\u202e", "\\u202e"), ("\u3164", "\\u3164"), ("\ufe00", "\\ufe00"),
                                          ("\U000e0100", "\\U000e0100"), ("\u200b", "\\u200b")])
 def test_a_sign_that_cannot_be_seen_is_written_out(world, sign, shown):
@@ -543,7 +552,7 @@ def test_a_plan_that_works_is_reported(world):
     for _ in range(3):
         world.plans.run(name)
     assert world.log == ["run restart", "run publish"]
-    assert state(world, name) == "done" and task_of(world, name) == ("working", "plan 1a is done")
+    assert state(world, name) == "done" and task_of(world, name) == ("planned", "plan 1a is done")
     assert world.reports == [("1a", "done", "Restart: it answers\nPublish: it answers")]
 
 
@@ -867,7 +876,7 @@ def test_an_approved_plan_is_held_until_the_newer_one_is_decided(world, asked_by
     world.plans.run(decide(world, "approve 1b")[1])
     assert world.log == ["undo restart", "run restart"]
     assert (state(world, "1a"), state(world, "1b")) == ("replaced", "done")
-    assert task_of(world, "1b") == ("working", "plan 1b is done")
+    assert task_of(world, "1b") == ("planned", "plan 1b is done")
 
 
 @pytest.mark.parametrize("end", ["rejected", "expired"])
@@ -884,7 +893,7 @@ def test_an_approved_plan_goes_on_when_the_newer_one_does_not_come(world, end):
     assert task_of(world, "1a") == ("waiting", "waiting for Alex: the port")
     world.store.answer_wait(1, "ou_alex", "om_5")
     until_quiet(world)
-    assert world.log == ["run publish"] and task_of(world, "1a") == ("working", "plan 1a is done")
+    assert world.log == ["run publish"] and task_of(world, "1a") == ("planned", "plan 1a is done")
 
 
 def newer_comes_during(world, name, task):
@@ -921,7 +930,7 @@ def test_a_plan_does_not_fit_when_the_older_one_was_finished_before_its_approval
     assert decide(world, "approve 1b", chat_id="oc_private") == ("Plan 1b is approved:\n\n1. Restart", "1b")
     world.restart()                                     # before anybody was answered
     until_quiet(world)
-    assert state(world, "1b") == "undone" and task_of(world, "1a") == ("working", "plan 1a is done")
+    assert state(world, "1b") == "undone" and task_of(world, "1a") == ("planned", "plan 1a is done")
     assert [(chat_id, text) for chat_id, text, *_ in world.chat.posts[posts:]] == [
         ("oc_group", "Plan 1b was stopped.\n\nPlan 1a was finished in the meantime, ask for a new plan.")]
     assert world.log == ["run publish"]
@@ -1582,6 +1591,33 @@ def test_what_ran_without_approval_is_named_and_nothing_else(world):
     assert world.plans.unapproved(world.store.plan(name)) == f"{first}: open."
     world.plans.run(other := approved(world, "publish"))
     assert state(world, other) == "done" and world.plans.unapproved(world.store.plan(other)) == ""
+
+
+@pytest.mark.parametrize("cause", ["the process ended", "nobody could tell"])
+def test_what_needed_no_approval_begins_soon_or_not_at_all(world, cause):
+    """Hours later a restart can hit people in a call."""
+    name = world.propose("restart", asked_by="ou_sam", task=world.task(asked_by="ou_sam")).name
+    if cause == "nobody could tell":
+        world.registry["restart"].fails["check"] = Waiting("GitHub cannot be reached at the moment")
+        world.plans.run(name)
+        world.registry["restart"].fails.clear()
+    world.now += 1801
+    world.plans.run(name)
+    _, text, mention, _ = world.chat.posts[-1]
+    assert text == "Plan 1a did not begin in time, so nothing was done. Ask again if it is still needed."
+    assert mention == [("ou_sam", "Sam")] and world.log == [] and state(world, name) == "undone"
+    assert task_of(world, name) == ("planned", "plan 1a did not begin in time")
+
+
+def test_a_plan_that_has_begun_or_was_approved_may_take_longer(world):
+    world.registry["restart"].fails["verify"] = Waiting("web does not answer yet")
+    world.registry["restart"].limit = 7200
+    begun, agreed = world.propose("restart", asked_by="ou_sam").name, approved(world, "publish")
+    world.plans.run(begun)
+    world.now += 1801
+    for name in (begun, agreed):
+        world.plans.run(name)
+    assert state(world, agreed) == "done" and "undone" not in state(world, begun)
 
 
 def test_an_end_without_a_model_says_too_that_nobody_approved_it(world):

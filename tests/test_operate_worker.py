@@ -437,6 +437,14 @@ def update(number=None, **fields):
     return {"number": number, "what": None, "topic": None, "who": None, "state": None, "next": None} | fields
 
 
+def test_one_answer_changes_only_so_many_entries_of_the_list():
+    """One message could fill the list with hundreds otherwise."""
+    twenty = [update(what=f"Test page {number}") for number in range(20)]
+    assert len(action_of(answer("reply", text="Done.", updates=twenty))["updates"]) == 20
+    with pytest.raises(Rejected, match="at most 20 entries"):
+        action_of(answer("reply", text="Done.", updates=[*twenty, update(what="One more")]))
+
+
 def objects(schema):
     """Every object of a format, on every level."""
     if isinstance(schema, dict) and schema.get("type") == "object":

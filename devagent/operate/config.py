@@ -11,6 +11,8 @@ from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+from devagent.operate.launcher import EFFORTS
+
 
 class ConfigError(Exception):
     """The text names the key and never repeats a value of the file: someone may have written a
@@ -106,11 +108,15 @@ def _positive(value, key: str) -> float:
     return value
 
 
+# owner/name on GitHub. It becomes a part of addresses, so nothing in it may lead to another one.
+REPOSITORY = r"[A-Za-z0-9][A-Za-z0-9_-]*/(?!\.\.?$)[A-Za-z0-9._-]+"
+
 # What the file holds. A function reads one value and [x] is a list of x. {f: x} with a function f
 # is an object with any keys that f accepts. A pair is optional, its second part is the default.
 _ACCOUNT = _like(r"ou_[A-Za-z0-9_-]+", "ou_...")
 _CHAT = _like(r"oc_[A-Za-z0-9_-]+", "oc_...")
 _PERSON = {"id": _ACCOUNT, "name": _text}
+_EFFORT = _like("|".join(EFFORTS), "low, medium, high or xhigh")
 _FOLDER = _like(r"((?!\.\.?/)[^/*?]+/)+", "services/web/")
 _FILE = {
     "app": {"id": _text, "secret_file": _path},
@@ -121,9 +127,9 @@ _FILE = {
     "other_groups": ({_text: _CHAT}, {}),
     "data": _path,
     "timezone": _timezone,
-    "worker": {"command": [_text], "model": _text, "effort": (_text, "medium")},
+    "worker": {"command": [_text], "model": _text, "effort": (_EFFORT, "medium")},
     "repositories": [{
-        "slug": _like(r"[A-Za-z0-9_-]+/(?!\.\.?$)[A-Za-z0-9._-]+", "owner/name"),
+        "slug": _like(REPOSITORY, "owner/name"),
         "branch": (_text, "main"),
         "token_file": _path,
         "readable": [_like(r"((?!\.\.?(/|$))[^/*?]+(/|$))+", "docs/ or README.md")],

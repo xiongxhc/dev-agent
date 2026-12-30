@@ -112,7 +112,8 @@ def test_an_operation_that_is_not_what_it_should_be_is_refused(store, log, item)
 def test_stages_must_not_go_backwards(store, log):
     known = registry(Fake("wait", log, stage=0), Fake("open", log, stage=1), Fake("web", log),
                      Fake("merge", log, stage=3), Fake("tell", log, stage=4))
-    check_plan(make_plan(store, "wait", "open", "wait", "web", "web", "wait", "merge", "tell"), known)
+    names = ("wait", "open", "wait", "web", "web", "wait", "merge", "tell")
+    check_plan(make_plan(store, *({"name": name, "args": {"number": str(at)}} for at, name in enumerate(names))), known)
     log.clear()
     for wrong in (("web", "open"), ("web", "wait", "open"), ("merge", "web"), ("tell", "merge")):
         with pytest.raises(Rejected, match="order"):
@@ -146,6 +147,14 @@ def test_a_changed_file_that_no_operation_carries_out_is_refused(store, log):
                                     "open_pull_request or take the change back")
     for names in (["open"], ["open", "web"], ["open", "settings"]):
         check_plan(make_plan(store, *names, files=both), known)
+
+
+def test_the_same_operation_is_in_a_plan_only_once(store, log):
+    known = registry(Fake("web", log), Fake("wait", log, stage=0))
+    web = [{"name": "web", "args": {"port": port}} for port in ("80", "81", "80")]
+    check_plan(make_plan(store, "wait", *web[:2]), known)
+    with pytest.raises(Rejected, match="web is there twice with the same arguments"):
+        check_plan(make_plan(store, *web), known)
 
 
 def test_the_question_of_a_plan_cannot_look_like_a_plan(store, clock):

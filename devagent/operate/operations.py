@@ -113,6 +113,8 @@ def _operations(plan: Plan, registry: dict[str, Operation]) -> list[tuple[Operat
         if operation.stage and operation.stage < stage:
             raise Rejected(f"{operation.name} is too late, the order is: pull request, live "
                            "changes, merge, messages")
+        if (operation, args) in found:
+            raise Rejected(f"{operation.name} is there twice with the same arguments")
         stage = max(stage, operation.stage)
         found.append((operation, args))
     return found

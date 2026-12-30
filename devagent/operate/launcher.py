@@ -49,7 +49,8 @@ MODEL = re.compile(r"[A-Za-z0-9_.][A-Za-z0-9_.-]{0,99}")      # a leading "-" wo
 EFFORTS = ("low", "medium", "high", "xhigh")
 CALLS = {"put": (TASK,), "turn": (TASK, SESSION), "get": (TASK,), "drop": (TASK, SESSION),
          "prune": (TASK,), "stop": (), "check": ()}
-DISABLED = ("apps", "plugins", "view_image", "browser_use", "computer_use", "image_generation", "multi_agent")
+DISABLED = ("apps", "plugins", "view_image", "browser_use", "computer_use", "image_generation", "multi_agent",
+            "memories")                                      # they would bring the words of one chat into another
 LIMIT = 50_000_000                                           # bytes one call may write
 SPACE = 1_000_000_000                                        # bytes that a turn may take from the disk
 ALIVE = re.compile(rb"^State:\t[^ZX].*^Uid:\t(\d+)\t\d+\t(\d+)", re.M | re.S)       # real and saved user

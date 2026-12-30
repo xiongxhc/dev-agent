@@ -330,6 +330,8 @@ def action_of(raw: dict) -> dict:
     for name in needed:
         if not raw[name] or not str(raw[name]).strip():
             raise Rejected(f"`{raw['action']}` needs `{name}`.")
+    if len(raw["updates"]) > 20:
+        raise Rejected("`updates` has too many entries, one answer can change at most 20 entries of the list.")
     if any(update["number"] is None and not (update["what"] or "").strip() for update in raw["updates"]):
         raise Rejected("An entry in `updates` without a number is a new one and needs `what`.")
     action = {name: raw[name] for name in ("action", "text", *needed, "updates")}

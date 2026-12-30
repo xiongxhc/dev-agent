@@ -21,6 +21,8 @@ _GOING = ("approved", "running", "waiting")
 _ENDED = ("done", "undone", "stuck", "replaced", "expired")
 _PATIENCE = 3600                           # seconds that writing a report can take
 _LONG = 3600                               # seconds a plan may wait before the approver hears of it
+_BEGINS = 1800                             # seconds in which a plan that nobody approved has to begin
+_NEEDED = "if it is still needed"          # ends a text that whoever asked has to read
 _LATER = 600                               # seconds to the next try of what could not be posted
 
 
@@ -183,12 +185,21 @@ class Plans:
                 why = f"Plan {stuck[0]} is stuck, so nothing was started." if stuck else (
                     f"Plan {done[-1]} was finished in the meantime, ask for a new plan.")
                 if not stuck:
-                    self._change_task(plan, "working", f"plan {done[-1]} is done")
+                    self._change_task(plan, "planned", f"plan {done[-1]} is done")
                 plan = self._end(plan, "undone", why, "was stopped")
+            elif plan.state in _GOING and self._too_late(plan):
+                self._change_task(plan, "planned", f"plan {name} did not begin in time")
+                plan = self._end(plan, "undone", "", f"did not begin in time, so nothing was done. Ask again {_NEEDED}")
             elif plan.state in _GOING:
                 plan = self._go_on(plan)
         if plan:
             self._tell(plan)
+
+    def _too_late(self, plan: Plan) -> bool:
+        """Whether a plan that nobody approved has not begun soon after it was wanted: the process had ended, or
+        nobody could tell whether it can run. Hours later a restart can hit people in a call."""
+        return (not self._shown(plan)["needs_approval"] and self._clock() - plan.created > _BEGINS
+                and not self._store.steps(plan.name) and self._store.get(f"undo {plan.name}") is None)
 
     def withdraw(self, name: str) -> None:
         """Notes that a plan at work has to be taken back, whatever is resumed before its next `run`. A
@@ -210,7 +221,7 @@ class Plans:
                 goes_on = f"Plan {older} goes on. " * bool(older)
                 with suppress(ValueError):  # approved in the last moment
                     self._end(plan, "expired", "", f"was not approved within {self._hours:g} hours and has expired. "
-                              f"{goes_on}Mention me and ask again if it is still needed", was="proposed")
+                              f"{goes_on}Mention me and ask again {_NEEDED}", was="proposed")
             elif plan.message_id is None and not self._halted(plan.task):
                 self._offer(plan)
         names = [plan.name for state in _GOING for plan in self._store.plans(state)]
@@ -246,7 +257,7 @@ class Plans:
             self._tell_wait(plan, text)
             return plan
         if state == "done":
-            self._change_task(plan, "working", f"plan {name} is done")
+            self._change_task(plan, "planned", f"plan {name} is done")     # the report can close it
             return self._end(plan, state, text, "is done" if self._halted(plan.task) else "")
         if state == "undone":
             by, (reason, _, rest) = self._replaced_by(plan), text.partition("\n")
@@ -387,8 +398,8 @@ class Plans:
         shown, key = self._shown(plan), self._key(plan)
         told = "\n\n".join(filter(None, [self.unapproved(plan), told.strip()]))
         if self._outbox.post(shown["chat_id"], told, key=key,
-                             mention={"stuck": [self._approver], "expired": self.askers(plan)}.get(
-                                 plan.state, re.findall(rf"^(\S+) {OVER}$", text, re.M)),
+                             mention=[self._approver] if plan.state == "stuck" else self.askers(plan)
+                             if how.endswith(_NEEDED) else re.findall(rf"^(\S+) {OVER}$", text, re.M),
                              session=shown["session"]):
             return
         self.not_told(plan)

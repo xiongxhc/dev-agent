@@ -12,11 +12,11 @@ from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 
-from devagent.operate.config import Config, ConfigError, Extensions, load, load_extensions
+from devagent.operate.config import Config, ConfigError, Extensions, Repository, load, load_extensions
 from devagent.operate.feishu import Feishu, FeishuError
 from devagent.operate.github import GitHub
 from devagent.operate.lanes import failure, threads
-from devagent.operate.operations import (MergePullRequest, MessageGroup, OpenPullRequest, Operation,
+from devagent.operate.operations import (Failed, MergePullRequest, MessageGroup, OpenPullRequest, Operation, Waiting,
                                          WaitForAnswer)
 from devagent.operate.outbox import Outbox
 from devagent.operate.records import STATES
@@ -92,6 +92,25 @@ def _key(path: Path, name: str) -> str:
     return key
 
 
+def _github(i: int, repository: Repository) -> GitHub:
+    try:
+        return GitHub(repository.slug, repository.token_file, branch=repository.branch)
+    except (ValueError, OSError) as error:
+        raise ConfigError(f"repositories[{i}]: {getattr(error, 'strerror', None) or error}") from None
+
+
+def _heads(config: Config) -> list[str]:
+    """What GitHub says against each repository: its name, its branch, the key, the network. `serve` does not ask,
+    because an outage there is no reason to stay away."""
+    problems = []
+    for i, repository in enumerate(config.repositories):
+        try:
+            _github(i, repository).head()
+        except (Failed, Waiting) as error:
+            problems.append(f"The repository {repository.slug}, branch {repository.branch}: {error}")
+    return problems
+
+
 class _Outage(str):
     """A problem that is over as soon as the chat can be told of it: Feishu gave no answer, so there is no code."""
 
@@ -124,7 +143,7 @@ def _prepare(config: Config, store: Store, worker: Worker, submit=None) -> tuple
         for i, repository in enumerate(config.repositories):
             _key(repository.token_file, f"repositories[{i}].token_file")
         feishu = Feishu(config.app_id, secret, bot=config.bot.id, tenant=config.tenant)
-        sources = [(each, GitHub(each.slug, each.token_file, branch=each.branch)) for each in config.repositories]
+        sources = [(each, _github(i, each)) for i, each in enumerate(config.repositories)]
         outbox = Outbox(feishu, store, bot=config.bot, approver=config.approver)
         extensions = load_extensions(config.extensions, config.raw, store)
         operations = registry(config, store, outbox, sources, extensions)
@@ -180,6 +199,7 @@ def _check(args, config: Config, store: Store) -> int:
         if service and (wrong := service.feishu.clock()):
             problems.append(wrong)
         behind = _behind(config, service) if service else []
+        problems += _heads(config) if service else []
     print("\n".join([*behind, *(problems or ["Nothing speaks against starting."])]))
     return 1 if problems else 0
 
