@@ -1232,6 +1232,14 @@ def test_after_a_day_it_is_given_up(world, monkeypatch):
     assert pass_by(world, 3 * 60) == [GIVEN_UP] and world.store.get("unfinished") == {}
 
 
+@pytest.mark.parametrize("hours, said", [(2, LATER), (25, GIVEN_UP)])
+def test_a_first_failure_long_after_the_request_is_said_too(world, hours, said):
+    world.say("publish port 8080", wait=False, **to_bot())  # and the process is down for so long
+    world.now += hours * 3600
+    assert restarted(world, BROKEN) == [said] and world.chat.posts[-1].reply_to == "om_1"
+    assert hours < 24 or world.store.get("unfinished") == {}
+
+
 def test_small_talk_that_could_not_be_checked_for_a_day_gets_no_word(world, monkeypatch):
     world.say("which port?", reply("Port 80."), **to_bot())
     monkeypatch.setattr(world.model, "turn", lambda *args: raising(BROKEN))

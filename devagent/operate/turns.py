@@ -123,10 +123,11 @@ class Turns:
                       session=work and work.session.id)
 
     def _say_over(self, batch: Batch, work: Work | None, error: Exception) -> None:
-        """Says that this is not tried again, to whoever heard that it would be."""
+        """Says that this is not tried again, to whoever heard that it would be or had written to the bot: with `work`
+        that is certain."""
         if work:
             self._stands(work, "planned", f"not finished: {error}")
-        if self.promised(batch):
+        if work or self.promised(batch):
             self._say_why(batch, "I could not finish this.", str(error), "Mention me and ask again.",
                           key=f"{batch.messages[-1].id}:answer")
 
