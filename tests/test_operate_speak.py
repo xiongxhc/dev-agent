@@ -203,6 +203,17 @@ def test_a_quote_with_a_mention_of_somebody_else_is_said_to_them(text, mentions,
     assert found.kind == kind and found.tasks == ((2,) if kind == "answer" else ())
 
 
+def test_what_was_judged_before_stays_apart_from_all_that_means_something_else():
+    pause, judged = Pause(), replace(ASK, meant=("other", 7))
+    pause.add(said("done"), judged, 100)
+    pause.add(said("8081 is open too"), ANSWER, 100)
+    pause.add(said("go on, please"), judged, 101)
+    first, second = pause.due(111)
+    assert texts([first, second]) == [(ALEX, "oc_team", ["done", "go on, please"]),
+                                      (ALEX, "oc_team", ["8081 is open too"])]
+    assert first.decision == judged and second.decision == ANSWER
+
+
 @pytest.mark.parametrize("later, joins", [(10, True), (-10, True), (11, False), (-11, False), (8 * 3600, False)])
 def test_after_a_gap_only_what_was_written_together_joins(later, joins):
     """A whole day is handed over within a second then."""

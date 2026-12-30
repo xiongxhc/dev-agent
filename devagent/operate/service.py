@@ -47,7 +47,8 @@ class Service(Commands):
         self.plans = Plans(store, outbox, registry, approver=config.approver.id, hours=config.limits.plan_hours,
                            halted=self.halted, report=self._report, clock=clock)
         self.turns = Turns(config, store, feishu, outbox, worker, sources, self.plans, extensions,
-                           run_plan=self._run_plan, halted=self._cuts_off, later=self._tried_again, clock=clock)
+                           run_plan=self._run_plan, halted=self._cuts_off, judged=self._judged,
+                           later=self._tried_again, clock=clock)
         self.inbox, self._pause = Inbox(store, feishu, clock, outbox.kept), Pause(config.limits.pause_seconds)
         # When the last `stop` and the last `resume` were written. They are also in memory, because `stop` has to
         # work when the store does not.
@@ -222,9 +223,8 @@ class Service(Commands):
             stops = decision.kind == "stop" and m.sender == self.config.approver.id
             self._on("stop" if stops else "chat", lambda: command(m), m)
         else:
-            for each in self.inbox.joins(m) if decision.kind != "ignore" else ():
+            for each in self.inbox.joined(m, decision) if decision.kind != "ignore" else [(m, decision)]:
                 self._pause.add(*each, self.clock())
-            self._pause.add(m, decision, self.clock())
 
     def _meant(self, m: Message, decision: Decision) -> Decision:
         """The decision, or another one where a text only looks like a command, or looks like none and is meant as
@@ -398,9 +398,12 @@ class Service(Commands):
                 f"{who} stopped task {number} before this was finished. Please ask again if it is still needed.",
                 *batch.messages, keep=True)
 
+    def _judged(self, batch: Batch) -> None:
+        self.inbox.judged(batch.messages, batch.decision.meant)
+
     def _tried_again(self, batch: Batch, error: Exception, task: int | None) -> bool:
         limit = [error.task] if isinstance(error, Paused) else []
-        return self.inbox.later(batch.messages, self.turns.went, limit, task)
+        return self.inbox.later(batch.messages, self.turns.went, limit, task, batch.decision.meant)
 
     def _say_stopped(self, batch: Batch) -> None:
         """Once for each chat, and once for each person who may have answered a question or was told that it goes on by

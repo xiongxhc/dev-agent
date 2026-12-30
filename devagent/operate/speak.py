@@ -31,6 +31,7 @@ class Decision:
     kind: str                              # one of _ORDER, or approval, stop, resume, tasks, quiet
     reason: str                            # for the log, never text from the chat
     tasks: tuple[int, ...] = ()            # that wait for the sender, if this may be the answer
+    meant: tuple = ()                      # what it means and for which task, once that was judged
 
 
 def decide(m: Message, view: View, *, is_filter: Callable[[str], bool],
@@ -99,21 +100,22 @@ class Batch:
 
 
 class Pause:
-    """Keeps what one person writes in one chat together until they pause.
+    """Keeps what one person writes in one chat together until they pause. What was judged at an earlier try stays apart
+    from all that means something else.
 
     The listener adds and the service takes what is due, each on its own thread.
     """
 
     def __init__(self, seconds: float = 10):
         self.seconds = seconds
-        self._open: dict[tuple[str, str], tuple[float, Batch]] = {}
+        self._open: dict[tuple[str, str, tuple], tuple[float, Batch]] = {}
         self._lock = threading.Lock()
 
     def add(self, m: Message, decision: Decision, now: float) -> bool:
         """False when an ignored message has no open batch to join, or is for someone else."""
-        key = m.sender, m.chat_id
+        key = m.sender, m.chat_id, decision.meant
         with self._lock:
-            _, batch = self._open.get(key) or (now, Batch(*key, decision, []))
+            _, batch = self._open.get(key) or (now, Batch(m.sender, m.chat_id, decision, []))
             # After a gap a whole day can arrive at once, so what counts is when it was written. An ignored message
             # never mentions the bot, so any mention is someone else.
             near = any(abs(m.created - each.created) <= self.seconds for each in batch.messages)

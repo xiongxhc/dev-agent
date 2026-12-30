@@ -9,6 +9,7 @@ import logging
 import time
 from collections.abc import Callable, Iterable
 from contextlib import contextmanager, suppress
+from dataclasses import replace
 from math import inf
 from threading import Lock
 
@@ -45,11 +46,13 @@ class Turns:
     def __init__(self, config: Config, store: Store, feishu: Feishu, outbox: Outbox, worker: Worker,
                  sources: list[tuple[Repository, GitHub]], plans: Plans, extensions: Extensions, *,
                  run_plan: Callable[[str], None], halted: Callable[[int | None], bool],
-                 later: Callable[[Batch, Exception, int | None], bool], clock: Callable[[], float] = time.time):
-        """`later` gets work that failed, with its task, and says whether it is tried again."""
+                 judged: Callable[[Batch], None], later: Callable[[Batch, Exception, int | None], bool],
+                 clock: Callable[[], float] = time.time):
+        """`judged` keeps what a batch means for its next try. `later` gets work that failed, with its task, and says
+        whether it is tried again."""
         self.config, self.store, self.feishu, self.outbox, self.worker = config, store, feishu, outbox, worker
         self.plans, self.extensions, self.run_plan, self.halted, self.clock = plans, extensions, run_plan, halted, clock
-        self.later = later
+        self.judged, self.later = judged, later
         self.calls, self.entries = Calls(store, config, clock), Entries(config, store, outbox)
         self.folders = Folders(store, worker, sources)
         self.context = Context(config, store, feishu, plans, extensions, self.folders.editable)
@@ -234,10 +237,12 @@ class Turns:
 
     def _meaning(self, batch: Batch) -> tuple[str, int | None]:
         """not_for_me, answer or other, and the task that waits for the sender if it is about one. What was
-        addressed to the bot is never not_for_me."""
+        addressed to the bot is never not_for_me. It is judged once, every later try keeps to that."""
         kind, tasks = batch.decision.kind, batch.decision.tasks
-        if kind == "ask" and not tasks:
-            return "other", None
+        if kind == "ask" and not tasks and not batch.decision.meant:
+            batch.decision = replace(batch.decision, meant=("other", None))
+        if batch.decision.meant:
+            return batch.decision.meant
         sender, chat_id = batch.sender, batch.chat_id
         waiting = [f"Task {task}, asked {self.outbox.name(sender, chat_id)}: {self.store.wait(task, sender).what}"
                    for task in self._waiting(batch)]
@@ -254,10 +259,15 @@ class Turns:
                 return "other", only       # the turn finds out itself what is wrong, and says it
             raise
         log.info("Message %s is %s", batch.messages[-1].id, found["meaning"])
-        if found["meaning"] == "not_for_me":
-            return "other" if kind == "ask" else "not_for_me", None
-        task = found["task"] or (only if found["meaning"] == "answer" else None)       # `other` can be a new request
-        return found["meaning"], task if task in tasks else None
+        meant = "other", None
+        if found["meaning"] != "not_for_me":
+            task = found["task"] or (only if found["meaning"] == "answer" else None)   # `other` can be a new request
+            meant = found["meaning"], task if task in tasks else None
+        elif kind != "ask":
+            return "not_for_me", None
+        batch.decision = replace(batch.decision, meant=meant)
+        self.judged(batch)
+        return meant
 
     def _waiting(self, batch: Batch) -> tuple[int, ...]:
         return self.store.waits(batch.chat_id, batch.messages[-1].created).get(batch.sender, ())
@@ -267,6 +277,7 @@ class Turns:
         if (task not in self._waiting(batch)
                 or not self.store.answer_wait(task, batch.sender, batch.messages[-1].id)):
             return False                   # answered by an earlier message
+        batch.decision = replace(batch.decision, meant=("other", task))        # it answers no newer question as well
         question = self.store.wait(task, batch.sender).what
         for plan in self.store.plans("waiting"):
             if plan.task == task and any(item["args"].get("what") == question for item in plan.operations):

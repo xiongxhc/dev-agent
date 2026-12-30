@@ -919,16 +919,18 @@ def test_a_command_that_was_only_saved_runs_after_a_restart(world):
 
 
 @pytest.mark.parametrize("by_plan", [False, True])
-def test_an_awaited_answer_that_was_noted_is_not_lost(world, by_plan):
+def test_an_awaited_answer_that_was_noted_is_not_lost(world, monkeypatch, by_plan):
     waiting_plan(world) if by_plan else add_task(world)
     question = "Shall I go on?"
     if by_plan:                            # the plan goes on by itself
         world.store._run("UPDATE plans SET operations = ?", json.dumps(
             [{"name": "open_port", "args": {"port": "8080", "what": question}}]))
     wait_for(world, 1, ALEX, question)
-    world.say("yes", wait=False)
-    assert world.store.answer_wait(1, ALEX, f"om_{world.count}")   # and the process ends right after it
-    said = restarted(world, *[] if by_plan else [meant("not_for_me"), reply("Then I go on.")])
+    noted = world.store.answer_wait
+    monkeypatch.setattr(world.store, "answer_wait", lambda *args: noted(*args) and raising(Killed()))
+    with pytest.raises(Killed):
+        world.say("yes", meant())
+    said = restarted(world, *[] if by_plan else [reply("Then I go on.")])
     assert said == ([] if by_plan else ["Then I go on."])
 
 
@@ -1082,12 +1084,64 @@ def test_a_call_that_fails_after_the_awaited_answer_is_not_the_end_of_the_work(w
     assert world.say("done, 8080 is open", meant(), BROKEN) == [LATER]
     assert pass_by(world, 4) == [] and world.store.wait(1, ALEX).answered_by == "om_2"
     assert world.store.task(1).next == "paused: The model did not finish this turn."
-    [plan] = pass_by(world, 4, meant(), propose())
+    [plan] = pass_by(world, 4, propose())
     assert plan.startswith("Plan 1a") and world.chat.posts[-1].mention == [SAM.id]
     assert world.say("approve 1a", reply("Port 8080 is open."), sender=SAM.id) == [
         "Plan 1a is approved.", "Port 8080 is open."]
     assert pass_by(world, 16 * 60) == [] and restarted(world) == []
     assert world.registry["open_port"].log == ["open 8080"] and world.store.get("unfinished") == {}
+
+
+def two_questions(world):
+    """Tasks 1 and 2 both wait for Alex."""
+    world.registry["open_port"] = Port()
+    for person, port in ((SAM.id, "8080"), (KIM, "8081")):
+        world.say(f"publish port {port}", question(ALEX, f"Can you open port {port}?"), **to_bot(sender=person))
+
+
+def test_the_next_try_keeps_to_the_first_judgement_and_closes_no_other_question(world):
+    two_questions(world)
+    assert world.say("done", meant(), BROKEN) == [LATER]
+    assert pass_by(world, 8, reply("I publish it.")) == ["I publish it."]        # one call, without a second check
+    assert world.store.wait(2, ALEX).answered_by is None
+    assert world.say("8081 is open too", meant("answer", 2), reply("Thanks.")) == ["Thanks."]
+
+
+def test_what_was_promised_is_not_taken_for_small_talk_at_the_next_try(world):
+    world.say("which port?", reply("Port 80."), **to_bot())
+    assert world.say("and on the test host?", meant("other", None), BROKEN) == [LATER]
+    assert pass_by(world, 8, reply("Port 81.")) == ["Port 81."]
+
+
+def test_an_answer_to_another_question_is_heard_beside_the_work_that_failed(world, monkeypatch):
+    two_questions(world)
+    assert world.say("done", meant(), BROKEN) == [LATER]
+    assert world.say("8081 is open too", meant("answer", 2), BROKEN) == [LATER]
+    assert "Judge only what the sender of the last message wrote" in world.model.prompts[-2]
+    tries = []
+    with monkeypatch.context() as patch:
+        patch.setattr(world.model, "turn", lambda id, prompt, *more: tries.append(prompt) or raising(BROKEN))
+        assert pass_by(world, 60) == [] and len(tries) == 2             # still one call for each try
+    first, second = pass_by(world, 70, propose(), propose("8081"))
+    assert first.startswith("Plan 1a") and second.startswith("Plan 2a")
+
+
+def test_the_next_try_of_an_answer_answers_no_newer_question_of_its_task(world):
+    ask_alex(world)
+    assert world.say("done, 8080 is open", meant(), BROKEN) == [LATER]
+    world.say("ask Alex for the host too", meant("other"), question(ALEX, "Which host?"), sender=SAM.id)
+    assert pass_by(world, 8, reply("I wait for the host.")) == ["I wait for the host."]
+    assert [wait.what for wait in world.store.questions(1)] == ["Which host?"]
+
+
+def test_a_request_that_failed_is_not_lost_behind_the_answer_to_a_plan(world):
+    waiting_plan(world)
+    world.store._run("UPDATE plans SET operations = ?", json.dumps(
+        [{"name": "open_port", "args": {"port": "8080", "what": "Shall I go on?"}}]))
+    wait_for(world, 1, ALEX)
+    assert world.say("which port has mail?", meant("other", None), BROKEN, **to_bot()) == [LATER]
+    assert world.say("yes", meant()) == [] and world.store.wait(1, ALEX).answered_by       # the plan goes on
+    assert pass_by(world, 8, reply("Port 25.")) == ["Port 25."]
 
 
 def in_order(world, *texts):
@@ -1145,11 +1199,13 @@ def test_an_outage_costs_one_call_for_each_try_and_then_everybody_gets_an_answer
 def test_an_outage_of_20_hours_uses_up_none_of_the_calls_of_the_task(world, monkeypatch):
     ask_alex(world)
     assert world.say("done, 8080 is open", meant(), BROKEN) == [LATER]
+    tries = []
     with monkeypatch.context() as patch:
-        patch.setattr(world.model, "turn", lambda *args: raising(BROKEN))
+        patch.setattr(world.model, "turn", lambda id, prompt, *more: tries.append(prompt) or raising(BROKEN))
         assert pass_by(world, 20 * 60) == []
+    assert len(tries) > 20 and not any("Decide only whether" in prompt for prompt in tries)
     assert world.store.task(1).next == "paused: The model did not finish this turn."
-    [plan] = pass_by(world, 65, meant(), propose())
+    [plan] = pass_by(world, 65, propose())
     assert plan.startswith("Plan 1a") and world.store.get("calls:1")["count"] == 1
 
 
@@ -1194,7 +1250,7 @@ def test_an_answer_at_the_limit_of_the_day_waits_for_new_calls_and_not_for_a_per
     assert pass_by(world, 14 * 60) == [] and len(world.model.prompts) == calls       # not one call to find out
     if by == "resume":
         assert world.say("resume", **to_bot(sender=SAM.id)) == ["I can use the model again today." + AGAIN]
-    [plan] = pass_by(world, 3 if by == "resume" else 65, meant(), propose())
+    [plan] = pass_by(world, 3 if by == "resume" else 65, propose())
     assert plan.startswith("Plan 1a") and world.store.get("unfinished") == {}
     world.store.close()
 
@@ -1231,14 +1287,14 @@ def test_a_task_at_its_limit_waits_for_its_own_resume_and_holds_up_nothing_else(
     assert world.say("which port?", reply("Port 80."), **to_bot()) == ["Port 80."]
     assert pass_by(world, 60) == []
     world.say("resume 1", sender=SAM.id, **to_bot())
-    assert pass_by(world, 3, meant(), reply("Port 81 then.")) == ["Port 81 then."]
+    assert pass_by(world, 3, reply("Port 81 then.")) == ["Port 81 then."]
     world.store.close()
 
 
 def test_a_task_that_gets_no_more_calls_for_a_day_is_given_up(tmp_path):
     world = at_its_limit(tmp_path)
     assert pass_by(world, 23 * 60) == []
-    [said] = pass_by(world, 65, meant())
+    [said] = pass_by(world, 65)
     assert said.startswith("I could not finish this. The limit of 1 model calls for one task is reached. Sam can let ")
     assert said.endswith("`resume 1`. Mention me and ask again.") and world.store.get("unfinished") == {}
     world.store.close()
@@ -1303,10 +1359,10 @@ def test_a_restart_in_between_changes_nothing(world):
     ask_alex(world)
     assert world.say("done, 8080 is open", meant(), BROKEN) == [LATER]
     assert restarted(world) == []                           # it is a minute later now
-    assert pass_by(world, 6, meant(), BROKEN) == []
+    assert pass_by(world, 6, BROKEN) == []
     world.restart()
     world.service.start()
-    [plan] = pass_by(world, 20, meant(), propose())
+    [plan] = pass_by(world, 20, propose())
     assert plan.startswith("Plan 1a") and world.store.get("unfinished") == {}
 
 

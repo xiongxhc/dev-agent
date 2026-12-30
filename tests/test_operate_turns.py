@@ -136,7 +136,8 @@ class Bench:
                       report=lambda plan, outcome: None, clock=clock)
         self.turns = Turns(config, self.store, self.chat, outbox, self.model, [(config.repositories[0], self.web)],
                            plans, Extensions([], {"service": ("Is it running? web or mail", self.look)}, self.look),
-                           run_plan=self.ran.append, halted=self.halted, later=self.later, clock=clock)
+                           run_plan=self.ran.append, halted=self.halted, judged=lambda batch: None,
+                           later=self.later, clock=clock)
 
     def halted(self, task):
         return bool(self.stopped & {None, task}) or bool(task) and self.store.task(task).state == "dropped"
@@ -1351,7 +1352,7 @@ def test_the_list_says_why_a_task_is_paused_until_it_goes_on(bench):
     waiting_task(bench)
     assert bench.ask("10.0.0.5", meant("answer"), BROKEN, kind="answer", tasks=(1,)) == [LATER]
     assert on_the_list(bench) == ("working", "paused: The model took too long.")
-    assert bench.again(meant("answer"), reply("I publish it\ntomorrow.")) == ["I publish it\ntomorrow."]
+    assert bench.again(reply("I publish it\ntomorrow.")) == ["I publish it\ntomorrow."]
     assert on_the_list(bench) == ("planned", "I publish it tomorrow.")
     assert bench.ask("do it now", BROKEN, parent="om_bot2") == [LATER]
     assert on_the_list(bench) == ("working", "paused: The model took too long.")

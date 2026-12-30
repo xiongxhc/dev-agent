@@ -31,7 +31,8 @@ class Inbox:
         self._refused: dict[str, int] = {}     # chat -> polls in a row that failed
         # ID -> what was decided, and once the work on it has begun, since when and the last ID of its batch. After
         # work that failed: when, how often, how often `alone`, whether it `waits` for its next try, and at a `limit`
-        # in a list the task whose calls are used up, None for the day. `task` is the one that the work was for.
+        # in a list the task whose calls are used up, None for the day. `task` is the one that the work was for, and
+        # `meant` how the messages were judged.
         self._open: dict[str, dict] = store.get("unfinished", {})
         self._lock = RLock()
 
@@ -160,7 +161,13 @@ class Inbox:
         begun = {"since": self._clock(), "last": messages[-1].id}
         self._change({m.id: self._open[m.id] | begun for m in messages if m.id in self._open})
 
-    def later(self, messages: list[Message], went: float, limit: list[int | str | None], task: int | None) -> bool:
+    def judged(self, messages: list[Message], meant: tuple) -> None:
+        """Notes how these were judged, and every later try keeps to it. A second look could find something else, and
+        whoever heard that it is tried again would wait in vain."""
+        self._change({m.id: self._open[m.id] | {"meant": [*meant]} for m in messages if m.id in self._open})
+
+    def later(self, messages: list[Message], went: float, limit: list[int | str | None], task: int | None,
+              meant: tuple = ()) -> bool:
         """Notes that the work on these failed, and gives whether it is tried again: for a day, unless it fails `alone`
         while other work goes through. `went` is when that was the case last."""
         def most(name: str) -> float:
@@ -171,7 +178,7 @@ class Inbox:
             return False
         # It came to no plan, so a later one of this person is not its own.
         failed = {"since": 0, "failed": now, "tries": most("tries") + 1, "alone": alone, "waits": True, "limit": limit,
-                  "task": task}
+                  "task": task, "meant": [*meant]}
         self._change({m.id: self._open[m.id] | failed for m in messages if m.id in self._open})
         return True
 
@@ -190,14 +197,22 @@ class Inbox:
             if entry["limit"]:
                 return not missing(*entry["limit"]) or now - entry["noted"] > _DAY
             pause = _AGAIN[0 if works else min(entry["tries"], len(_AGAIN)) - 1]
-            return (works or entry["from"] == failed[0]["from"]) and entry["failed"] + pause <= now
+            first = works or (entry["from"], entry["meant"]) == (failed[0]["from"], failed[0]["meant"])
+            return first and entry["failed"] + pause <= now
         return self._take_up(comes)
 
-    def joins(self, m: Message) -> list[tuple[Message, Decision]]:
-        """What failed of the same person in the same chat. Their next message takes it along, but not to a task at its
-        limit: what they want now can be something else."""
-        return self._take_up(lambda entry: entry["from"] == [m.sender, m.chat_id]
-                             and not any(isinstance(task, int) for task in entry["limit"]))
+    def joined(self, m: Message, decision: Decision) -> list[tuple[Message, Decision]]:
+        """This message after what it takes along: what failed of the same person in the same chat, but not to a task at
+        its limit, what they want now can be something else. A message that can answer an open question has to be
+        judged first, every other one goes with what failed last."""
+        def comes(entry: dict) -> bool:
+            return (entry.get("waits", False) and entry["from"] == [m.sender, m.chat_id]
+                    and not any(isinstance(task, int) for task in entry["limit"]))
+
+        failed = [entry for entry in list(self._open.values()) if comes(entry)]
+        if failed and not (decision.tasks or decision.meant):
+            decision = replace(decision, meant=tuple(max(failed, key=lambda entry: entry["failed"])["meant"]))
+        return [*self._take_up(lambda entry: comes(entry) and entry["meant"] == [*decision.meant]), (m, decision)]
 
     def task_of(self, messages: list[Message]) -> int | None:
         """The task that the last try was for, when it is the same for all of these."""
@@ -226,13 +241,12 @@ class Inbox:
     def _left(self, which: Callable[[dict], bool]) -> list[tuple[Message, Decision]]:
         found = []
         for id, entry in [(id, entry) for id, entry in self._open.items() if which(entry)]:
-            m, decision = self._store.message(id), Decision(entry["kind"], entry["reason"], tuple(entry["tasks"]))
-            if m is None or self._went_out(m, entry) or self._a_plan_goes_on(m, decision):
+            m, meant = self._store.message(id), tuple(entry.get("meant", ()))
+            if m is None or self._went_out(m, entry) or self._a_plan_goes_on(m, entry):
                 self._change({id: None})
                 continue
-            if any(self._answered(m, task) for task in decision.tasks):
-                decision = replace(decision, kind="ask")   # nobody waits for it any more, but it is no small talk
-            found.append((m, decision))
+            kind = "ask" if meant else entry["kind"]       # it was judged to be for the bot, so it is no small talk
+            found.append((m, Decision(kind, entry["reason"], tuple(entry["tasks"]), meant)))
         return found
 
     def _went_out(self, m: Message, entry: dict) -> bool:
@@ -244,13 +258,9 @@ class Inbox:
         return bool(entry.get("since")) and any(plan.asked_by == m.sender and plan.created >= entry["since"]
                                                 for state in PLAN_STATES for plan in self._store.plans(state))
 
-    def _answered(self, m: Message, task: int) -> bool:
-        wait = self._store.wait(task, m.sender)
-        return wait is not None and wait.answered_by == m.id
-
-    def _a_plan_goes_on(self, m: Message, decision: Decision) -> bool:
-        """Whether this was the answer that a plan had asked for. The plan goes on without the message."""
-        return any(item["args"].get("what") == self._store.wait(task, m.sender).what
-                   for task in decision.tasks if self._answered(m, task)
-                   for state in PLAN_STATES for plan in self._store.plans(state) if plan.task == task
+    def _a_plan_goes_on(self, m: Message, entry: dict) -> bool:
+        """Whether its batch was the answer that a plan had asked for. The plan goes on without the messages."""
+        last, waits = entry.get("last", m.id), [self._store.wait(task, m.sender) for task in entry["tasks"]]
+        return any(item["args"].get("what") == wait.what for wait in waits if wait and wait.answered_by == last
+                   for state in PLAN_STATES for plan in self._store.plans(state) if plan.task == wait.task
                    for item in plan.operations)
