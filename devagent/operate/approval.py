@@ -31,6 +31,16 @@ def parse_command(text: str) -> Command | None:
     return Command(_KINDS[found[1]], found[2]) if found else None
 
 
+def looks_like_a_plan(text: str) -> bool:
+    """Whether words of the model could pass for the message of a plan: they say how one is approved, or begin like
+    one and ask for approval. The approver could read them and approve something else."""
+    words = re.sub(r"[^\w\s]|_", "", unicodedata.normalize("NFKC", text)).lower()
+    name = r"[0-9]{1,6}\s*[a-z](?![a-z0-9])"
+    approve = "|".join(word for word, kind in _KINDS.items() if kind == "approve")
+    return bool(re.search(rf"(?:{approve})\s*{name}", words) or re.search(rf"^\s*plan\s*{name}", words, re.M)
+                and re.search(rf"(?<![a-z])(?:{approve})(?![a-z])", words))
+
+
 def refusal(command: Command, message: Message, plan: Plan | None, *, approver: str, now: float,
             shown: float | None, hours: float = 24) -> str | None:
     """Why this approval or rejection does not count, None when it does.
