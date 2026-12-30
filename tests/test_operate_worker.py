@@ -1,3 +1,4 @@
+import hashlib
 import io
 import json
 import os
@@ -8,6 +9,7 @@ import tarfile
 import threading
 import time
 import tracemalloc
+from pathlib import Path
 
 import pytest
 
@@ -917,6 +919,13 @@ def test_a_busy_or_a_slow_worker_says_so(launcher, made, call, code, text):
     assert str(caught.value) == text
 
 
+def test_prune_names_whole_days_and_says_when_something_stayed(launcher, made):
+    launcher.does("prune", "sys.exit(sys.argv[-1] != '30')")
+    made.prune(30.4)
+    with pytest.raises(WorkerError, match="did not delete"):
+        made.prune(0.2)
+
+
 @pytest.mark.parametrize("code, text", [
     (75, "The worker is busy with another turn."), (124, "The model took too long and was stopped."),
     (123, "The work used too much space on the disk and was stopped.")])
@@ -928,6 +937,7 @@ def test_a_turn_that_the_launcher_ended_says_why(launcher, made, code, text):
 
 
 FAILED = ["The check of the worker failed."]
+SUM = hashlib.sha256(Path(worker.__file__).with_name("launcher.py").read_bytes()).hexdigest()
 
 
 @pytest.mark.parametrize("output, code, problems", [
@@ -942,8 +952,16 @@ FAILED = ["The check of the worker failed."]
     ('{"login": true, "problems": null}', 0, FAILED), ('{"login": true, "problems": {}}', 0, FAILED),
 ], ids=range(17))
 def test_only_a_clean_check_is_empty(launcher, made, output, code, problems):
-    launcher.prints("check", output, code=code)
+    launcher.prints("check", output.replace("{", f'{{"launcher": "{SUM}", ', 1), code=code)
     assert made.check() == problems
+
+
+@pytest.mark.parametrize("told", ["", '"launcher": "0123", '], ids=["from before", "another one"])
+def test_a_launcher_of_another_version_is_named(launcher, made, told):
+    """It holds the limits, and an update of the service does not replace it."""
+    launcher.prints("check", f'{{{told}"version": "0.167.0", "login": true, "problems": []}}')
+    assert made.check() == ["The launcher on this machine is another version than this service, install launcher.py "
+                            "again."]
 
 
 def test_a_check_without_a_launcher_is_not_safe():

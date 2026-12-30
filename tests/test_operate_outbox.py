@@ -440,6 +440,14 @@ def test_two_calls_at_the_same_time_send_once(outbox, chat, broken):
     assert texts(chat) == ["1"]
 
 
+def test_a_post_that_cannot_be_noted_still_gives_its_message(outbox, store, monkeypatch, caplog):
+    """It is out. An error would say the opposite, and somebody would do the work before it again."""
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "mark_sent", lambda *args: 1 / 0)
+        assert outbox.post("oc_group", "Port 80", key="1", keep=True) == "om_bot1"
+    assert "ZeroDivisionError" in caplog.text and "Port 80" not in caplog.text and not outbox.kept("1")
+
+
 def test_only_what_should_be_is_kept(outbox, broken):
     broken["oc_group"] = NO_ANSWER
     outbox.post("oc_group", "Plan 7a", key="7a")

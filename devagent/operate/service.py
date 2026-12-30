@@ -116,9 +116,8 @@ class Service(Commands):
                 self._idle.set()
             if kind and m and lane != "say":
                 self._later(self._wrong(kind), *messages, what="error", keep=True)
-            elif (not kind or lane == "say") and given != [True] and not (m and m.id in self._dropped):
-                # What is not ended the next process takes up. On `say` the work was done before, only a word is
-                # missing.
+            elif not kind and given != [True] and not (m and m.id in self._dropped):
+                # What is not ended the next process takes up, also a message whose answer could not go out.
                 failure(lambda: self.inbox.end(messages), subject)
             with self._deciding:
                 self._at_work.discard(lane)
@@ -373,7 +372,10 @@ class Service(Commands):
         new.replace(path)
 
     def _prune(self) -> None:
-        self.store.prune(self.clock() - self.config.limits.keep_days * 86400)
+        """What people wrote is also in the conversations of the model. They are deleted between two turns."""
+        days = self.config.limits.keep_days
+        self.store.prune(self.clock() - days * 86400)
+        self._on("turn", lambda: self.worker.prune(days))
 
     def _work(self, batch: Batch) -> bool | None:
         try:

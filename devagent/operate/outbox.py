@@ -11,6 +11,7 @@ from threading import Lock
 
 from .config import Person
 from .feishu import FeishuError
+from .lanes import failure
 from .records import Message
 from .worker import secret_like
 
@@ -194,13 +195,17 @@ class Outbox:
             message_id = FeishuError("others wait before it") if pauses is None else (
                 self._try(chat_id, send, pauses))
             if isinstance(message_id, str):
-                # Marked last: cut off in between, it is sent again and Feishu gives the same message.
-                self._store.add_message(Message(
-                    message_id, chat_id, self._bot.id, shown, self._clock(),
-                    frozenset(person for person, _ in people), reply_to,
-                    private=chat_id == self._store.get("private_chat"), from_bot=True))
-                self._store.mark_sent(key, message_id, session)
+                # It is out, also when that cannot be noted: an error always means that nothing went out.
+                failure(lambda: self._note(message_id, chat_id, shown, key, people, reply_to, session),
+                        f"The note about message {message_id}")
             return message_id
+
+    def _note(self, message_id, chat_id, shown, key, people, reply_to, session) -> None:
+        """Marked last: cut off in between, it is sent again and Feishu gives the same message."""
+        self._store.add_message(Message(
+            message_id, chat_id, self._bot.id, shown, self._clock(), frozenset(person for person, _ in people),
+            reply_to, private=chat_id == self._store.get("private_chat"), from_bot=True))
+        self._store.mark_sent(key, message_id, session)
 
     def _refuse(self, chat_id: str, key: str, kind: str) -> None:
         """Tells the approver once, without the text. The key can hold the text, so it is not named."""

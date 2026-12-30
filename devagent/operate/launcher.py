@@ -9,8 +9,9 @@ What lies in a task's folder was written by a model and is hostile. Files travel
     turn <id> [<codex session>]    runs one Codex turn there, stdin {"prompt", "schema", "model", "effort"}
     get <id>                       writes a tar of <root>/<id>/work/repo to stdout, links as links
     drop <id> [<codex session>]    deletes the folder and the session, also its text in Codex's databases
+    prune <days>                   deletes the folders and sessions that were not used for so many days
     stop                           ends the running turn with everything it started
-    check                          prints {"version", "login", "problems"}
+    check                          prints {"version", "login", "problems", "launcher": the checksum of this file}
 
 The settings are a JSON file that only root may write: "root", "codex" (its install folder), "hidden" (what
 the sandbox must not reach), "turn_seconds" and, if wanted, "user". That is the name of a user who runs nothing
@@ -24,6 +25,7 @@ Exit codes: 2 the call cannot be used and nothing was done, 75 another call work
 """
 
 import fcntl
+import hashlib
 import io
 import json
 import os
@@ -46,7 +48,7 @@ SESSION = re.compile(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 MODEL = re.compile(r"[A-Za-z0-9_.][A-Za-z0-9_.-]{0,99}")      # a leading "-" would be an option for Codex
 EFFORTS = ("low", "medium", "high", "xhigh")
 CALLS = {"put": (TASK,), "turn": (TASK, SESSION), "get": (TASK,), "drop": (TASK, SESSION),
-         "stop": (), "check": ()}
+         "prune": (TASK,), "stop": (), "check": ()}
 DISABLED = ("apps", "plugins", "view_image", "browser_use", "computer_use", "image_generation", "multi_agent")
 LIMIT = 50_000_000                                           # bytes one call may write
 SPACE = 1_000_000_000                                        # bytes that a turn may take from the disk
@@ -372,6 +374,23 @@ def _drop(root, task, session, codex, lock, own_user):
             raise End(1, "Codex could not delete the session, only its file is gone")
 
 
+def _prune(root, days, codex, lock, own_user):
+    """Every folder and every session by its age. The caller does not know all sessions: a first turn that was ended
+    leaves one, with all that people wrote in it."""
+    before, failed = time.time() - days * 86400, None
+    for task in [path for path in root.iterdir() if TASK.fullmatch(path.name)]:
+        if max(path.stat().st_mtime for path in (task, task / "schema.json") if path.exists()) < before:
+            _aside(root, task)
+    for path in list((Path.home() / ".codex/sessions").rglob("*.jsonl*")):
+        if (session := SESSION.search(path.name)) and path.exists() and path.stat().st_mtime < before:
+            try:
+                _drop(root, root / "none", session[0], codex, lock, own_user)
+            except End as end:                               # the others go all the same
+                failed = end
+    if failed:
+        raise failed
+
+
 def _check(root, config, stdout):
     """Works beside a turn, so it cannot use the lock. A process that left its group, or that stays because this
     launcher was killed, is not ended here. With a "user" in the settings no new turn starts until it is gone."""
@@ -405,7 +424,7 @@ def _check(root, config, stdout):
     except ValueError:
         problems.append(f"the sandbox test did not run: {error[-300:] or code}")
     result = {"version": run(codex, "--version")[1], "login": run(codex, "login", "status")[0] == 0,
-              "problems": problems}
+              "problems": problems, "launcher": hashlib.sha256(Path(__file__).read_bytes()).hexdigest()}
     stdout.write(json.dumps(result).encode() + b"\n")
 
 
@@ -436,12 +455,14 @@ def main(argv, *, settings=Path("/etc/dev-agent-worker.json"), stdin, stdout) ->
         if call == "get":
             with _locked(root, own_user), _limit(config["turn_seconds"]):
                 _get(task, stdout)
-        elif call in ("put", "drop"):
+        elif call in ("put", "drop", "prune"):
             with _locked(root, own_user) as lock, _limit(config["turn_seconds"]):
                 (root / "old").mkdir(exist_ok=True)
                 try:
                     if call == "put":
                         _put(root, task, stdin)
+                    elif call == "prune":
+                        _prune(root, int(values[0]), config["codex"], lock, own_user)
                     else:
                         _drop(root, task, *values[1:] or [None], config["codex"], lock, own_user)
                 finally:

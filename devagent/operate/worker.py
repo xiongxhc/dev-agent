@@ -4,6 +4,7 @@ The worker runs a model as another Linux user. Everything that comes back from i
 until it is checked here. Files travel as a tar that is read in memory and never unpacked to disk.
 """
 
+import hashlib
 import io
 import json
 import os
@@ -20,7 +21,7 @@ from collections import Counter
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from itertools import accumulate
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 
 from devagent.operate.records import STATES, Rejected
 
@@ -549,6 +550,11 @@ class Worker:
         if self._call("drop", str(id), *([session] if session else []))[0]:
             raise WorkerError("The worker did not delete the folder.")
 
+    def prune(self, days: float) -> None:
+        """Deletes the folders and sessions that were not used for so long. Work that goes on later gets new ones."""
+        if self._call("prune", str(max(1, round(days))), seconds=self._seconds)[0]:
+            raise WorkerError("The worker did not delete all that is old.")
+
     def check(self) -> list[str]:
         """What speaks against working now. Only an empty list means that it is safe."""
         failed = ["The check of the worker failed."]
@@ -561,4 +567,9 @@ class Worker:
         if type(login) is not bool or type(problems) is not list:
             return failed
         problems = [str(problem) for problem in problems] + ["The model is not logged in."] * (not login)
+        # An update of this package does not replace the program that holds the limits.
+        packaged = hashlib.sha256(Path(__file__).with_name("launcher.py").read_bytes()).hexdigest()
+        if found.get("launcher") != packaged:
+            problems.append("The launcher on this machine is another version than this service, install launcher.py "
+                            "again.")
         return problems or (failed if code else [])

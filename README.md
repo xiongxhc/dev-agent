@@ -305,7 +305,7 @@ every key:
 | `worker` | the command that starts the worker as its own user, with absolute paths, and the model. `effort` is `medium` if left out |
 | `repositories` | what the worker can read: `readable` holds folders and single files. `branch` is `main` if left out. Exactly one repository has `editable`, the folders the worker can change. Each lies in a readable folder, and `checks` names the checks a change in it has to pass, as GitHub shows them on a commit. For GitHub Actions that is the name of the job |
 | `extensions` | optional, see below |
-| `limits` | optional, as is each value in it. The example shows the defaults, in this order: how long a plan can be approved, a plan waits for an answer, a pull request waits for its checks, and messages are kept. How many model turns a task and a day have. How long after an answer the bot needs no mention, and how long a person pauses before it reads what they wrote |
+| `limits` | optional, as is each value in it. The example shows the defaults, in this order: how long a plan can be approved, a plan waits for an answer, a pull request waits for its checks, and messages are kept, here and in what the model remembers. How many model turns a task and a day have. How long after an answer the bot needs no mention, and how long a person pauses before it reads what they wrote |
 
 Feishu's API gives the IDs. Ask it with the token of this app, because every app sees other account
 IDs: `im/v1/chats` lists the groups of the bot, `im/v1/chats/<chat ID>/members` the people in one
@@ -387,7 +387,8 @@ It needs two users on the machine. The service runs as the one that has the keys
 the other one, which has no key and no network. Only `devagent/operate/launcher.py` starts it there,
 and `worker.command` in the configuration file is how the service calls that launcher. The launcher
 ends a turn that takes more than 1 GB of the disk, or more than half of what is free there, and
-deletes what a turn leaves beside its files.
+deletes what a turn leaves beside its files. It is a copy of its own, so install it again after an
+update of this package. `check` names a copy of another version, and `serve` does not start with it.
 
 These messages take effect at once, also while the model works:
 

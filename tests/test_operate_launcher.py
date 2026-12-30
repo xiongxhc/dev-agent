@@ -1,5 +1,6 @@
 """The launcher as a real process, with a fake codex and a temporary root."""
 
+import hashlib
 import io
 import json
 import os
@@ -138,6 +139,7 @@ def gone(pid):
     ["put", "٧"], ["put", "7", SESSION], ["get", "7/work"], ["turn"], ["turn", "7", "--last"],
     ["turn", "7", SESSION + "\n"], ["turn", "7", SESSION.replace("a", "*")], ["turn", "7", SESSION, "x"],
     ["drop", "7", "*"], ["drop", "."], ["stop", "7"], ["check", "7"],
+    ["prune"], ["prune", "-1"], ["prune", "30", "7"],
 ])
 def test_a_call_that_is_not_known_is_refused_before_a_file_is_read(box, argv):
     box.settings.unlink()
@@ -326,6 +328,29 @@ def statvfs(path):                                           # a file takes 1,00
     return SimpleNamespace(f_bavail={} - 1000 * used, f_frsize=1)
 os.statvfs = statvfs
 """
+
+
+def test_what_was_not_used_for_a_month_is_deleted(task):
+    """Also a session whose number nobody has learned, because its first turn was stopped."""
+    for name in ("8", "9"):
+        task.run("put", name, stdin=pack(("repo/a", b"a")))
+    (task.root / "9/schema.json").write_text("{}")           # its last turn was today
+    folder, long_ago = task.home / ".codex/sessions/2026/11", time.time() - 31 * 86400
+    folder.mkdir(parents=True)
+    files = [folder / f"rollout-2026-11-01T10-00-00-{SESSION[:-1]}{end}.jsonl" for end in "123"]
+    for path in files:
+        path.write_text("what people wrote")
+    for path in (task.root / "7", task.root / "9", *files[:2]):
+        os.utime(path, (long_ago, long_ago))
+    task.fake("""
+with open(home / "deleted", "a") as file: print(*sys.argv[1:], file=file)
+sys.exit(sys.argv[-1].endswith("1"))""")                     # one that Codex cannot delete keeps no other
+    assert task.run("prune", "30") == (1, b"", "Codex could not delete the session, only its file is gone\n")
+    assert sorted(path.name for path in task.root.iterdir()) == ["8", "9", "lock"]
+    assert list(folder.iterdir()) == files[2:]
+    assert sorted((task.home / "deleted").read_text().split("\n")[:2]) == [
+        f"delete --force {SESSION[:-1]}{end}" for end in "12"]
+    assert task.run("prune", "30") == (0, b"", "")
 
 
 @pytest.mark.parametrize("free, takes, place, left", [
@@ -665,7 +690,9 @@ def checked(box, *, reachable=(), kinds="()"):
     box.fake(f"BOX, OPEN, KINDS = {str(box.root.parent)!r}, {opened!r}, {kinds!r}\n" + CHECKED)
     code, out, err = box.run("check")
     assert (code, err) == (0, "") and not [path for path in box.root.iterdir() if path.is_dir()]
-    return json.loads(out)
+    found = json.loads(out)
+    assert found.pop("launcher") == hashlib.sha256(LAUNCHER.read_bytes()).hexdigest()
+    return found
 
 
 @pytest.fixture

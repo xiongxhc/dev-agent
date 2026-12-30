@@ -72,7 +72,7 @@ class Model:
     """In place of `Worker`: gives the next of `answers`. One can be a function that is called for it."""
 
     def __init__(self):
-        self.answers, self.prompts, self.stops, self.folders = [], [], 0, {}
+        self.answers, self.prompts, self.stops, self.folders, self.pruned = [], [], 0, {}, []
 
     def put(self, id, files):
         self.folders[id] = dict(files)
@@ -82,6 +82,9 @@ class Model:
 
     def drop(self, id, session=None):
         del self.folders[id]
+
+    def prune(self, days):
+        self.pruned.append(days)
 
     def turn(self, id, prompt, session=None, schema=ACTION_SCHEMA):
         self.prompts.append(prompt)
@@ -2634,6 +2637,19 @@ def test_nobody_is_asked_for_a_task_that_is_over(world, over):
     assert world.store.task(1).state == ("done" if over == "done" else "dropped")
 
 
+def test_what_people_wrote_is_deleted_here_and_at_the_worker(world):
+    old = world.write("which port?")
+    world.store.add_message(old)
+    world.now += 31 * 86400
+    world.lanes.held = {"turn"}                             # the worker is at work, so that has to wait
+    status(world)
+    assert world.store.message(old.id) is None and world.model.pruned == []
+    world.lanes.held = set()
+    for _ in range(3):                                      # once a day
+        status(world)
+    assert world.model.pruned == [30]
+
+
 def test_a_stop_is_over_when_only_the_note_of_its_answer_failed(world, monkeypatch):
     add_task(world)
     with monkeypatch.context() as patch:
@@ -2643,6 +2659,14 @@ def test_a_stop_is_over_when_only_the_note_of_its_answer_failed(world, monkeypat
     world.store.change_task(1, by=SAM.id, state="working")  # taken up again, and days later the service restarts
     restarted(world)
     assert world.store.task(1).state == "working"
+
+
+def test_a_request_stays_open_when_nobody_could_be_told_that_it_failed(world, monkeypatch):
+    with monkeypatch.context() as patch:
+        patch.setattr(world.service.turns, "batch", fail)
+        patch.setattr(world.service.outbox, "post", fail)
+        assert world.say("which port?", **to_bot()) == []
+    assert restarted(world, reply("Port 80.")) == ["Port 80."] and world.store.get("unfinished") == {}
 
 
 def test_a_stop_that_is_answered_with_still_stuck_ends_the_failed_ones_before_it(world, stuck):
