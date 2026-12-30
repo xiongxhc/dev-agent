@@ -28,9 +28,9 @@ class Clock:
 class Fake:
     """An operation that writes down what is asked of it. `fails` maps a method to what it raises."""
 
-    def __init__(self, name, log, *, stage=2, approval="always", limit=60, files=(), **fails):
+    def __init__(self, name, log, *, stage=2, approval="always", limit=60, files=(), words=(), **fails):
         self.name, self.log, self.stage, self.approval, self.limit = name, log, stage, approval, limit
-        self.files, self.fails = files, fails
+        self.files, self.words, self.fails = files, words, fails
 
     def _do(self, what):
         self.log.append(f"{what} {self.name}")
@@ -155,14 +155,24 @@ def test_a_check_that_breaks_refuses_the_plan_without_its_text(store, log):
     assert "KeyError" in str(error.value) and "ghp_secret" not in str(error.value)
 
 
-@pytest.mark.parametrize("approval, by_approver, needed", [
-    ("never", False, False), ("never", True, False),
-    ("unless_approver", False, True), ("unless_approver", True, False),
-    ("always", False, True), ("always", True, True), ("a typing error", True, True),
+@pytest.mark.parametrize("approval, asked, needed", [
+    ("never", None, False), ("never", "restart web", False),
+    ("unless_approver", None, True), ("unless_approver", "", False),
+    ("always", None, True), ("always", "restart web", True), ("a typing error", "restart web", True),
 ])
-def test_who_needs_approval(store, log, approval, by_approver, needed):
+def test_who_needs_approval(store, log, approval, asked, needed):
     known = registry(Fake("wait", log, approval="never"), Fake("web", log, approval=approval))
-    assert needs_approval(make_plan(store, "wait", "web"), known, by_approver=by_approver) is needed
+    assert needs_approval(make_plan(store, "wait", "web"), known, asked=asked) is needed
+
+
+@pytest.mark.parametrize("asked, needed", [
+    ("restart web", False), ("Please RESTART it now", False), ("would restarting web help?", False),
+    ("把 web 重启一下", False), ("how is web doing?", True), ("", True), (None, True)])
+def test_an_operation_with_words_is_free_only_when_the_approver_used_one(store, log, asked, needed):
+    """Whether the approver wanted it is otherwise only what the model makes of the whole chat."""
+    known = registry(Fake("open", log, stage=1, approval="unless_approver"),
+                     Fake("web", log, approval="unless_approver", words=["Restart", "\u91cd\u542f"]))
+    assert needs_approval(make_plan(store, "open", "web"), known, asked=asked) is needed
 
 
 # carrying out
@@ -580,7 +590,7 @@ def test_a_plan_waits_for_the_named_person_and_goes_on_with_the_answer(store, lo
     known = registry(WaitForAnswer(store, 7, clock=clock), Fake("web", log))
     check_plan(plan, known)
     assert not needs_approval(plan, registry(known["wait_for_answer"], Fake("web", log, approval="never")),
-                              by_approver=False)
+                              asked=None)
     waiting = Outcome("waiting", "waiting for ou_sam: Which port is free?")
     assert carry_out(plan, known, store, clock=clock) == waiting
     assert store.wait(plan.task, "ou_sam") == Wait(plan.task, "ou_sam", "oc_group", "Which port is free?",
@@ -688,7 +698,7 @@ def message_group(sent, error=None):
 def test_a_message_goes_once_to_the_named_group_and_the_plan_shows_it(store, sent):
     plan, known = make_plan(store, TELL), registry(message_group(sent))
     check_plan(plan, known)
-    assert needs_approval(plan, known, by_approver=True)
+    assert needs_approval(plan, known, asked="")
     assert known["message_group"].describe(plan, TELL["args"]) == "Tell the group Web: Port 8080 is open"
     for _ in range(2):
         assert carry_out(plan, known, store) == Outcome("done", "Tell the group Web: Port 8080 is open: sent")
@@ -919,8 +929,8 @@ def test_opening_never_touches_a_branch_that_is_already_there(store, github, kno
 
 def test_a_pull_request_waits_for_its_named_check(store, github, known, clock):
     plan = pull_plan(store, OPEN, "web")
-    assert not needs_approval(pull_plan(store), known, by_approver=True)
-    assert needs_approval(pull_plan(store), known, by_approver=False)
+    assert not needs_approval(pull_plan(store), known, asked="")
+    assert needs_approval(pull_plan(store), known, asked=None)
     assert "Open port 8080" in known["open_pull_request"].describe(plan, OPEN["args"])
     for states in ({}, {"other": "success"}, {"tests": "running"}, {"other": "failed", "tests": "running"}):
         if states:
@@ -1039,7 +1049,7 @@ def opened(store, github, known, clock, *operations):
 
 def test_a_merge_takes_the_checked_commit_and_compares_what_came_out(store, github, known, log, clock):
     plan = opened(store, github, known, clock, "web", MERGE, "tell")
-    assert needs_approval(plan, known, by_approver=True)
+    assert needs_approval(plan, known, asked="")
     passed(github)
     state, text = carry_out(plan, known, store, clock=clock)
     assert state == "done" and f"pull request 12 is merged as {github.main[:12]}" in text

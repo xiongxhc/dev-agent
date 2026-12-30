@@ -64,6 +64,7 @@ for event in ({{"type": "thread.started", "thread_id": session}},
 class Port:
     """A harmless operation. What it did outlives the service."""
     name, about, approval, stage, limit = "open_port", "Opens a port. port: its number", "always", 2, 60
+    files = words = ()
 
     def __init__(self):
         self.ran = []

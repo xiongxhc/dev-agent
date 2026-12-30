@@ -230,7 +230,8 @@ def test_the_commands_run_as_a_module(config):
 
 OPERATION = """
 class Restart:
-    name, about, approval, stage, limit, files = "{name}", "Restarts a service", "always", 2, 60, ()
+    name, about, approval, stage, limit, files = "{name}", "Restarts a service", "unless_approver", 2, 60, ()
+    words = {words}
     describe = check = before = run = verify = {undo} = lambda self, *args: None
 
 def build(config, store):
@@ -311,9 +312,9 @@ def installed(config, tmp_path, outside):
     return change
 
 
-def extension(tmp_path, name="restart", undo="undo"):
+def extension(tmp_path, name="restart", undo="undo", words='["restart"]'):
     path = tmp_path / "extensions.py"
-    path.write_text(OPERATION.format(name=name, undo=undo))
+    path.write_text(OPERATION.format(name=name, undo=undo, words=words))
     return str(path)
 
 
@@ -337,7 +338,8 @@ def test_check_says_that_all_is_well(run, installed, tmp_path):
     (lambda outside, tmp_path: extension(tmp_path, name="merge_pull_request"),
      "extensions: there are two operations with the name merge_pull_request"),
     (lambda outside, tmp_path: extension(tmp_path, undo="other"), "extensions: restart has no undo"),
-], ids=["login", "bot", "tenant", "not readable", "mode", "empty", "missing", "same name", "no undo"])
+    (lambda outside, tmp_path: extension(tmp_path, words='("restart")'), "extensions: restart.words must be a list"),
+], ids=["login", "bot", "tenant", "not readable", "mode", "empty", "missing", "same name", "no undo", "no list"])
 def test_nothing_starts_with_a_problem(run, installed, outside, tmp_path, command, change, said):
     installed(extensions=extension(tmp_path))
     change(outside, tmp_path)

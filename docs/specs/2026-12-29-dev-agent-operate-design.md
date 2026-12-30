@@ -122,7 +122,7 @@ anything else, the bot can only choose from a fixed list:
 |---|---|
 | Check a listed service, port or address | Not needed |
 | Open a pull request with the shown changes | Needed, unless the approver made the request |
-| Restart a listed service that is already running | Needed, unless the approver made the request |
+| Restart a listed service that is already running | Needed, unless the approver asked for it in their own words |
 | Merge that pull request | Always |
 | Publish one port of a listed service to a fixed target | Always |
 | Take down a port the bot published | Always |
@@ -233,6 +233,9 @@ Sam:  @Bot approve 7a
 - Every model turn works for one person, the sender of the messages that started it, and that
   person's rights decide what needs approval. What others wrote is background. If Alex asks for a
   restart while Sam asks for the status, these are two turns, and Alex's restart needs approval.
+- An operation that is free for the approver can name words, for a restart `restart` or `reboot`. One of
+  them has to be in what the approver wrote, otherwise it needs approval too. A new conversation has the
+  words of all the others in its prompt, and what the model makes of them decides nothing.
 - Once someone else had a turn in a conversation with the model, every operation in it needs approval,
   also one that the approver asks for. The model still knows what the others wanted.
 - `stop` from the approver halts everything, with or without an @mention. A plan that is running is

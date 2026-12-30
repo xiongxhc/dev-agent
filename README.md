@@ -339,7 +339,8 @@ def service(name: str) -> str:
 class Restart:
     name = "restart_service"
     about = f"Restarts a service that is running. service: one of {', '.join(SERVICES)}."
-    approval, stage, limit, files = "unless_approver", 2, 60, ()
+    approval, words = "unless_approver", ("restart", "reboot", "重启", "重新启动")
+    stage, limit, files = 2, 60, ()
     # its methods follow here: describe, check, before, run, verify, undo
 
 
@@ -360,6 +361,9 @@ def build(config: dict, store) -> dict:
   have the same name. `files` names the changed files that it carries out, for example the settings
   file that it puts in place. A plan with a change that none of its operations carries out is refused,
   because people would agree to something that never comes. `open_pull_request` takes every change.
+  With `unless_approver` an operation runs at once when the approver asks for it. For that one of its
+  `words` has to be in what the approver wrote, because a request of somebody else is in the same chat
+  and the model could mix them up.
 - `search_team` is a function from a question to a text, or `None`. It must only return what the
   whole team can read.
 
@@ -390,10 +394,13 @@ These messages take effect at once, also while the model works:
 | `quiet` | everyone | for the rest of the day it reacts here only to mentions and to answers it waits for |
 
 An approval counts only in plain words of the approver's own, written after the plan was shown or as a
-reply to it. Once somebody else had a turn in a conversation with the model, every operation in it
-needs approval, also one that the approver asks for. `stop` takes effect before it is saved, so it
-works even when nothing can be saved. Whoever's request it cuts off in another chat gets one line that
-says so.
+reply to it. Opening a pull request needs none when the approver asks for it, and an operation of the
+extensions file can be free in the same way. It needs one all the same when the request is more than 30
+minutes old, when the approver's own words do not name it (`restart` for a restart, a quoted line does
+not count), and once somebody else had a turn in that conversation with the model.
+
+`stop` takes effect before it is saved, so it works even when nothing can be saved. Whoever's request
+it cuts off in another chat gets one line that says so.
 
 Whoever the bot asks something can answer without a mention until the task is closed. Only a newer
 question to the same person takes the place of an older one. A question that is part of a plan counts

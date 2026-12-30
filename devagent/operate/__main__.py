@@ -26,8 +26,8 @@ from devagent.operate.tasklist import parse_filter, render
 from devagent.operate.worker import Worker, WorkerError
 
 _FIELDS = ("what", "topic", "who", "state", "next")
-_MEMBERS = ("name", "about", "approval", "stage", "limit", "files", "describe", "check", "before", "run", "verify",
-            "undo")
+_MEMBERS = ("name", "about", "approval", "words", "stage", "limit", "files", "describe", "check", "before", "run",
+            "verify", "undo")
 
 
 def _tasks(args, config: Config, store: Store) -> None:
@@ -70,6 +70,9 @@ def registry(config: Config, store: Store, outbox: Outbox, sources: list,
         for member in _MEMBERS:
             if not hasattr(operation, member):
                 raise ConfigError(f"extensions: {operation.name} has no {member}")
+            if member in ("words", "files") and isinstance(getattr(operation, member), str):
+                # ("restart") is a text, and every message has one of its letters
+                raise ConfigError(f"extensions: {operation.name}.{member} must be a list")
         if operation.name in found:
             raise ConfigError(f"extensions: there are two operations with the name {operation.name}")
         found[operation.name] = operation

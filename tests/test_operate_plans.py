@@ -17,9 +17,9 @@ from devagent.operate.store import Store
 class Fake:
     """An operation that writes down what runs. `fails` maps a method to what it raises."""
 
-    def __init__(self, name, log, *, approval="always", stage=2, limit=60, files=(), **fails):
+    def __init__(self, name, log, *, approval="always", stage=2, limit=60, files=(), words=(), **fails):
         self.name, self.log, self.approval, self.stage, self.limit = name, log, approval, stage, limit
-        self.files, self.fails = files, fails
+        self.files, self.words, self.fails = files, words, fails
 
     def _do(self, what):
         if what in ("run", "undo"):
@@ -135,6 +135,14 @@ def test_a_plan_that_needs_no_approval_is_approved_and_not_posted(world):
     assert (plan.name, plan.state, plan.message_id) == ("1b", "approved", None)
     assert world.store.plan(older.name).state == "replaced"
     assert world.chat.posts == [] and world.looks == [] and world.log == []
+
+
+def test_the_approver_has_to_name_what_runs_without_approval(world):
+    world.registry["restart"].words = ("restart",)
+    for said, state in (("how is web doing?", "proposed"), ("restart web", "approved")):
+        assert world.propose("restart", asked_by="ou_sam", said=said).state == state
+    assert world.propose("restart", asked_by="ou_alex", said="restart web").state == "proposed"
+    assert world.propose("restart", asked_by="ou_sam", said="restart web", mixed=True).state == "proposed"
 
 
 PLAN = """Plan 1a, asked by Alex: publish port 8080

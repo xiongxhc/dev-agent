@@ -36,10 +36,12 @@ class Plans:
 
     def propose(self, task: Task, *, asked_by: str, chat_id: str, operations, files: dict[str, str],
                 before: dict[str, bytes], base: str, session: int | None,
-                second_look: Callable[[str, str], list[str]], mixed: bool = False) -> Plan:
+                second_look: Callable[[str, str], list[str]], said: str = "", mixed: bool = False) -> Plan:
         """Stores the task's next plan. If it needs approval it is posted, otherwise it comes back as
         `approved` and the caller runs it. Raises Rejected before anything is stored.
 
+        `said` is what this person wrote to get it, in their own words: what an operation needs to be free for
+        the approver has to stand in there. The rest of the chat can hold what somebody else wanted.
         `mixed` says that somebody other than the approver had a turn in this session. The approver's
         word frees nothing there: the plan can come from what the other one wanted, and the files can
         hold their changes."""
@@ -52,7 +54,7 @@ class Plans:
         check_plan(plan, self.registry)
         text, diff = describe(plan, task, before, self.registry)
         old, stuck, notes, file = self._takes_back(task, asked_by), self._stuck(task.number), "", ""
-        needed = (needs_approval(plan, self.registry, by_approver=asked_by == self._approver and not mixed)
+        needed = (needs_approval(plan, self.registry, asked=said if asked_by == self._approver and not mixed else None)
                   or bool(old or stuck or mixed and files))
         if needed and files:
             notes = self._look(text, diff, second_look)

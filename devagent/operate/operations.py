@@ -32,6 +32,8 @@ class Operation(Protocol):
     about: str                             # goes into the model's instructions: what it does, and
                                            # every argument with its possible values
     approval: str                          # "never", "unless_approver", "always"
+    words: Iterable[str]                   # with "unless_approver": one of them has to be in what the approver
+                                           # wrote, or it needs approval too. Empty when any words will do
     stage: int                             # 0 anywhere, 1 pull request, 2 live change, 3 merge,
                                            # 4 message
     limit: float                           # seconds it may wait, after that it has failed
@@ -80,9 +82,14 @@ def check_plan(plan: Plan, registry: dict[str, Operation]) -> None:
                        f"{OpenPullRequest.name} or take the change back")
 
 
-def needs_approval(plan: Plan, registry: dict[str, Operation], *, by_approver: bool) -> bool:
-    free = ("never", "unless_approver") if by_approver else ("never",)
-    return any(operation.approval not in free for operation, _ in _operations(plan, registry))
+def needs_approval(plan: Plan, registry: dict[str, Operation], *, asked: str | None) -> bool:
+    """`asked` holds the approver's own words when the plan comes from them, and is None for everybody else."""
+    def free(operation: Operation) -> bool:
+        if operation.approval != "unless_approver" or asked is None:
+            return operation.approval == "never"
+        return not operation.words or any(word.casefold() in asked.casefold() for word in operation.words)
+
+    return not all(free(operation) for operation, _ in _operations(plan, registry))
 
 
 def _operations(plan: Plan, registry: dict[str, Operation]) -> list[tuple[Operation, dict]]:
@@ -251,7 +258,7 @@ def needs(args: dict, **longest: int) -> None:
 
 class WaitForAnswer:
     """Waits until one person has answered in the task's chat. The service stores the answer."""
-    name, approval, stage, files = "wait_for_answer", "never", 0, ()
+    name, approval, words, stage, files = "wait_for_answer", "never", (), 0, ()
     about = ("Waits until one person has answered in this chat, the rest of the plan goes on after "
              "that. person: the account ID, what: the question in one line.")
 
@@ -304,7 +311,7 @@ class WaitForAnswer:
 class MessageGroup:
     """Posts one message in another group. `send(chat ID, text, key=...)` gives the message's ID, or
     None when nothing went out, and posts only once for a key."""
-    name, approval, stage, limit, files = "message_group", "always", 4, 0, ()
+    name, approval, words, stage, limit, files = "message_group", "always", (), 4, 0, ()
 
     def __init__(self, send: Callable, groups: dict[str, str]):
         self.send, self.groups, self._sent = send, groups, set()
@@ -387,7 +394,7 @@ class _PullRequest:
 
 class OpenPullRequest(_PullRequest):
     """Puts the plan's files on a branch, opens a pull request and waits for its named checks."""
-    name, approval, stage, limit = "open_pull_request", "unless_approver", 1, 30 * 60
+    name, approval, words, stage, limit = "open_pull_request", "unless_approver", (), 1, 30 * 60
     about = ("Opens a pull request with all the files you changed and waits until its checks have "
              "passed. title: what it changes, in one line.")
 
@@ -444,7 +451,7 @@ class OpenPullRequest(_PullRequest):
 
 class MergePullRequest(_PullRequest):
     """Merges the pull request of the same plan: the commit that was checked and no other."""
-    name, approval, stage, limit, files = "merge_pull_request", "always", 3, 10 * 60, ()
+    name, approval, words, stage, limit, files = "merge_pull_request", "always", (), 3, 10 * 60, ()
     about = ("Merges the pull request that open_pull_request opens in the same plan, if its checks "
              "have passed. It takes no arguments.")
 

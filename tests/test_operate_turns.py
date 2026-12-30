@@ -15,7 +15,7 @@ from test_operate_folders import NEW, OLD, WEB, Disk, Main, repository
 
 from devagent.operate.calls import CHECK
 from devagent.operate.config import Config, Extensions, Limits, Person
-from devagent.operate.feishu import FeishuError
+from devagent.operate.feishu import FORMATTING_LOST, FeishuError
 from devagent.operate.operations import Failed, Outcome, Waiting
 from devagent.operate.outbox import Outbox
 from devagent.operate.plans import Plans
@@ -112,6 +112,7 @@ class Step:
     def __init__(self, name, approval, main):
         self.name, self.about, self.approval, self.main = name, f"{name}s a service. service: its name", approval, main
         self.files = ["services/"] if name == "open" else []
+        self.words = ["restart"] if name == "restart" else []
 
     def describe(self, plan, args):
         return f"{self.name} {args['service']}"
@@ -919,6 +920,22 @@ def test_the_changed_files_are_part_of_the_plan_and_get_a_second_look(bench):
     assert (look.folder, look.session, look.schema) == (0, None, NOTES_SCHEMA) and "+port=8080" in look.prompt
     assert bench.model.dropped == [(0, "codex2")]
     assert bench.store.get("calls:1")["count"] == 1 and bench.store.get("calls:day")["count"] == 2
+
+
+def test_a_question_of_the_approver_starts_nothing_that_somebody_else_wanted(bench):
+    """A new session has the words of all the others in its prompt."""
+    bench.ask("please restart web", propose())
+    [text] = bench.ask("how is web doing?", propose(title="Repair web"), sender=SAM.id)
+    assert text.startswith("Plan 2a, asked by Sam") and "approve 2a" in text and bench.ran == []
+    assert bench.ask("then restart it", propose(), sender=SAM.id) == [] and bench.ran == ["2b"]
+
+
+@pytest.mark.parametrize("text, starts", [
+    ("> please restart web\n\nwhat do you think?", False), ("> web hangs, please\nrestart it", False),
+    (f"{FORMATTING_LOST}\nrestart web", False), ("> web hangs\n\nthen restart it", True),
+    ("port > 80? restart it", True)])
+def test_what_the_approver_quotes_is_not_what_they_ask_for(bench, text, starts):
+    assert len(bench.ask(text, propose(), sender=SAM.id)) == (not starts) and bench.ran == ["1a"] * starts
 
 
 def test_a_change_that_nothing_carries_out_is_never_part_of_a_plan(bench):

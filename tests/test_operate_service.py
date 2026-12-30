@@ -353,6 +353,7 @@ def test_an_edited_stop_counts(world):
 class Port:
     """A harmless operation. What it changed is outside of the service and survives a restart."""
     name, about, approval, stage, limit = "open_port", "Opens a port. port: its number", "always", 2, 3600
+    files = words = ()
 
     def __init__(self):
         self.log, self.open, self.ready = [], set(), True

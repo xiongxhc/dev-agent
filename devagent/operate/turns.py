@@ -6,6 +6,7 @@ messages, never by a text.
 """
 
 import logging
+import re
 import time
 from collections.abc import Callable, Iterable
 from contextlib import contextmanager, suppress
@@ -17,7 +18,7 @@ from devagent.operate.calls import CHECK, Calls, Paused
 from devagent.operate.config import Config, Extensions, Repository
 from devagent.operate.context import Context
 from devagent.operate.entries import CLOSED, Entries, Work
-from devagent.operate.feishu import Feishu
+from devagent.operate.feishu import FORMATTING_LOST, Feishu
 from devagent.operate.folders import Folders, session_of
 from devagent.operate.github import GitHub
 from devagent.operate.operations import Failed, Outcome, Waiting
@@ -34,6 +35,7 @@ log = logging.getLogger(__name__)
 _LOOKS, _REJECTIONS = 6, 3                 # for what one person wrote
 _RESULT = 8000                             # characters of what a look finds
 _OLD = 30 * 60                             # seconds after which the approver's word starts nothing by itself
+_QUOTE = re.compile(r"^ *>.*?(?:\n\s*\n|\Z)", re.M | re.S)        # up to the next empty line, as Markdown shows it
 
 
 class _Stopped(Exception):
@@ -468,7 +470,7 @@ class Turns:
         try:
             plan = self.plans.propose(
                 task, asked_by=work.person, chat_id=work.chat_id, operations=action["operations"], files=files,
-                before=before, base=work.session.base, session=work.session.id,
+                before=before, base=work.session.base, session=work.session.id, said=_own_words(work.messages),
                 mixed=old or self.folders.mixed(work.session),
                 second_look=lambda text, diff: self._aside(
                     review_prompt(plan_text=text, diff=diff), NOTES_SCHEMA, task.number)["notes"])
@@ -574,6 +576,11 @@ class Turns:
 def _later(batch: Batch) -> str:
     """The key of the message that says that this is tried again. What joins the batch comes after its first message."""
     return f"later:{batch.messages[0].id}"
+
+
+def _own_words(messages: list[Message]) -> str:
+    """What these messages say without what they quote. One that lost its formatting can hold a quote unseen."""
+    return "\n\n".join(_QUOTE.sub("", message.text) for message in messages if FORMATTING_LOST not in message.text)
 
 
 def _without_key(text: str) -> str:
