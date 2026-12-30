@@ -243,7 +243,8 @@ be started or shared.
 
 `devagent/operate/` works in a group chat. It answers questions about its repositories, keeps one
 task list, writes changes as pull requests and changes a live server only through operations from a
-fixed list. One person, the approver, agrees to a plan in the chat before it runs. You cannot start a
+fixed list. One person, the approver, agrees to a plan in the chat before it runs. Only a pull request
+or a restart that the approver asks for can start at once, see "Run the service". You cannot start a
 build from a chat today, that returns behind this service later. Design:
 [`docs/specs/2026-12-29-dev-agent-operate-design.md`](docs/specs/2026-12-29-dev-agent-operate-design.md).
 
@@ -305,7 +306,7 @@ every key:
 | `worker` | the command that starts the worker as its own user, with absolute paths, and the model. `effort` is `medium` if left out |
 | `repositories` | what the worker can read: `readable` holds folders and single files. `branch` is `main` if left out. Exactly one repository has `editable`, the folders the worker can change. Each lies in a readable folder, and `checks` names the checks a change in it has to pass, as GitHub shows them on a commit. For GitHub Actions that is the name of the job |
 | `extensions` | optional, see below |
-| `limits` | optional, as is each value in it. The example shows the defaults, in this order: how long a plan can be approved, a plan waits for an answer, a pull request waits for its checks, and messages are kept, here and in what the model remembers. How many model turns a task and a day have. How long after an answer the bot needs no mention, and how long a person pauses before it reads what they wrote |
+| `limits` | optional, as is each value in it. The example shows the defaults, in this order: how long a plan can be approved, a plan waits for an answer, a pull request waits for its checks, and messages are kept, here and in what the model remembers. How many model turns a task and a day have. The small checks whether a message is meant for the bot have a limit of their own, three times that of the day. How long after an answer the bot needs no mention, and how long a person pauses before it reads what they wrote |
 
 Feishu's API gives the IDs. Ask it with the token of this app, because every app sees other account
 IDs: `im/v1/chats` lists the groups of the bot, `im/v1/chats/<chat ID>/members` the people in one
@@ -396,11 +397,15 @@ These messages take effect at once, also while the model works:
 | Message | From | What happens |
 |---|---|---|
 | `stop` | the approver, also without a mention | nothing new starts, the model ends, every plan at work is taken back |
-| `resume` | the approver, with a mention | it goes on. On a day without model calls left it gets them again, with `resume 7` task 7 gets them |
+| `resume` | the approver, with a mention | it goes on. What was asked while it was stopped has to be asked again. On a day without model calls left it gets them again, with `resume 7` task 7 gets them |
 | `stop 7` | the approver or whoever asked for task 7 | the task is dropped and its plan taken back. A plan that is stuck is tried again, and its task stays on the list until that works |
 | `approve 7a`, `reject 7a` | the approver | decides about plan 7a, `approve` as a reply to the plan does too. A plan that nobody approves within `plan_hours` expires, and the bot says so |
 | `tasks` | everyone | the task list. A state or a word after it is a filter |
 | `quiet` | everyone | for the rest of the day it reacts here only to mentions and to answers it waits for |
+
+In a group everybody else has to mention the bot for these, or reply to it. The approver has to do that
+only for `resume`, `tasks` and `quiet`. A message that its author takes back still counts, whether it is
+a request or an approval. `stop 7` takes the work back.
 
 An approval counts only in plain words of the approver's own, written after the plan was shown or as a
 reply to it. The answer names what was approved, so a wrong one can be stopped at once.
@@ -426,9 +431,10 @@ or after `resume`. It says when it gives something up, only then somebody has to
 
 To end the process, send it SIGTERM, for example with `systemctl stop`. That is safe at any moment:
 messages that are not finished, plans at work and awaited answers are in the data folder, and the next
-`serve` goes on from there. When its connection to Feishu is dead it reads the groups every two
-minutes, and an hour after its start at the earliest it ends by itself with exit code 1, so let a
-service manager start it again. A second `serve` on the same data folder does not start.
+`serve` goes on from there. Only a reply inside a topic that is written while no process runs is lost,
+because Feishu does not list those. When the connection to Feishu is dead, the service reads the groups
+every two minutes, and an hour after its start at the earliest it ends by itself with exit code 1, so
+let a service manager start it again. A second `serve` on the same data folder does not start.
 
 Every 30 seconds it writes `status.json` into the data folder, with the time, its state (`running`,
 `paused` or `stopped`), the reason, and the number of open tasks and of plans that wait for approval.
