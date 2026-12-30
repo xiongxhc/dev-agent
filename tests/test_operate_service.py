@@ -1384,6 +1384,28 @@ def test_a_new_message_takes_along_what_failed_before(world):
     assert world.store.get("unfinished") == {}
 
 
+@pytest.mark.parametrize("fields", [{}, to_bot()], ids=["without a mention", "with a mention"])
+@pytest.mark.parametrize("by_clock", [False, True], ids=["the new message", "the clock"])
+def test_what_is_written_in_parts_after_a_request_that_failed_is_one_request_with_it(world, by_clock, fields):
+    assert world.say("publish port 8080", BROKEN, **to_bot()) == [LATER]
+    if by_clock:                                            # it has taken up the request just before
+        world.now += 360
+        world.service.tick()
+        world.lanes.run()
+    world.say("on the test host, please", wait=False, **to_bot())
+    assert world.say("and call it web2", reply("I do that."), **fields) == ["I do that."]
+    assert in_order(world, "publish port 8080", "on the test host, please", "and call it web2")
+    assert pass_by(world, 10) == [] and world.store.get("unfinished") == {}
+
+
+def test_who_adds_something_in_parts_while_the_model_is_away_is_not_told_so_again(world):
+    assert world.say("publish port 8080", BROKEN, **to_bot()) == [LATER]
+    world.say("on the test host, please", wait=False, **to_bot())
+    assert world.say("and call it web2", BROKEN, **to_bot()) == []
+    assert pass_by(world, 20, reply("I do that.")) == ["I do that."]
+    assert in_order(world, "publish port 8080", "on the test host, please", "and call it web2")
+
+
 def test_an_answer_that_could_not_be_checked_is_not_lost_behind_the_next_words(world):
     ask_alex(world)
     assert "whether this answers my question for task 1" in world.say("done, 8080 is open", BROKEN)[0]

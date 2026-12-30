@@ -208,9 +208,13 @@ def test_what_was_judged_before_stays_apart_from_all_that_means_something_else()
     pause.add(said("done"), judged, 100)
     pause.add(said("8081 is open too"), ANSWER, 100)
     pause.add(said("go on, please"), judged, 101)
-    first, second = pause.due(111)
-    assert texts([first, second]) == [(ALEX, "oc_team", ["done", "go on, please"]),
-                                      (ALEX, "oc_team", ["8081 is open too"])]
+    pause.add(said("on the test host"), ASK, 102)          # it can answer no question, so it is one request with that
+    pause.add(said("and quickly"), IGNORE, 103)
+    pause.add(said("8082 as well"), ANSWER, 103)
+    first, second = pause.due(113)
+    assert texts([first, second]) == [
+        (ALEX, "oc_team", ["done", "go on, please", "on the test host", "and quickly"]),
+        (ALEX, "oc_team", ["8081 is open too", "8082 as well"])]
     assert first.decision == judged and second.decision == ANSWER
 
 

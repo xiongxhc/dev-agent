@@ -102,7 +102,7 @@ class Batch:
 
 class Pause:
     """Keeps what one person writes in one chat together until they pause. What was judged at an earlier try stays apart
-    from all that means something else.
+    from all that was judged differently or can answer another question.
 
     The listener adds and the service takes what is due, each on its own thread.
     """
@@ -116,6 +116,8 @@ class Pause:
         """False when an ignored message has no open batch to join, or is for someone else."""
         key = m.sender, m.chat_id, decision.meant
         with self._lock:
+            if not (decision.tasks or decision.meant):     # it can answer no question, so it goes with what is there
+                key = next((other for other in self._open if other[:2] == key[:2]), key)
             _, batch = self._open.get(key) or (now, Batch(m.sender, m.chat_id, decision, []))
             # After a gap a whole day can arrive at once, so what counts is when it was written. An ignored message
             # never mentions the bot, so any mention is someone else.
