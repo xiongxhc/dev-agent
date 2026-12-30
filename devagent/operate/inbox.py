@@ -17,6 +17,7 @@ _DAY = 86400
 _PAGE = 500                                # messages that one `since` gives at most
 _OVERLAP = 60                              # seconds read again, a message can appear in the list after a newer one
 _LATE = 60                                 # seconds after which the listener should have brought a message
+_AGAIN = (300, 900, 3600)                  # seconds to the next try of work that failed, the last one stays
 
 
 class Inbox:
@@ -26,7 +27,8 @@ class Inbox:
         self._started, self._heard, self._lost = clock(), 0.0, 0.0
         self.dead = ""                     # why the listener's connection cannot be alive
         self._refused: dict[str, int] = {}     # chat -> polls in a row that failed
-        # ID -> what was decided, and once the work on it has begun, since when and the last ID of its batch.
+        # ID -> what was decided, and once the work on it has begun, since when and the last ID of its batch. After
+        # work that failed, how often it did and when it is tried `again`.
         self._open: dict[str, dict] = store.get("unfinished", {})
         self._lock = Lock()
 
@@ -151,6 +153,20 @@ class Inbox:
         begun = {"since": self._clock(), "last": messages[-1].id}
         self._change({m.id: self._open[m.id] | begun for m in messages if m.id in self._open})
 
+    def later(self, messages: list[Message]) -> None:
+        """Notes when work that failed is tried again. It came to no plan, so a later one of this person is not its
+        own."""
+        tries = 1 + max(self._open.get(m.id, {}).get("tries", 0) for m in messages)
+        again = {"since": 0, "tries": tries, "again": self._clock() + _AGAIN[min(tries, len(_AGAIN)) - 1]}
+        self._change({m.id: self._open[m.id] | again for m in messages if m.id in self._open})
+
+    def due(self) -> list[tuple[Message, Decision]]:
+        """What is tried again now, in the way of `unfinished`."""
+        now = self._clock()
+        found = self._left(lambda entry: 0 < entry.get("again", 0) <= now)
+        self._change({m.id: self._open[m.id] | {"again": 0} for m, _ in found})
+        return found
+
     def end(self, messages: Iterable[Message]) -> None:
         self._change({m.id: None for m in messages if m.id in self._open})
 
@@ -161,9 +177,12 @@ class Inbox:
                 self._store.set("unfinished", self._open)
 
     def unfinished(self) -> list[tuple[Message, Decision]]:
-        """What the last process left behind, with what was decided about it."""
+        """What the last process left behind, with what was decided about it. What failed waits for its time."""
+        return self._left(lambda entry: not entry.get("again"))
+
+    def _left(self, which: Callable[[dict], bool]) -> list[tuple[Message, Decision]]:
         found = []
-        for id, entry in list(self._open.items()):
+        for id, entry in [(id, entry) for id, entry in self._open.items() if which(entry)]:
             m, decision = self._store.message(id), Decision(entry["kind"], entry["reason"], tuple(entry["tasks"]))
             if m is None or self._went_out(m, entry) or self._a_plan_goes_on(m, decision):
                 self._change({id: None})
@@ -179,8 +198,8 @@ class Inbox:
         key = f"{entry.get('last', m.id)}:answer"
         if self._store.sent(key) or self._kept(key):
             return True
-        return "since" in entry and any(plan.asked_by == m.sender and plan.created >= entry["since"]
-                                        for state in PLAN_STATES for plan in self._store.plans(state))
+        return bool(entry.get("since")) and any(plan.asked_by == m.sender and plan.created >= entry["since"]
+                                                for state in PLAN_STATES for plan in self._store.plans(state))
 
     def _answered(self, m: Message, task: int) -> bool:
         wait = self._store.wait(task)

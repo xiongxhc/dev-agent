@@ -886,6 +886,43 @@ def test_an_awaited_answer_that_was_noted_is_not_lost(world, by_plan):
     assert said == ([] if by_plan else ["Then I go on."])
 
 
+# work that failed
+
+BROKEN = WorkerError("The model did not finish this turn.")
+LATER = ("I cannot go on at the moment. The model did not finish this turn. I try again by myself, nobody has to write "
+         "again.")
+
+
+def pass_by(world, minutes, *answers):
+    """What is said while so many minutes pass."""
+    before, world.model.answers = len(world.chat.posts), list(answers)
+    for _ in range(minutes):
+        world.now += 60
+        world.service.tick()
+        world.lanes.run()
+    assert world.model.answers == []
+    return [post.text for post in world.chat.posts[before:]]
+
+
+def ask_alex(world):
+    """Sam wants a port published that Alex has to open first, and the bot asks Alex."""
+    world.registry["open_port"] = Port()
+    question = {"action": "wait", "text": "Can you open port 8080?", "person": ALEX, "updates": []}
+    world.say("ask Alex to open port 8080, then publish it", question, **to_bot(sender=SAM.id))
+
+
+def test_a_call_that_fails_after_the_awaited_answer_is_not_the_end_of_the_work(world):
+    ask_alex(world)
+    assert world.say("done, 8080 is open", meant(), BROKEN) == [LATER]
+    assert pass_by(world, 4) == [] and world.store.wait(1).answered_by == "om_2"
+    [plan] = pass_by(world, 4, meant(), propose())
+    assert plan.startswith("Plan 1a") and world.chat.posts[-1].mention == [SAM.id]
+    assert world.say("approve 1a", reply("Port 8080 is open."), sender=SAM.id) == [
+        "Plan 1a is approved.", "Port 8080 is open."]
+    assert pass_by(world, 16 * 60) == [] and restarted(world) == []
+    assert world.registry["open_port"].log == ["open 8080"] and world.store.get("unfinished") == {}
+
+
 # polls
 
 def polled(world, *answers):
@@ -1358,12 +1395,12 @@ def test_regular_work_never_waits_twice_on_a_lane(world):
     for _ in range(10):
         world.now += 300
         world.service.tick()
-    assert sorted(lane for lane, _ in world.lanes.work) == ["chat", "plan", "read", "read", "say", "turn"]
+    assert sorted(lane for lane, _ in world.lanes.work) == ["chat", "plan", "read", "read", "say", "turn", "turn"]
     world.lanes.held = set()
     world.lanes.run()
     world.now += 300
     world.service.tick()
-    assert sorted(lane for lane, _ in world.lanes.work) == ["chat", "plan", "read", "say", "turn"]
+    assert sorted(lane for lane, _ in world.lanes.work) == ["chat", "plan", "read", "say", "turn", "turn"]
 
 
 def test_regular_work_on_two_lanes_may_have_the_same_name(world):

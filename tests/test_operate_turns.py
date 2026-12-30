@@ -155,9 +155,13 @@ class Bench:
 
     def ask(self, text, *answers, sender=ALEX, chat=TEAM, kind="ask", tasks=(), **fields):
         """Someone writes to the bot and the model gives these answers. The texts that the bot posted."""
-        message, before = self.hear(text, sender, chat, **fields), len(self.chat.posts)
-        self.model.answers = list(answers)
-        self.turns.batch(Batch(sender, chat, Decision(kind, "test", tasks), [message]))
+        self.last = Batch(sender, chat, Decision(kind, "test", tasks), [self.hear(text, sender, chat, **fields)])
+        return self.again(*answers)
+
+    def again(self, *answers):
+        """The same messages once more. `why` is what speaks for another try."""
+        before, self.model.answers = len(self.chat.posts), list(answers)
+        self.why = self.turns.batch(self.last)
         assert self.model.answers == [] and self.chat.reactions == []
         return [post.text for post in self.chat.posts[before:]]
 
@@ -1308,12 +1312,18 @@ def test_a_session_that_goes_on_is_told_how_its_plan_stands(bench):
 # when the model cannot be used
 
 
-def test_a_failed_worker_gives_one_message_with_the_reason(bench):
-    assert bench.ask("which port?", BROKEN) == ["I am paused. The model took too long."]
-    assert bench.chat.posts[-1].reply_to == "om_1"
-    bench.ask("publish it", wait())
-    assert bench.ask("go on", inspect(), BROKEN, parent="om_bot2") == ["Task 1 is paused. The model took too long."]
-    assert bench.turns.answered(TEAM) == {ALEX: bench.clock.now - 1}         # that was no answer
+LATER = "I cannot go on at the moment. The model took too long. I try again by myself, nobody has to write again."
+
+
+def test_a_failed_worker_gives_one_message_with_the_reason_and_is_tried_again(bench):
+    assert bench.ask("which port?", BROKEN) == [LATER] and bench.why == "The model took too long."
+    assert bench.chat.posts[-1].reply_to == "om_1" and bench.turns.answered(TEAM) == {}      # that was no answer
+    assert bench.again(BROKEN) == [] and bench.why
+    assert bench.again(reply("Port 80.")) == ["Port 80."] and bench.why == ""
+    assert {turn.folder for turn in bench.model.turns} == {1}                # not a new folder for each try
+    bench.ask("publish it", wait(), sender=KIM)
+    assert bench.ask("go on", inspect(), BROKEN, sender=KIM) == [LATER]
+    assert bench.again(reply("Fine.")) == ["Fine."] and bench.model.turns[-1].session == bench.model.turns[-2].session
 
 
 def test_only_two_failed_batches_in_a_row_are_a_pause(bench):
@@ -1333,7 +1343,9 @@ def test_files_that_cannot_be_read_give_one_message_with_the_reason(bench):
         raise Waiting("GitHub cannot be reached at the moment")
 
     bench.web.head = head
-    assert bench.ask("which port?") == ["I am paused. GitHub cannot be reached at the moment"]
+    assert bench.ask("which port?") == ["I cannot go on at the moment. GitHub cannot be reached at the moment. I try "
+                                        "again by myself, nobody has to write again."]
+    assert bench.why == "GitHub cannot be reached at the moment"
 
 
 def test_a_lost_session_starts_again_with_the_record_and_keeps_the_folder(bench):
@@ -1356,7 +1368,8 @@ def test_what_the_model_has_to_know_survives_a_lost_session(bench):
 
 
 def test_a_session_that_is_lost_twice_is_a_failure(bench):
-    assert bench.ask("is it up?", LOST) == ["I am paused. The model no longer knows this conversation."]
+    [text] = bench.ask("is it up?", LOST)
+    assert "The model no longer knows this conversation." in text and bench.why
 
 
 @pytest.mark.parametrize("stopped", [None, 1])
@@ -1414,9 +1427,9 @@ def test_the_61st_call_of_a_day_says_once_that_it_pauses(bench):
     use_up(bench, 59)
     assert bench.ask("which port?", reply("Port 80.")) == ["Port 80."]
     [text] = bench.ask("and since when?")
-    assert text.startswith("I am paused. The limit of 60 model calls a day is reached. Sam can let me go on with")
-    assert text.endswith("Write to me again after that.")
-    assert bench.ask("hello?") == [] and len(bench.ask("hello?", sender=KIM)) == 1      # everybody hears it once
+    assert text.startswith("The limit of 60 model calls a day is reached. Sam can let me go on with `resume`.")
+    assert text.endswith(" I go on by myself as soon as I have calls again.") and bench.why
+    assert bench.again() == [] and len(bench.ask("hello?", sender=KIM)) == 1            # everybody hears it once
     assert "60 model calls a day" in bench.turns.pause
     bench.turns.allow_more(None)
     assert bench.turns.pause == "" and bench.ask("and since when?", reply("Since May.")) == ["Since May."]
@@ -1429,8 +1442,8 @@ def test_the_21st_call_of_a_task_says_once_that_it_pauses(bench):
     use_up(bench, 19, task=1)
     assert bench.ask("go on", reply("Fine."), parent="om_bot1") == ["Fine."]
     [text] = bench.ask("go on", parent="om_bot1")
-    assert text.startswith("Task 1 is paused. The limit of 20 model calls for one task") and "`resume 1`" in text
-    assert bench.ask("go on", parent="om_bot1") == []
+    assert text.startswith("The limit of 20 model calls for one task is reached.") and "`resume 1`" in text
+    assert bench.again() == []
     assert bench.turns.pause == "" and bench.ask("which port?", reply("80."), sender=KIM) == ["80."]
     bench.turns.allow_more(1)
     assert bench.ask("go on", reply("Fine."), parent="om_bot1") == ["Fine."]
@@ -1439,19 +1452,19 @@ def test_the_21st_call_of_a_task_says_once_that_it_pauses(bench):
 def test_a_limit_in_the_middle_of_the_work_ends_it_with_the_message(bench):
     use_up(bench, 58)
     [text] = bench.ask("is it up?", inspect(), inspect())
-    assert text.startswith("I am paused.") and len(bench.model.turns) == 2
+    assert text.startswith("The limit of 60") and bench.why in text and len(bench.model.turns) == 2
 
 
 @pytest.mark.parametrize("failure", [BROKEN, {"meaning": "maybe"}, None], ids=["broken", "odd", "limit"])
-def test_an_answer_that_cannot_be_checked_is_asked_for_again_once(bench, failure):
+def test_an_answer_that_cannot_be_checked_is_looked_at_again_and_one_message_says_so(bench, failure):
     for _ in range(2):                                       # two questions, one message is enough
         waiting_task(bench, plan="waiting")
     if failure is None:
         use_up(bench, 180, CHECK)
-    for expected in (1, 0):
-        texts = bench.ask("10.0.0.5", *([failure] if failure else []), kind="answer", tasks=(1, 2))
-        assert len(texts) == expected
-    assert "my question for task 1" in bench.chat.posts[-1].text and bench.chat.posts[-1].mention == [ALEX]
+    [text] = bench.ask("10.0.0.5", *[failure] * bool(failure), kind="answer", tasks=(1, 2))
+    assert bench.why and bench.again(*[failure] * bool(failure)) == [] and bench.why
+    assert text.startswith("I cannot read at the moment whether this answers my question for task 1. ")
+    assert text.endswith("I look at it again as soon as I can.") and bench.chat.posts[-1].mention == [ALEX]
     assert "`meaning`" not in bench.chat.posts[-1].text and 0 not in bench.model.folders
     assert failure != {"meaning": "maybe"} or bench.model.dropped == [(0, "codex1"), (0, "codex2")]
     assert bench.ran == [] and bench.store.wait(1).answered_by is None
@@ -1477,14 +1490,14 @@ def test_without_checks_left_everything_that_is_said_to_the_bot_goes_on(bench):
 
 def test_a_follow_up_that_cannot_be_checked_gives_no_message(bench):
     bench.ask("which port?", reply("Port 80."))
-    assert bench.ask("Kim, lunch?", BROKEN, kind="followup") == []
+    assert bench.ask("Kim, lunch?", BROKEN, kind="followup") == [] and bench.why
 
 
 def test_a_message_to_the_bot_is_answered_when_the_check_fails(bench):
     waiting_task(bench)
     assert bench.ask("is it up?", BROKEN, reply("Yes."), tasks=(1,)) == ["Yes."]
     assert bench.model.turns[-1].folder == 1
-    assert bench.ask("is it up?", BROKEN, BROKEN, tasks=(1,)) == ["Task 1 is paused. The model took too long."]
+    assert bench.ask("is it up?", BROKEN, BROKEN, tasks=(1,)) == [LATER]
 
 
 def test_the_running_task_can_be_seen_from_outside(bench):
@@ -1557,7 +1570,7 @@ def test_what_the_bot_says_by_itself_is_kept_too(bench):
     bench.ask("10.0.0.5", BROKEN, kind="answer", tasks=(1,))
     bench.ask("restart web", propose(updates=[change(99, state="done")]), sender=SAM.id)
     paused, unread, refused = later()
-    assert paused == "I am paused. The model took too long." and "my question for task 1" in unread
+    assert paused == LATER and "my question for task 1" in unread
     assert refused == "There is no task 99."
 
 
@@ -1616,7 +1629,8 @@ def test_paused_is_said_without_the_reason_when_the_chat_refuses_that(bench):
         return send(chat_id, text, **more)
 
     bench.chat.send = refuse
-    assert bench.ask("which port?", BROKEN) == ["I am paused."]
+    assert bench.ask("which port?", BROKEN) == ["I cannot go on at the moment. I try again by myself, nobody has to "
+                                                "write again."]
 
 
 def test_a_report_that_is_too_long_for_one_post_gives_way_to_the_outcome(bench):

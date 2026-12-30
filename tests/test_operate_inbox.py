@@ -235,3 +235,55 @@ def test_a_connection_that_brings_newer_messages_again_is_not_dead(bench):
     bench.inbox.heard(bench.write())
     bench.now += 7200
     assert not bench.inbox.dead and not bench.inbox.give_up()
+
+
+# work that failed
+
+def failed(bench, *messages):
+    """Work on these messages began and failed. The minutes until they come back."""
+    bench.inbox.at_work(messages)
+    bench.inbox.later(messages)
+    begun = bench.now
+    while not (due := bench.inbox.due()):
+        bench.now += 60
+    assert due == [(message, ASK) for message in messages] and bench.inbox.due() == []
+    return (bench.now - begun) / 60
+
+
+def noted(bench, count):
+    messages = [bench.write() for _ in range(count)]
+    for message in messages:
+        bench.inbox.begin(message, ASK)
+        bench.store.add_message(message)
+    return messages
+
+
+def test_what_failed_comes_back_after_5_15_and_60_minutes_and_then_every_hour(bench):
+    first, second = noted(bench, 2)
+    assert [failed(bench, first, second) for _ in range(5)] == [5, 15, 60, 60, 60]
+    third, = noted(bench, 1)                                # it joins the others and does not begin again at 5
+    assert failed(bench, first, second, third) == 60
+    bench.inbox.end([first, second, third])
+    assert bench.inbox.due() == bench.inbox.unfinished() == []
+
+
+def test_a_restart_does_not_try_again_before_its_time(bench):
+    waits, begun = noted(bench, 2)
+    bench.inbox.later([waits])
+    bench.restart()
+    assert bench.inbox.unfinished() == [(begun, ASK)] and bench.inbox.due() == []
+    bench.now += 300
+    assert bench.inbox.due() == [(waits, ASK)]
+    bench.restart()                                         # it died right after it had taken them
+    assert bench.inbox.unfinished() == [(waits, ASK), (begun, ASK)]
+
+
+def test_a_plan_from_other_work_of_the_same_person_does_not_end_what_failed(bench):
+    message, = noted(bench, 1)
+    bench.inbox.at_work([message])
+    bench.inbox.later([message])
+    task = bench.store.add_task("Publish a port", who="Helper", asked_by=ALEX, chat_id="oc_other", message_id="",
+                                by=ALEX).number
+    bench.store.add_plan(task, asked_by=ALEX, operations=[], files={}, base="c0")
+    bench.now += 300
+    assert bench.inbox.due() == [(message, ASK)]

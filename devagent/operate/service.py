@@ -294,6 +294,7 @@ class Service(Commands):
         self._regularly("chat", 30, self._write_status)
         self._regularly("say", 60, self._send_again)
         self._regularly("turn", 30, self.turns.look_after)
+        self._regularly("turn", 60, self._take_up)
         self._regularly("read", 120, self.catch_up)
         self._regularly("read", 86400, self._prune)
 
@@ -315,6 +316,11 @@ class Service(Commands):
     def _look_after(self) -> None:
         for name in self.plans.look_after():
             self._run_plan(name)
+
+    def _take_up(self) -> None:
+        """What failed is tried again when its time has come, in the way of a restart."""
+        for m, decision in self.inbox.due():
+            self._dispatch(m, decision)
 
     def _send_again(self) -> None:
         """What the chat did not take, without the questions of tasks that are over."""
@@ -349,16 +355,19 @@ class Service(Commands):
 
     def _work(self, batch: Batch) -> bool | None:
         self.inbox.at_work(batch.messages)
-        self._cut_off, last = None, batch.messages[-1]
+        self._cut_off, last, why = None, batch.messages[-1], []
         if batch.decision.kind == "ask":
-            self.turns.batch(batch)
-        elif kind := failure(lambda: self.turns.batch(batch), f"Message {last.id}"):
+            why.append(self.turns.batch(batch))
+        elif kind := failure(lambda: why.append(self.turns.batch(batch)), f"Message {last.id}"):
             # It may be small talk, so this is said once for each question or answer and not under every message.
             about = [self.store.wait(task).until for task in batch.decision.tasks] or self.turns.answered(
                 batch.chat_id).get(batch.sender)
             key = f"error:{batch.chat_id}:{batch.sender}:{about}"
             self._on("say", lambda: self.outbox.post(batch.chat_id, self._wrong(kind), key=key, reply_to=last.id,
                                                      keep=True))
+        if any(why):
+            self.inbox.later(batch.messages)
+            return True                    # they are not finished
         stop = self._cut_off
         if stop and stop.chat_id != batch.chat_id:     # in the same chat the answer to it says enough
             who, number = self.outbox.name(stop.sender, batch.chat_id), self._number(stop)
