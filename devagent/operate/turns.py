@@ -133,7 +133,7 @@ class Turns:
         that is certain."""
         if work:
             self._stands(work, "planned", f"not finished: {error}")
-        if work or self.promised(batch):
+        if work or self.promised(batch) or self._waiting(batch):
             self._say_why(batch, "I could not finish this.", str(error), "Mention me and ask again.",
                           key=f"{batch.messages[-1].id}:answer")
 

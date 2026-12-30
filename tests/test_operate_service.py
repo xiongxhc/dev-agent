@@ -1517,6 +1517,14 @@ def test_a_first_failure_long_after_the_request_is_said_too(world, hours, said):
     assert hours < 24 or world.store.get("unfinished") == {}
 
 
+def test_an_awaited_answer_that_nobody_could_check_for_a_day_gets_a_word(world):
+    ask_alex(world)
+    world.say("done, 8080 is open", wait=False)             # and the process is down for more than a day
+    world.now += 25 * 3600
+    assert restarted(world, BROKEN) == [GIVEN_UP] and world.chat.posts[-1].reply_to == f"om_{world.count}"
+    assert world.store.get("unfinished") == {}
+
+
 def test_small_talk_that_could_not_be_checked_for_a_day_gets_no_word(world, monkeypatch):
     world.say("which port?", reply("Port 80."), **to_bot())
     monkeypatch.setattr(world.model, "turn", lambda *args: raising(BROKEN))
