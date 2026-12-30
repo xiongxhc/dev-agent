@@ -237,7 +237,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--config", required=True, metavar="FILE", help="the configuration file")
     commands = parser.add_subparsers(dest="command", required=True)
 
-    serve = commands.add_parser("serve", help="run the service, it refuses to start when `check` finds something")
+    serve = commands.add_parser("serve", help="run the service, if nothing speaks against it")
     serve.set_defaults(run=_serve)
     check = commands.add_parser("check", help="print what speaks against starting the service")
     check.set_defaults(run=_check)

@@ -1,7 +1,7 @@
 # dev-agent chat service (`devagent/operate/`): design
 
 **Date:** 2026-12-29
-**Status:** design approved, being built.
+**Status:** done. The part "Next" is open.
 
 ## Problem
 
@@ -24,7 +24,8 @@ One person is the approver. The configuration names this person by account ID.
 - Anyone in an enabled group can ask the bot for work or a status.
 - It continues a task when the message it was waiting for arrives, with or without an @mention.
 - It writes code and offers it as a pull request.
-- It changes nothing live until the approver approves the exact plan in the chat.
+- It changes nothing live until the approver approves the exact plan in the chat, or asks for a restart in
+  their own words.
 - It keeps one overall task list for everything that comes up in the chats, whoever does it.
 - It keeps its place across restarts, days and different message threads.
 - The approver's own coding session can see what it did and what it is waiting for.
@@ -78,17 +79,18 @@ notes in the repository, through the same plan and approval as any other change.
 
 ### Worker
 
-The worker runs one Codex turn at a time. Two separate limits keep it in:
+The worker runs one Codex turn at a time. Three separate limits keep it in:
 
 1. It runs as its own Linux user, with no sudo, no Docker and no access to the controller's home
    folder.
 2. Codex's permission settings let its commands see system files and this task's folder only, with
    no network.
+3. A turn ends when it takes too long, or more than 1 GB of the disk or half of what is free there.
 
-Both are needed. In a test, commands under Codex's default sandbox could read Codex's own login and
-another task's files. With the settings in point 2 they could read neither of these, nor the
-controller's keys, and they had no network. The service repeats this test at every start. It refuses
-to work if a command can do one of these:
+The first two are both needed. In a test, commands under Codex's default sandbox could read Codex's
+own login and another task's files. With the settings in point 2 they could read neither of these,
+nor the controller's keys, and they had no network. The service repeats this test at every start. It
+refuses to work if a command can do one of these:
 
 - read Codex's login, another task's files or session, or the controller's files and keys;
 - use Docker;
@@ -102,7 +104,7 @@ Every turn ends with exactly one action:
 | `inspect` | Ask the controller for live state from a fixed read-only list |
 | `search_team` | Search the team's shared notes, read-only, if the installation has a search |
 | `propose_plan` | Offer operations and changed files for approval |
-| `wait` | Name the person, the chat and the answer it needs |
+| `wait` | Ask one person of this chat something, and go on after the answer |
 | `finish` | Close the task with a short result |
 | `switch` | Move this message to the task it belongs to |
 
@@ -128,9 +130,10 @@ anything else, the bot can only choose from a fixed list:
 | Take down a port the bot published | Always |
 | Apply a listed service's settings file, from the main branch or as changed in the same plan | Always |
 | Message another group | Always |
+| Wait for one person's answer | Not needed |
 
-Pull requests, merges and messages to other groups are built in. An installation adds the operations
-for its own services.
+Pull requests, merges, messages to other groups and waiting for an answer are built in. An installation
+adds the operations for its own services.
 
 - A restart never starts a stopped service. `systemctl restart` does that, so a restart uses
   `try-restart`.
@@ -185,10 +188,10 @@ ran is undone, last one first. If a port was published and does not answer, it i
 Files, running and enabled services and open ports are compared with the state before, and the chat
 is told the result.
 
-If an undo fails, the bot stops, says exactly what is still open and waits for the approver. `stop 7`
-tries once more. Until that worked, every new plan of the task needs approval and names what is
-open. After a merge nothing is undone, because the machine and the repository would then differ. A
-later failure is reported to the approver.
+If an undo fails, the plan stays as it is. The bot says exactly what is still open and waits for the
+approver. `stop 7` tries once more. Until that worked, every new plan of the task needs approval and
+names what is open. After a merge nothing is undone, because the machine and the repository would
+then differ. A later failure is reported to the approver.
 
 Code the worker writes never runs on the machine outside its sandbox. Services can run with the
 rights of the controller's account, which can read every key. So a merged change to a service's code
@@ -214,14 +217,16 @@ Sam:  @Bot approve 7a
 - An approval counts only when it was written after the plan was shown, or as a reply to it.
 - A plan is named after its task: 7a, then 7b if it is revised. Approval is `approve 7a`, `批准 7a`
   or `同意 7a`, or one of those words as a direct reply to the plan. "ok" and "好的" never count, and
-  an old letter is refused.
+  an old letter is refused. When something close to an approval names or quotes a plan, the bot answers
+  with the exact words. It names no other plan, because the approver would copy it.
 - An approval covers that plan's exact operations and files, once, including the push and merge it
   names. The approver has 24 hours to approve. An approved plan may then wait up to 7 days for its
   named answer.
 - A plan shows only what it carries out. One with a changed file that none of its operations takes is
   refused before anybody sees it.
 - Before each operation, the controller checks that the files involved, in the repository and on the
-  machine, have not changed. If one has, the next letter is sent for approval.
+  machine, have not changed. If one has, the plan ends and what it did is undone. The bot says why, and
+  whoever still wants it asks again.
 - A plan can contain a wait. The named person's answer then continues the approved plan. If the
   answer changes any operation, a new plan is needed.
 - A plan takes its changes with it. When it is rejected, has ended or was stopped, the next work
@@ -235,14 +240,17 @@ Sam:  @Bot approve 7a
   restart while Sam asks for the status, these are two turns, and Alex's restart needs approval.
 - An operation that is free for the approver can name words, for a restart `restart` or `reboot`. One of
   them has to be in what the approver wrote, otherwise it needs approval too. A new conversation has the
-  words of all the others in its prompt, and what the model makes of them decides nothing.
+  words of all the others in its prompt, and what the model makes of them decides nothing. A quote, code
+  and crossed-out words do not count, and neither does a message that is more than 30 minutes old. While
+  the same operation waits for approval in another plan, it needs approval here too.
 - The report of a plan that needed no approval begins with a line that does not come from the model:
   "Plan 7a, asked by Sam, ran without approval: Restart web."
 - Once someone else had a turn in a conversation with the model, every operation in it needs approval,
   also one that the approver asks for. The model still knows what the others wanted.
 - `stop` from the approver halts everything, with or without an @mention. A plan that is running is
   treated like one with a failed step, so what it already changed is undone. Nothing new starts until
-  the approver writes `resume` or `继续`. `stop 7` halts one task. The person who asked can cancel
+  the approver writes `resume` or `继续`. The approver can also say it to the bot in other words, such as
+  "please stop". `stop 7` halts one task. The person who asked can cancel
   their own. `stop` takes effect before it is saved, so it also works when saving fails.
 - A second, separate model pass reads the final changes and lists any deletion, key access, new open
   port or changed address in the plan message.
@@ -267,7 +275,7 @@ One list for all work that comes up in the chats, whoever does it.
 
 Web service
   7  Publish port 8080          Bot     needs approval   plan 7a
-  8  Test settings              Bot     waiting          backend address from Alex
+  8  Test settings              Bot     waiting          Alex: which address has the backend?
   9  Backend changes            Alex    working
 Docs
   5  Rewrite the setup guide    Sam     working          then a test on a clean machine
@@ -276,6 +284,9 @@ Docs
 - The bot adds its own work and whatever it waits for from others.
 - Anyone in an enabled group can add, change or close an entry in plain words, for example "add to
   the list: test the page on a phone, for Alex".
+- While a task has an open plan, nobody can close it, and only the approver and whoever asked for it can
+  drop it. It keeps its title while the plan waits for approval. A dropped task is taken up again only by
+  these two, or by the approver alone when they dropped it.
 - `tasks` shows everything open. `tasks waiting`, `tasks Alex`, `tasks web` and `tasks done` narrow
   it.
 - It is one list across groups. A task the approver adds in a private message never appears in a
@@ -290,20 +301,23 @@ Docs
 ## When it speaks
 
 It stores every message in an enabled group and keeps it for 30 days. Messages from other groups are
-dropped before they are stored. It calls the model only when:
+dropped before they are stored. A message makes it call the model only when:
 
 - someone @mentions it or replies to it;
 - a person it is waiting for writes in that group;
-- the person it just answered writes again within 5 minutes, without an @mention.
+- the person it just answered writes again within 5 minutes, without an @mention;
+- another program asked its sender something through the same app in the last three days, and the answer
+  is not there yet.
 
-In the last two cases a small check first asks whether the message is meant for it. If not, it stays
-silent.
+In all but the first case a small check first asks whether the message is meant for it. If not, it
+stays silent.
 
 - Messages one person sends in quick succession are read together, after a 10-second pause. Messages
   from different people are never combined.
 - `stop`, approvals and `tasks` are handled at once, without the pause and also while a turn is
   running.
-- A message that @mentions someone else is not for it, unless it is the answer it waits for.
+- A message that @mentions someone else and not the bot is not for it, unless it is the answer it waits
+  for.
 - If someone tells it to be quiet, it reacts only to @mentions and to answers it waits for in that
   group for the rest of the day.
 - It records why it spoke or stayed silent, so a wrong decision can be explained and corrected.
@@ -315,10 +329,12 @@ silent.
 - After a restart, open tasks resume. An operation that was running is inspected and reported, never
   repeated blindly.
 - A message that cannot be saved is not confirmed, so Feishu sends it again.
+- Requests that are more than a day old when it reads them are not acted on, and it says so once.
 - If the model, its login or GitHub fails, the bot says once that it cannot go on and why. It tries
-  again by itself for a day, after 5, 15 and 60 minutes and then every hour. It does not switch models.
-- A task gets 20 model turns and a day 60. At the limit the bot says so, and it goes on by itself when
-  it has calls again.
+  again by itself, after 5, 15 and 60 minutes and then every hour, and gives up after a day or after three
+  more failures while other work goes through. It does not switch models.
+- A task gets 20 model turns and a day 60. At the limit the bot says so. It goes on by itself the next
+  day, and with the task after `resume 7`.
 
 The waiting times and turn limits in this document are defaults. The configuration can change them.
 

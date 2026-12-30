@@ -364,9 +364,18 @@ designs live in [`docs/specs/`](docs/specs/). ✅ shipped · ◐ partial · ⬜ 
   `bin/deploy-bot.sh` and the `feishu` extra. Its last version is in commit `b26484f`.
   - Why: it could only build or update an app. It could not answer a question, keep a task or ask
     for approval, and in a group it reacted to a message that mentions anyone, not only the bot.
-  - What follows: a chat service in `devagent/operate/` replaces it and is being built. Builds from
+  - What follows: a chat service in `devagent/operate/` replaces it, see the next entry. Builds from
     chat return behind it later. M26 was designed inside the listener and moves to the chat service.
     Design: [`docs/specs/2026-12-29-dev-agent-operate-design.md`](docs/specs/2026-12-29-dev-agent-operate-design.md).
   - For existing users: builds and updates start from the command line. `FEISHU_APP_ID`,
     `FEISHU_APP_SECRET`, `FEISHU_LOG_LEVEL` and `DEVAGENT_FEISHU_RUNS_DIR` are no longer read. The
     outbound group webhook in `channels/feishu.py` is unchanged.
+- **Chat service** *(2026-12-30)*. `devagent/operate/` lets a Feishu bot carry out agreed work on the
+  machine it runs on. It reads the enabled groups, keeps one task list, writes code and opens pull
+  requests. It changes something live only after one person, the approver, approved exactly that plan
+  or asked for a restart in their own words.
+  - How it is kept in: the service has the keys and no model. The model runs as a second Linux user, in
+    Codex's sandbox, without these keys and without a network for its commands. What it can change
+    outside comes from a fixed list, and each of these operations has a check and an undo.
+  - Tested with the real model and in a Linux container. The first trial with people is still ahead.
+  - How to set it up: [README](README.md#chat-service).
