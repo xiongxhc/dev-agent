@@ -236,6 +236,8 @@ Sam:  @Bot approve 7a
 - An operation that is free for the approver can name words, for a restart `restart` or `reboot`. One of
   them has to be in what the approver wrote, otherwise it needs approval too. A new conversation has the
   words of all the others in its prompt, and what the model makes of them decides nothing.
+- The report of a plan that needed no approval begins with a line that does not come from the model:
+  "Plan 7a, asked by Sam, ran without approval: Restart web."
 - Once someone else had a turn in a conversation with the model, every operation in it needs approval,
   also one that the approver asks for. The model still knows what the others wanted.
 - `stop` from the approver halts everything, with or without an @mention. A plan that is running is

@@ -2014,7 +2014,8 @@ def test_what_two_people_write_at_the_same_time_keeps_the_rights_of_each(world):
     assert polled(world, reply("Port 80."), propose())[0] == "Port 80." and world.port.log == []
     assert (world.store.plan("1a").asked_by, world.store.plan("1a").state) == (ALEX, "proposed")
     assert world.say("publish port 9090", propose("9090"), reply("Port 9090 is open."), sender=SAM.id, **to_bot()) == [
-        "Port 9090 is open."] and world.port.log == ["open 9090"]
+        "Plan 2a, asked by Sam, ran without approval: Open port 9090.\n\nPort 9090 is open."]
+    assert world.port.log == ["open 9090"]
 
 
 def test_while_a_plan_waits_others_get_their_answers(world):

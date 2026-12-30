@@ -163,8 +163,10 @@ class Turns:
         if words is None and session:
             words = self._told(work, plan, outcome)
             self.store.set(f"report:{plan.name}", words)
+        first = self.plans.unapproved(plan)
+        texts = ["\n\n".join(filter(None, (first, text))) for text in (words, outcome.text) if text]
         posted = any(self._say(work.chat_id, text, key=work.key, mention=[work.person], session=session and session.id)
-                     for text in (words, outcome.text) if text and self.outbox.fits(text))
+                     for text in texts if self.outbox.fits(text))
         if not posted:
             self.plans.not_told(plan)      # its chat does not take it, so the approver hears of it in private
         elif session:

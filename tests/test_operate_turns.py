@@ -1825,6 +1825,17 @@ def test_without_words_of_the_model_the_outcome_is_sent_as_it_is(bench, answer):
     assert bench.store.newest_plan(1).name == "1a" and bench.store.wait(1, ALEX) is None and bench.looked == []
 
 
+@pytest.mark.parametrize("answer, said", [
+    (reply("web is fine."), "web is fine."), (BROKEN, "restart web: it answers"),
+    (reply("x" * 25_950), "restart web: it answers")], ids=["the model", "no model", "too long together"])
+def test_the_report_of_a_plan_that_nobody_approved_begins_with_what_ran(bench, answer, said):
+    """A model that somebody has talked into it writes the report as well."""
+    bench.ask("restart web", propose(), sender=SAM.id)
+    bench.store.start_step("1a", 0, {})
+    [post] = report(bench, answer)
+    assert post.text == f"Plan 1a, asked by Sam, ran without approval: restart web.\n\n{said}"
+
+
 def test_a_report_is_written_in_a_folder_without_the_changes_of_the_plan(bench):
     bench.ask("publish port 8080", writes(bench, propose("open")), sender=SAM.id)
     del bench.model.folders[1]
@@ -1833,7 +1844,7 @@ def test_a_report_is_written_in_a_folder_without_the_changes_of_the_plan(bench):
     assert "| Plan 1a is done. Your folder has the newest files" in bench.model.turns[-1].prompt
     bench.web.head = lambda: (_ for _ in ()).throw(Waiting("GitHub cannot be reached at the moment"))
     bench.store.add_plan(1, asked_by=SAM.id, operations=[], files={}, base="c0")
-    bench.store.set("message:1b", {"session": 1})
+    bench.store.set("message:1b", {"session": 1, "needs_approval": True})
     assert [post.text for post in report(bench, name="1b", text="It is done.")] == ["It is done."]
 
 

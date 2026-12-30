@@ -120,7 +120,7 @@ def _known(name, registry: dict[str, Operation]) -> Operation:
     return registry[name]
 
 
-def _line(plan: Plan, registry: dict[str, Operation], index: int) -> str:
+def step_line(plan: Plan, registry: dict[str, Operation], index: int) -> str:
     """A step as the plan message shows it."""
     name, args = plan.operations[index]["name"], plan.operations[index]["args"]
     try:
@@ -161,7 +161,7 @@ def carry_out(plan: Plan, registry: dict[str, Operation], store: Store, *,
                 try:
                     store.set(key, reason)
                 except Exception:
-                    kept = [_line(plan, registry, index) for index in store.steps(plan.name)]
+                    kept = [step_line(plan, registry, index) for index in store.steps(plan.name)]
                     return Outcome("stuck", "\n".join([
                         reason, "Nothing was undone, because it cannot be noted",
                         f"Still in place: {'; '.join(reversed(kept))}" if kept
@@ -176,7 +176,7 @@ def _go_on(plan: Plan, registry, store: Store, clock, stopped, held) -> Outcome:
 
     lines = []
     for index, (operation, args) in enumerate(_operations(plan, registry)):
-        line, step = _line(plan, registry, index), store.steps(plan.name).get(index)
+        line, step = step_line(plan, registry, index), store.steps(plan.name).get(index)
         if step is None or step.state != "done":
             try:
                 if step is None:
@@ -217,7 +217,7 @@ def _undo(plan: Plan, registry, store: Store, reason: str) -> Outcome:
     undone, still_open, merged, not_merged = [], [], False, False
     for index, step in sorted(steps.items(), reverse=True):
         name, args = plan.operations[index]["name"], plan.operations[index]["args"]
-        line = _line(plan, registry, index)
+        line = step_line(plan, registry, index)
         try:
             operation = _known(name, registry)
             if step.state != "undone":

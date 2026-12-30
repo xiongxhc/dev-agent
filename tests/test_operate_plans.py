@@ -1541,6 +1541,35 @@ def test_an_end_that_the_turns_could_not_tell_reaches_the_approver(world, fails,
         ("oc_private", f"Plan 1a {how}. The details could not be posted.")]
 
 
+def test_what_ran_without_approval_is_named_and_nothing_else(world):
+    """Nobody has seen such a plan, so these words are the first that people read of it."""
+    name = world.propose("open", "restart", asked_by="ou_sam", files={"a": "1\n"}).name
+    assert world.plans.unapproved(world.store.plan(name)) == ""
+    world.registry["restart"].fails["check"] = Failed("web is not running")
+    world.plans.run(name)
+    assert world.plans.unapproved(world.store.plan(name)) == "Plan 1a, asked by ou_sam, ran without approval: Open."
+    del world.registry["open"]             # the extensions file is another one after a restart
+    assert world.plans.unapproved(world.store.plan(name)) == "Plan 1a, asked by ou_sam, ran without approval: open."
+    world.plans.run(other := approved(world, "publish"))
+    assert state(world, other) == "done" and world.plans.unapproved(world.store.plan(other)) == ""
+
+
+def test_an_end_without_a_model_says_too_that_nobody_approved_it(world):
+    world.registry["restart"].fails["verify"] = Waiting("web does not answer yet")
+    name = world.propose("restart", asked_by="ou_sam", task=world.task(asked_by="ou_sam")).name
+    world.plans.run(name)
+    world.halted = True
+    world.plans.run(name)
+    first, second, *_ = world.chat.posts[-1][1].split("\n\n")
+    assert first == "Plan 1a, asked by Sam, ran without approval: Restart." and second == "Plan 1a was stopped."
+
+
+def test_the_line_for_an_end_that_cannot_be_posted_says_too_that_nobody_approved_it(world):
+    world.plans._report = lambda plan, outcome: world.plans.not_told(plan)
+    world.plans.run(world.propose("restart", asked_by="ou_sam").name)
+    assert world.chat.posts[-1][1] == "Plan 1a is done. It ran without approval. The details could not be posted."
+
+
 def test_a_message_that_nobody_can_get_does_not_hold_up_the_others(world):
     world.registry["publish"].fails |= {"verify": Failed("no answer"), "undo": Failed("still open")}
     name = approved(world, "publish")

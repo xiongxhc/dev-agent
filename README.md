@@ -397,7 +397,8 @@ An approval counts only in plain words of the approver's own, written after the 
 reply to it. Opening a pull request needs none when the approver asks for it, and an operation of the
 extensions file can be free in the same way. It needs one all the same when the request is more than 30
 minutes old, when the approver's own words do not name it (`restart` for a restart, a quoted line does
-not count), and once somebody else had a turn in that conversation with the model.
+not count), and once somebody else had a turn in that conversation with the model. The report of a
+plan that needed no approval begins with a fixed line that says so and names what was carried out.
 
 `stop` takes effect before it is saved, so it works even when nothing can be saved. Whoever's request
 it cuts off in another chat gets one line that says so.

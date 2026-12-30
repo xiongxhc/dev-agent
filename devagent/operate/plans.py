@@ -9,7 +9,7 @@ from itertools import takewhile
 from string import ascii_lowercase
 
 from .approval import Command, refusal
-from .operations import Operation, Outcome, WaitForAnswer, carry_out, check_plan, needs_approval
+from .operations import Operation, Outcome, WaitForAnswer, carry_out, check_plan, needs_approval, step_line
 from .outbox import key_in
 from .plantext import describe, plain, plain_lines, proposal
 from .records import Message, Plan, Rejected, Task, Wait
@@ -301,8 +301,8 @@ class Plans:
 
     def _begun(self, plan: Plan, before: int = 99) -> str:
         """The operations that were started, up to this one."""
-        items = [plan.operations[index] for index in self._store.steps(plan.name) if index < before]
-        return "; ".join(plain(self.registry[item["name"]].describe(plan, item["args"])) for item in items)
+        return "; ".join(plain(step_line(plan, self.registry, index))
+                         for index in self._store.steps(plan.name) if index < before)
 
     def _say(self, plan: Plan, key: str, text: str, mention=()) -> None:
         """One message about a plan at work, once."""
@@ -348,6 +348,12 @@ class Plans:
                      for index, step in self._store.steps(plan.name).items())
         return not merged and not any(self._store.steps(other.name) for other in self._newer(plan))
 
+    def unapproved(self, plan: Plan) -> str:
+        """The first line of every word about the end of a plan that needed no approval: nobody has seen it, and
+        a model may leave it out. Empty for any other plan, and while nothing of it has run."""
+        begun = "" if self._shown(plan)["needs_approval"] else self._begun(plan)
+        return begun and f"Plan {plan.name}, asked by {plan.asked_by}, ran without approval: {begun}."
+
     def _tell(self, plan: Plan) -> None:
         """Tells the people how the plan ended, once."""
         if (not self._ended(plan) or self._told(plan)
@@ -361,6 +367,7 @@ class Plans:
             self._untold[plan.name] = self._untold[plan.name] or self._clock() + _PATIENCE
             return
         shown, key = self._shown(plan), self._key(plan)
+        told = "\n\n".join(filter(None, [self.unapproved(plan), told]))
         if self._outbox.post(shown["chat_id"], told, key=key,
                              mention=[self._approver] if plan.state == "stuck" else (),
                              session=shown["session"]):
@@ -372,7 +379,8 @@ class Plans:
         is no longer there. One fixed line goes to the same chat, and if that is not possible to the
         approver in private. With it the end counts as told, otherwise it is tried again later."""
         how = self._store.get(f"how:{plan.name}") or {"done": "is done", "undone": "was undone"}[plan.state]
-        text, key = f"Plan {plan.name} {how}. The details could not be posted.", self._key(plan)
+        free = " It ran without approval." * bool(self.unapproved(plan))
+        text, key = f"Plan {plan.name} {how}.{free} The details could not be posted.", self._key(plan)
         people = dict.fromkeys([self._approver] * (plan.state == "stuck") + [plan.asked_by])
         private = self._store.get("private_chat")
         if not (self._outbox.post(self._shown(plan)["chat_id"], text, key=key, mention=people)
