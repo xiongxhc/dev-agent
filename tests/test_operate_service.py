@@ -1081,6 +1081,27 @@ def test_whom_the_service_itself_mentions_is_not_asked_by_another_program(world)
     assert world.say("lunch?", sender=SAM.id) == []
 
 
+@pytest.mark.parametrize("busy", [False, True])
+def test_whom_a_stopped_plan_had_asked_hears_only_once_that_it_is_over(world, busy):
+    """The end of the plan says it, also when another plan holds up its lane for a while."""
+    world.registry |= {"open_port": Port(), "wait_for_answer": WaitForAnswer(world.store, 7, clock=lambda: world.now)}
+    ask = {"name": "wait_for_answer", "args": [{"name": "person", "value": ALEX},
+                                               {"name": "what", "value": "Is 8080 free?"}]}
+    plan = propose()
+    world.say("publish port 8080", plan | {"operations": [ask, *plan["operations"]]}, **to_bot(sender=KIM))
+    world.say("approve 1a", sender=SAM.id)
+    assert world.chat.posts[-1].mention == [ALEX] and "Is 8080 free?" in world.chat.posts[-1].text
+    world.lanes.held = {"plan"} if busy else set()
+    world.say("stop 1", sender=SAM.id)
+    for _ in range(3):
+        status(world)
+    world.lanes.held = set()
+    for _ in range(3):
+        status(world)
+    assert [post.text for post in world.chat.posts if "need to answer any more" in post.text] == [
+        "Plan 1a was stopped.\n\nAlex does not need to answer any more"]
+
+
 @pytest.mark.parametrize("closed_by", ["stop 1", "the command line", "the model", "who was asked", "their own words"])
 def test_who_was_asked_hears_once_that_the_task_is_closed(world, closed_by):
     ask_alex(world)
