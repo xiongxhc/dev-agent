@@ -1117,6 +1117,15 @@ def test_an_answer_that_is_here_before_the_question_of_another_program_is_heard_
     assert world.model.prompts[-1].count('done, 8790 is open"') == 1 and polled(world) == []
 
 
+@pytest.mark.parametrize("text", ["同意", "approve", "不同意", "继续"])
+def test_a_bare_yes_or_no_that_is_here_before_the_question_is_an_answer_too(world, text):
+    polled(world)
+    world.chat.said = [replace(world.write("@Alex may I restart the test host?", mentions=frozenset({ALEX}),
+                                           from_bot=True), sender="cli_app")]
+    assert world.say(text, parent=world.chat.said[0].id) == []
+    assert polled(world, reply("I pass it on.")) == ["I pass it on."]
+
+
 def test_what_another_program_said_can_be_quoted_and_is_over_after_three_days(world):
     asked_by_another_program(world)
     parent = world.chat.said[0].id
