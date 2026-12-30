@@ -35,6 +35,10 @@ from pathlib import Path
 if "exec" not in sys.argv:
     sys.exit()
 prompt, schema = sys.stdin.read(), json.loads(Path(sys.argv[sys.argv.index("--output-schema") + 1]).read_text())
+stumble = Path(sys.argv[0]).with_name("stumble")
+if stumble.exists():
+    stumble.unlink()
+    sys.exit("no connection")
 if "take your time" in prompt:
     Path(sys.argv[0]).with_name("began").touch()
     time.sleep(60)
@@ -154,12 +158,12 @@ class Town:
                                submit=lambda lane, work: self.work.append(work), clock=clock)
         self.service.start()
 
-    def say(self, text, sender=ALEX, mentions=(), killed=False):
+    def say(self, text, sender=ALEX, mentions=(), killed=False, rounds=8):
         """Someone writes, and the service works until it has nothing to do. When it is killed, that happens before
         every single piece of its work: the piece is lost, and another process begins."""
         before, self.now, self.count = len(self.posts), self.now + 1, self.count + 1
         self.service.handle(Message(f"om_{self.count}", TEAM, sender, text, self.now, frozenset(mentions)))
-        for _ in range(8):
+        for _ in range(rounds):
             if killed:
                 self.kill()
             self.now += 15
@@ -191,6 +195,20 @@ def test_from_the_question_to_the_answer(tmp_path, codex, killed):
     assert (answer.text, answer.mention) == ("Port 8080 is open.", [ALEX]) and town.port.ran == ["8080"]
     assert (town.store.task(1).state, town.store.plan("1a").state) == ("done", "done")
     assert len({post.key for post in town.posts}) == len(town.posts) == 4
+    town.store.close()
+
+
+@pytest.mark.parametrize("killed", [False, True], ids=["", "killed in every step"])
+def test_a_codex_that_fails_is_asked_again(tmp_path, codex, killed):
+    town, stumble = Town(tmp_path, codex), codex / "bin/stumble"
+    stumble.touch()
+    later, plan = town.say("publish port 8080", mentions=[BOT.id], killed=killed, rounds=30)
+    assert "I try again by myself" in later.text and plan.key == "1a"
+    town.say("approve 1a", SAM.id, killed=killed)
+    stumble.touch()
+    later, answer = town.say("yes, it is free", killed=killed, rounds=30)
+    assert "I look at it again" in later.text and answer.text == "Port 8080 is open." and town.port.ran == ["8080"]
+    assert len({post.key for post in town.posts}) == len(town.posts) and town.store.get("unfinished") == {}
     town.store.close()
 
 

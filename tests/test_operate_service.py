@@ -1412,11 +1412,34 @@ class Script(Model):
         return super().turn(id, prompt, session, schema)
 
 
-def lived(folder, dies_at):
-    """The world after a request, its approval and an awaited answer, when the process dies right before its step
-    number `dies_at`. A step is a write to the store, a post, a call of the model or an operation."""
+class Stumbles(Model):
+    """Asks Alex first. When he has answered, one call with this format fails."""
+
+    def __init__(self, schema):
+        super().__init__()
+        self.schema = schema
+
+    def turn(self, id, prompt, session=None, schema=ACTION_SCHEMA):
+        opened = "8080 is open" in prompt
+        if opened and schema is self.schema:
+            self.schema = None
+            raise BROKEN
+        self.answers = [meant() if schema is MEANT_SCHEMA else
+                        {"action": "finish", "text": "Port 8080 is open."} if "it answers" in prompt else
+                        propose() if opened else
+                        {"action": "wait", "text": "Can you open port 8080?", "person": ALEX}]
+        return super().turn(id, prompt, session, schema)
+
+
+PLANNED = ("publish port 8080", to_bot()), ("approve 1a", {"sender": SAM.id}), ("yes", {})
+ASKED = ("ask Alex, then publish it", to_bot()), ("done, 8080 is open", {}), ("approve 1a", {"sender": SAM.id})
+
+
+def lived(folder, dies_at, model=Script, said=PLANNED, rounds=4):
+    """The world after these messages, when the process dies right before its step number `dies_at`. A step is a write to
+    the store, a post, a call of the model or an operation."""
     world = World(folder)
-    world.model, world.steps = Script(), 0
+    world.model, world.steps = model(), 0
     world.registry |= {"open_port": Port(), "wait_for_answer": None}
 
     def counted(target, name):
@@ -1445,10 +1468,10 @@ def lived(folder, dies_at):
     for target, name in ((world.chat, "send"), (world.model, "turn"), (world.registry["open_port"], "run")):
         counted(target, name)
     begin()
-    for text, fields in (("publish port 8080", to_bot()), ("approve 1a", {"sender": SAM.id}), ("yes", {})):
+    for text, fields in said:
         message = world.write(text, **fields)
         survive(lambda: world.service.handle(message))
-        for _ in range(4):
+        for _ in range(rounds):
             world.now += 15
             survive(lambda: (world.service.tick(), world.lanes.run()))
     return world
@@ -1473,6 +1496,28 @@ def test_nothing_runs_or_is_said_twice_wherever_the_process_dies(tmp_path):
     undone = [keys for state, keys in ends if state != "done"]
     assert 1 <= len(undone) <= 2 and all("1a:report" in keys for keys in undone)
     assert {state for state, _ in ends} == {"done", "undone"}
+
+
+@pytest.mark.parametrize("schema", [MEANT_SCHEMA, ACTION_SCHEMA], ids=["the check", "the turn"])
+def test_a_call_that_fails_loses_nothing_wherever_the_process_dies(tmp_path, schema):
+    def outcome(dies_at):
+        folder = tmp_path / str(dies_at)
+        folder.mkdir()
+        world = lived(folder, dies_at, lambda: Stumbles(schema), ASKED, rounds=30)
+        said = [post.key for post in world.chat.posts]
+        assert len(set(said)) == len(said) and world.registry["open_port"].log.count("open 8080") <= 1
+        assert world.store.get("unfinished") == {}
+        state = world.store.plan("1a").state
+        world.store.close()
+        return state, said, world.steps
+
+    state, said, steps = outcome(None)
+    assert (state, said) == ("done", ["om_1:answer", "later:om_2", "1a", "om_3:answer", "1a:report"]) and steps > 80
+    for number in range(1, steps + 1):
+        state, keys, _ = outcome(number)
+        # When it dies before it said that it tries again, the next try can be faster.
+        assert [key for key in keys if key != "later:om_2"] == ["om_1:answer", "1a", "om_3:answer", "1a:report"], number
+        assert state in ("done", "undone")
 
 
 def test_a_message_from_before_the_question_is_not_its_answer(world):
