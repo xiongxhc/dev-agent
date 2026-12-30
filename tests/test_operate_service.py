@@ -341,6 +341,18 @@ def test_an_approval_that_misses_the_exact_words_gets_them(world, text, answer):
     assert world.say("ok", sender=SAM.id, parent=plan) == world.say("approved", sender=SAM.id, **to_bot()) == [APPROVES]
 
 
+@pytest.mark.parametrize("quotes", [False, True])
+def test_a_near_approval_is_the_answer_when_a_task_waits_for_the_approver(world, quotes):
+    """Another plan is open, but it was not asked about that one."""
+    world.registry["open_port"] = Port()
+    world.say("publish port 8080", propose(), **to_bot())
+    question = {"action": "wait", "text": "May I change the title?", "person": SAM.id, "updates": []}
+    world.say("change the title, but ask Sam first", question, **to_bot(sender=KIM))
+    said = {"parent": world.chat.posts[-1].id} if quotes else to_bot()
+    assert world.say("approved", meant("answer", 2), reply("I change it."), sender=SAM.id, **said) == ["I change it."]
+    assert world.store.plan("1a").state == "proposed"
+
+
 def test_a_private_plan_is_not_named_to_a_group_that_nearly_approves_it(world):
     world.registry["open_port"] = Port()
     world.say("publish port 8080", propose(), sender=SAM.id, chat=PRIVATE)
@@ -1048,6 +1060,17 @@ def test_what_another_program_said_can_be_quoted_and_is_over_after_three_days(wo
     assert world.say("done, 8790 is open") == []
 
 
+def test_what_another_app_said_is_neither_a_question_nor_quotable(world):
+    """The bot would answer under every other bot of the group."""
+    world.service.catch_up()
+    world.chat.said = [replace(world.write("@Alex is port 8790 open?", mentions=frozenset({ALEX}), from_bot=True),
+                               sender="cli_other")]
+    world.now += 120
+    assert polled(world) == []
+    assert world.say("yes, it is open") == []
+    assert world.say("thank you", sender=KIM, parent=world.chat.said[0].id) == [] and world.model.prompts == []
+
+
 def test_whom_the_service_itself_mentions_is_not_asked_by_another_program(world):
     world.registry["open_port"] = Port()
     world.say("publish port 8080", propose(), **to_bot())
@@ -1097,6 +1120,21 @@ def test_a_request_shows_that_it_was_heard_before_its_turn(world, monkeypatch):
     assert signs == [] and len(world.model.prompts) == 3
     world.lanes.held = set()
     assert polled(world) == [] and signs == []              # the sign came too late, so it does not come at all
+
+
+def test_a_sign_ends_with_a_stop_and_small_talk_never_gets_one(world, monkeypatch):
+    signs = []
+    monkeypatch.setattr(world.chat, "react", lambda message_id: signs.append(message_id) or f"on {message_id}")
+    monkeypatch.setattr(world.chat, "unreact", lambda message_id, reaction: signs.remove(message_id))
+    ask_alex(world)
+    world.lanes.held = {"turn"}
+    world.say("lunch?")                                     # it may be the answer, but nobody knows that yet
+    world.say("which port?", **to_bot(sender=KIM))
+    assert signs == [f"om_{world.count}"]
+    world.say("stop", sender=SAM.id)
+    world.lanes.held = set()
+    world.lanes.run()
+    assert signs == [] and len(world.model.prompts) == 1    # only the question to Alex
 
 
 def test_an_answer_counts_also_after_two_weeks(world):
@@ -1735,6 +1773,13 @@ def test_a_stop_that_a_poll_finds_late(world):
     world.chat.said = [stop]
     assert polled(world) == ["Nothing is stopped."] and not world.service.halted(None) and world.model.stops == 0
     world.chat.said = [world.write("stop", sender=SAM.id)]
+    assert polled(world) == [STOPPED] and world.service.halted(None)
+
+
+def test_a_stop_in_other_words_counts_also_after_more_than_a_day_away(world):
+    polled(world)
+    world.chat.said = [world.write("please stop", sender=SAM.id, **to_bot())]
+    world.now += 2 * 86400
     assert polled(world) == [STOPPED] and world.service.halted(None)
 
 
