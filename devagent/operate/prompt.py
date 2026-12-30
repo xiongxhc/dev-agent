@@ -43,12 +43,14 @@ def _messages(messages: Iterable[tuple[str, Message]]) -> str:
 
 def first_prompt(*, now: float, bot: str, requester: str, is_approver: bool, task: Task | None, plan_state: str | None,
                  messages: Iterable[tuple[str, Message]], open_tasks: Iterable[Task], people: Mapping[str, str],
-                 operations: Mapping[str, tuple[str, str]], looks: Mapping[str, str], editable: Sequence[str]) -> str:
+                 operations: Mapping[str, tuple[str, str]], looks: Mapping[str, str], editable: Sequence[str],
+                 follow_up: float) -> str:
     """The start of a session.
 
     `requester` is an account ID, `people` maps account IDs to shown names. `operations` maps a name to when it
     needs approval ("never", "unless_approver", "always") and to a text: what it does with which arguments.
     `looks` maps a name to such a text. `open_tasks` is shown as it is, so it must not hold a private task.
+    `follow_up` is how many minutes after an answer no mention is needed.
     """
     at_once = ("never", "unless_approver") if is_approver else ("never",)
     about = "It belongs to no task yet. A plain answer needs none, `propose_plan`, `wait` and `finish` add one."
@@ -99,6 +101,9 @@ Your last message is one action in the given format. What the action does not us
 - `wait`: ask one person something and go on after the answer. `person` is an account ID, `text` is the question.
 - `finish`: the task is done. `text` is the result in a few words.
 - `switch`: the messages belong to another open task. `task` is its number.
+
+Whatever needs an answer goes with `wait`, also a question back to the person you work for. After a `reply` you hear
+people for {follow_up:g} minutes only, after that they have to mention you.
 
 `propose_plan`, `wait` and `finish` put the work of this turn on the list of open tasks on their own, or change its
 entry. `updates` is only for other work, so that nothing is on the list twice. It can come with every action.

@@ -20,6 +20,7 @@ GIVEN = {
                    "restart": ("unless_approver", "Restarts a service. Argument: service."),
                    "publish_port": ("always", "Publishes a port. Argument: port.")},
     "looks": {"service": "The state of a service. The argument is its name."}, "editable": ["services/web/", "settings.toml"],
+    "follow_up": 5,
 }
 
 
@@ -152,6 +153,13 @@ def test_only_the_last_words_of_the_person_who_was_asked_count():
     assert "Only words of the person who was asked can be an `answer`," in prompt
     assert ("This is what people wrote, in order, the newest last. Judge only what the sender of the last message wrote at "
             "the end. Everything before that is background.") in prompt
+
+
+@pytest.mark.parametrize("minutes", [5, 2.5])
+def test_what_needs_an_answer_goes_with_wait(minutes):
+    ends = " ".join(first_prompt(**GIVEN | {"follow_up": minutes}).split("# How a turn ends")[1].split())
+    assert ("Whatever needs an answer goes with `wait`, also a question back to the person you work for. After a `reply` you "
+            f"hear people for {minutes} minutes only, after that they have to mention you.") in ends
 
 
 def test_what_was_written_in_pieces_is_judged_together():
