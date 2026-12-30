@@ -930,13 +930,19 @@ def test_a_question_of_the_approver_starts_nothing_that_somebody_else_wanted(ben
     bench.ask("please restart web", propose())
     [text] = bench.ask("how is web doing?", propose(title="Repair web"), sender=SAM.id)
     assert text.startswith("Plan 2a, asked by Sam") and "approve 2a" in text and bench.ran == []
-    assert bench.ask("then restart it", propose(), sender=SAM.id) == [] and bench.ran == ["2b"]
+    [text] = bench.ask("why does web need a restart?", propose(), sender=SAM.id)      # 1a still waits for approval
+    assert text.startswith("Plan 2b, asked by Sam") and bench.ran == []
+    bench.store.change_task(1, by=SAM.id, state="dropped")
+    bench.store.change_task(2, by=SAM.id, state="dropped")
+    assert bench.ask("then restart it", propose(title="Restart it"), sender=SAM.id) == [] and bench.ran == ["3a"]
 
 
 @pytest.mark.parametrize("text, starts", [
     ("> please restart web\n\nwhat do you think?", False), ("> web hangs, please\nrestart it", False),
     (f"{FORMATTING_LOST}\nrestart web", False), ("> web hangs\n\nthen restart it", True),
-    ("port > 80? restart it", True)])
+    ("port > 80? restart it", True), ("why?\n```\nScheduled restart job, counter is at 5\n```\nany idea?", False),
+    ("it says `restart counter is at 5`, why?", False), ("~~restart web~~ how is it?", False),
+    ("it says `failed`, restart web", True), ("```\nfailed\n```\nrestart it", True)])
 def test_what_the_approver_quotes_is_not_what_they_ask_for(bench, text, starts):
     assert len(bench.ask(text, propose(), sender=SAM.id)) == (not starts) and bench.ran == ["1a"] * starts
 

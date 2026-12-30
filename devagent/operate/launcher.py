@@ -21,7 +21,8 @@ user apart. It has to be so: after a killed launcher the next call ends all proc
 it can tell whose they are. With /bin/sh as login shell every command of the model fails, /usr/sbin/nologin works.
 
 Exit codes: 2 the call cannot be used and nothing was done, 75 another call works in a task's folder,
-123 it used too much space on the disk, 124 it took too long. Otherwise a turn ends with the exit code of Codex.
+122 the disk is nearly full, 123 the turn used too much of it, 124 it took too long. Otherwise a turn ends with the
+exit code of Codex.
 """
 
 import fcntl
@@ -40,7 +41,7 @@ import sys
 import tarfile
 import tempfile
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path, PurePosixPath
 
 TASK = re.compile(r"[0-9]{1,6}")
@@ -239,9 +240,42 @@ def _free(folder):
     return disk.f_bavail * disk.f_frsize
 
 
-def _run(command, *, folder, seconds, out, err, stdin=subprocess.DEVNULL, lock=None, own_user=False, least=0):
-    """Runs a program in its own process group. The group ends with it, whatever happens, and as soon as the disk
-    has less than `least` free bytes."""
+def _size(folder):
+    """The bytes that a folder takes. One that cannot be read is endless: only the model can have made it so."""
+    total, folders = 0, [folder]
+    try:
+        for place in folders:                                # grows while it runs
+            with suppress(FileNotFoundError):                # a command has just deleted it
+                for entry in os.scandir(place):
+                    with suppress(FileNotFoundError):
+                        total += entry.stat(follow_symlinks=False).st_blocks * 512
+                        if entry.is_dir(follow_symlinks=False):
+                            folders.append(entry.path)
+    except OSError:
+        return float("inf")
+    return total
+
+
+class Disk:
+    """What a turn takes of the disk. Other programs write there too, so its folder is measured before it is blamed."""
+
+    def __init__(self, work):
+        self.work, self.size, self.free = work, _size(work), _free(work)
+        self.floor = min(SPACE, self.free // 2)
+
+    def check(self):
+        free, may = _free(self.work), min(SPACE, self.free // 2)
+        if self.free - free <= may:
+            return
+        if _size(self.work) - self.size > may:
+            raise End(123, "used too much space on the disk")
+        if free < self.floor:                                # a file that is open and deleted is in no folder
+            raise End(122, "the disk is nearly full")
+        self.free = free
+
+
+def _run(command, *, folder, seconds, out, err, stdin=subprocess.DEVNULL, lock=None, own_user=False, disk=None):
+    """Runs a program in its own process group. The group ends with it, whatever happens."""
     # Written before the program starts, so the group is known even if this process is killed right away.
     record = lock and (lambda: os.pwrite(lock.fileno(), b"%d" % os.getpid(), 0))
     process = subprocess.Popen(
@@ -254,8 +288,8 @@ def _run(command, *, folder, seconds, out, err, stdin=subprocess.DEVNULL, lock=N
             selector.register(process.stderr, selectors.EVENT_READ, err)
             while process.poll() is None:
                 _copy(selector, 0.1)
-                if least and _free(folder) < least:
-                    raise End(123, "used too much space on the disk")
+                if disk:
+                    disk.check()
             _kill(process.pid, own_user)
             while _copy(selector, 0):                        # the rest, without waiting for who holds the pipe
                 pass
@@ -265,21 +299,30 @@ def _run(command, *, folder, seconds, out, err, stdin=subprocess.DEVNULL, lock=N
         process.wait()
 
 
-def _tidy(root, work, least):
-    """Deletes what a turn left beside its files, because nobody looks there. If the disk still has less than `least`
-    free bytes, it lies among the files, and then they go too. The next turn gets new ones."""
-    (root / "old").mkdir(exist_ok=True)
+def _tidy(root, work):
+    """Deletes what a turn left beside its files, because nobody looks there. When the files themselves take more than
+    any call could read, they go too, and the next turn gets new ones."""
     os.chmod(work, 0o700)
+    folders = []
     for entry in list(os.scandir(work)):
-        if entry.is_dir(follow_symlinks=False) and entry.name not in ("repo", "reference"):
-            _aside(root, entry.path)
-        elif not entry.is_dir(follow_symlinks=False):
+        if not entry.is_dir(follow_symlinks=False):          # first, a full disk has no room for a new folder
             os.unlink(entry.path)
+        elif entry.name not in ("repo", "reference"):
+            folders.append(entry.path)
+    (root / "old").mkdir(exist_ok=True)
+    for folder in [*folders, *[work] * (_size(work) > SPACE // 2)]:
+        _aside(root, folder)
     _sweep(root)
-    if _free(root) < least:
-        (root / "old").mkdir()
-        _aside(root, work)
-        _sweep(root)
+    (root / "turn").unlink(missing_ok=True)
+
+
+def _tidy_left(root):
+    """For the last turn when its launcher was ended together with it, as by a stop."""
+    if (root / "turn").exists():
+        work = root / (root / "turn").read_text() / "work"
+        if work.exists():
+            _tidy(root, work)
+        (root / "turn").unlink(missing_ok=True)
 
 
 def _turn(root, task, session, request, config, own_user, stdout):
@@ -300,14 +343,13 @@ def _turn(root, task, session, request, config, own_user, stdout):
         with tempfile.TemporaryFile(dir=task) as source:
             source.write(prompt)
             source.seek(0)
-            free = _free(root)
-            least = max(free - SPACE, free // 2)             # never all, also on a disk that is nearly full
+            (root / "turn").write_text(task.name)
             try:
                 return _run(command, folder=work, seconds=config["turn_seconds"], out=Limited(stdout),
-                            err=Limited(sys.stderr.buffer), stdin=source, lock=lock, own_user=own_user, least=least)
+                            err=Limited(sys.stderr.buffer), stdin=source, lock=lock, own_user=own_user, disk=Disk(work))
             finally:
                 _clear(lock, own_user)                       # a signal can come while Codex is starting
-                _tidy(root, work, least)
+                _tidy(root, work)
 
 
 def _lock_file(root):
@@ -344,6 +386,7 @@ def _locked(root, own_user):
     with _lock_file(root) as lock:
         if not _take(lock, own_user):
             raise End(75, "another call is running")
+        _tidy_left(root)
         yield lock
 
 
@@ -355,6 +398,7 @@ def _stop(root, own_user):
                 raise End(1, "the turn does not end")
             _kill(_group(lock), own_user)
             time.sleep(0.05)
+        _tidy_left(root)
 
 
 def _drop(root, task, session, codex, lock, own_user):
@@ -388,6 +432,8 @@ def _prune(root, days, codex, lock, own_user):
                 _drop(root, root / "none", session[0], codex, lock, own_user)
             except End as end:                               # the others go all the same
                 failed = end
+                if end.args[0] == 124:                       # Codex hangs, and no turn begins as long as this runs
+                    break
     if failed:
         raise failed
 

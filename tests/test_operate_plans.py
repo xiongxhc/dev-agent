@@ -137,12 +137,27 @@ def test_a_plan_that_needs_no_approval_is_approved_and_not_posted(world):
     assert world.chat.posts == [] and world.looks == [] and world.log == []
 
 
+def test_what_waits_for_approval_in_one_plan_is_not_free_in_another(world):
+    """Else a question about it could start it a second time beside the plan that waits."""
+    def restart(name, asked_by):
+        return world.propose(asked_by=asked_by, operations=[{"name": "restart", "args": {"service": name}}])
+    first = restart("web", "ou_alex")
+    assert restart("web", "ou_sam").state == "proposed" and restart("mail", "ou_sam").state == "approved"
+    for name in (first.name, "2a"):
+        decide(world, f"reject {name}")
+    assert restart("web", "ou_sam").state == "approved"
+    world.propose(operations=[wait_for("ou_alex", "the port"), {"name": "publish", "args": {}}])
+    assert world.propose(operations=[wait_for("ou_alex", "the port")], asked_by="ou_kim").state == "approved"
+
+
 def test_the_approver_has_to_name_what_runs_without_approval(world):
     world.registry["restart"].words = ("restart",)
-    for said, state in (("how is web doing?", "proposed"), ("restart web", "approved")):
-        assert world.propose("restart", asked_by="ou_sam", said=said).state == state
-    assert world.propose("restart", asked_by="ou_alex", said="restart web").state == "proposed"
-    assert world.propose("restart", asked_by="ou_sam", said="restart web", mixed=True).state == "proposed"
+    for number, (said, fields, state) in enumerate([
+            ("how is web doing?", {}, "proposed"), ("restart web", {}, "approved"),
+            ("restart web", {"asked_by": "ou_alex"}, "proposed"), ("restart web", {"mixed": True}, "proposed")]):
+        plan = world.propose(said=said, **{"asked_by": "ou_sam"} | fields, operations=[
+            {"name": "restart", "args": {"service": f"web{number}"}}])
+        assert plan.state == state
 
 
 PLAN = """Plan 1a, asked by Alex: publish port 8080

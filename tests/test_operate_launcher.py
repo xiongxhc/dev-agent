@@ -319,17 +319,6 @@ def test_nothing_is_left_after_a_turn_that_took_too_long(task):
     assert (task.root / "lock").read_bytes() == b""
 
 
-DISK = """
-import os
-from pathlib import Path
-from types import SimpleNamespace
-def statvfs(path):                                           # a file takes 1,000 times its size
-    used = sum(each.stat().st_size for each in Path({!r}).rglob("*") if each.is_file())
-    return SimpleNamespace(f_bavail={} - 1000 * used, f_frsize=1)
-os.statvfs = statvfs
-"""
-
-
 def test_what_was_not_used_for_a_month_is_deleted(task):
     """Also a session whose number nobody has learned, because its first turn was stopped."""
     for name in ("8", "9"):
@@ -353,11 +342,56 @@ sys.exit(sys.argv[-1].endswith("1"))""")                     # one that Codex ca
     assert task.run("prune", "30") == (0, b"", "")
 
 
+HANGS = """
+import runpy, sys
+def run_path(path, real=runpy.run_path):                     # deleting a session takes too long here
+    names = real(path)["main"].__globals__
+    def drop(root, task, session, *rest):
+        print("tried", file=sys.stderr, flush=True)
+        raise names["End"](124, "took too long")
+    names["_drop"] = drop
+    return names
+runpy.run_path = run_path
+"""
+
+
+def test_a_codex_that_hangs_holds_up_the_deletion_only_once(task):
+    """Every session would take a minute, and no turn could begin in all that time."""
+    folder, long_ago = task.home / ".codex/sessions", time.time() - 31 * 86400
+    folder.mkdir(parents=True)
+    for end in "123":
+        (folder / f"rollout-{SESSION[:-1]}{end}.jsonl").touch()
+        os.utime(folder / f"rollout-{SESSION[:-1]}{end}.jsonl", (long_ago, long_ago))
+    task.before = HANGS
+    assert task.run("prune", "30") == (124, b"", "tried\ntook too long\n")
+
+
+DISK = """
+import os, runpy
+from pathlib import Path
+from types import SimpleNamespace
+def run_path(path, real=runpy.run_path):                     # a turn may take 1 MB here
+    found = real(path)
+    found["main"].__globals__["SPACE"] = 1_000_000
+    return found
+def statvfs(path):                                           # {0}/other is what another program writes
+    used = sum(each.stat().st_size for each in Path({0!r}).rglob("*") if each.is_file())
+    return SimpleNamespace(f_bavail={1} - used, f_frsize=1)
+runpy.run_path, os.statvfs = run_path, statvfs
+"""
+
+
+def small_disk(task, free=10_000_000):
+    """Gives the path at which another program writes."""
+    task.before = DISK.format(str(task.root.parent), free)
+    return str(task.root.parent / "other")
+
+
 @pytest.mark.parametrize("free, takes, place, left", [
-    (10 ** 10, 1_100_000, "big", {"repo/settings.toml"}), (10 ** 10, 1_100_000, "repo/big", None),
-    (8 * 10 ** 8, 500_000, "big", {"repo/settings.toml"})], ids=["beside", "among its files", "nearly full before"])
+    (10_000_000, 1_100_000, "big", {"repo/settings.toml"}), (10_000_000, 1_100_000, "repo/big", None),
+    (800_000, 500_000, "big", {"repo/settings.toml"})], ids=["beside", "among its files", "nearly full before"])
 def test_a_turn_that_fills_the_disk_ends_and_gives_the_space_back(task, free, takes, place, left):
-    task.before = DISK.format(str(task.root), free)
+    small_disk(task, free)
     task.fake(f"open({place!r}, 'wb').write(bytes({takes})); time.sleep(60)")
     assert task.turn("7") == (123, b"", "used too much space on the disk\n")
     if left is None:                                         # among its files, so no other call would see it
@@ -366,8 +400,33 @@ def test_a_turn_that_fills_the_disk_ends_and_gives_the_space_back(task, free, ta
         assert set(tree(task.root / "7/work")) == left
 
 
+def test_what_another_program_takes_ends_no_turn_and_costs_no_file(task):
+    other = small_disk(task)
+    task.fake(f"""
+Path("repo/new").write_text("b")
+for size in (1_300_000, 2_600_000): Path({other!r}).write_bytes(bytes(size)); time.sleep(.5)
+Path("repo/new").write_text("c")""")
+    assert task.turn("7") == (0, b"", "")
+    assert tree(task.root / "7/work")["repo/new"] == b"c"
+
+
+def test_a_turn_ends_with_its_files_when_the_disk_is_nearly_full(task):
+    """Also when nobody can see who takes the space: a file that is open and deleted is in no folder."""
+    other = small_disk(task)
+    task.fake(f"Path('repo/new').write_text('b'); Path({other!r}).write_bytes(bytes(9_500_000)); time.sleep(60)")
+    assert task.turn("7") == (122, b"", "the disk is nearly full\n")
+    assert tree(task.root / "7/work")["repo/new"] == b"b"
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can read every folder")
+def test_a_folder_that_cannot_be_measured_is_the_doing_of_the_turn(task):
+    other = small_disk(task)
+    task.fake(f"Path('repo/a').mkdir(); os.chmod('repo/a', 0); Path({other!r}).write_bytes(bytes(1_300_000)); "
+              "time.sleep(60)")
+    assert task.turn("7")[0] == 123 and not (task.root / "7/work").exists()
+
+
 def test_what_a_turn_leaves_beside_its_files_is_deleted(task):
-    task.before = DISK.format(str(task.root), 10 ** 10)
     task.fake("""
 Path("reference/web").mkdir(parents=True); Path("log/deep").mkdir(parents=True)
 for name in ("reference/web/a", "repo/new", "log/deep/a", "note"): Path(name).write_text("x" * 100)
@@ -424,6 +483,19 @@ def test_nobody_touches_a_folder_while_a_turn_runs(task, call):
     assert launcher.poll() is None and "7/work/repo/settings.toml" in tree(task.root)
     task.run("stop")
     launcher.wait(timeout=10)
+
+
+@pytest.mark.parametrize("call", [["stop"], ["get", "7"], ["drop", "7"]], ids=["stop", "get", "drop"])
+def test_what_an_ended_launcher_left_beside_the_files_is_deleted_by_the_next_call(task, call):
+    """A stop ends it together with its turn, before it can do that itself."""
+    task.fake("Path('log').mkdir(); Path('log/a').write_text('a'); Path('repo/new').write_text('b'); "
+              "print('started', flush=True); time.sleep(60)")
+    launcher = begin(task, "7")
+    launcher.kill()
+    launcher.wait()
+    assert task.run(*call)[0] == 0 and not (task.root / "turn").exists()
+    if call != ["drop", "7"]:
+        assert os.listdir(task.root / "7/work") == ["repo"] and tree(task.root / "7/work")["repo/new"] == b"b"
 
 
 def test_stop_without_a_turn_is_fine(box):

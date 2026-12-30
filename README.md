@@ -388,8 +388,9 @@ write to the bot in private once. After that it tells them there what goes wrong
 It needs two users on the machine. The service runs as the one that has the keys. The model runs as
 the other one, which has no key and no network. Only `devagent/operate/launcher.py` starts it there,
 and `worker.command` in the configuration file is how the service calls that launcher. The launcher
-ends a turn that takes more than 1 GB of the disk, or more than half of what is free there, and
-deletes what a turn leaves beside its files. It is a copy of its own, so install it again after an
+ends a turn that takes more than 1 GB of the disk, or more than half of what is free there. What other
+programs take does not count, unless the disk is nearly full. It deletes what a turn leaves beside its
+files, also after a `stop`. It is a copy of its own, so install it again after an
 update of this package. `check` names a copy of another version, and `serve` does not start with it.
 
 These messages take effect at once, also while the model works:
@@ -410,11 +411,12 @@ a request or an approval. `stop 7` takes the work back.
 An approval counts only in plain words of the approver's own, written after the plan was shown or as a
 reply to it. The answer names what was approved, so a wrong one can be stopped at once.
 
-Opening a pull request needs none when the approver asks for it, and an operation of the
-extensions file can be free in the same way. It needs one all the same when the request is more than 30
-minutes old, when the approver's own words do not name it (`restart` for a restart, a quoted line does
-not count), and once somebody else had a turn in that conversation with the model. The report of a
-plan that needed no approval begins with a fixed line that says so and names what was carried out.
+Opening a pull request needs none when the approver asks for it, and an operation of the extensions
+file can be free in the same way. It needs one all the same when the request is more than 30 minutes
+old, when the approver's own words do not name it (`restart` for a restart; a quote, code and crossed
+out text do not count), when the same operation waits for approval in another plan, and once somebody
+else had a turn in that conversation with the model. The report of a plan that needed no approval
+begins with a fixed line that says so and names what was carried out.
 
 `stop` takes effect before it is saved, so it works even when nothing can be saved. Whoever's request
 it cuts off in another chat gets one line that says so.

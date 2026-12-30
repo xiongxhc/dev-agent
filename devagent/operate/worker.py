@@ -359,6 +359,9 @@ class NoFolder(WorkerError):
     """The worker has no folder of this number, so nothing in it can get lost."""
 
 
+_ENDED = {122: "The disk is nearly full, so the work was stopped.",
+          123: "The work used too much space on the disk and was stopped.",
+          124: "The model took too long and was stopped."}
 _GONE = "The files for this conversation are gone. Please write again and I will fetch them."
 
 
@@ -495,10 +498,8 @@ class Worker:
             raise
         if code == 75:
             raise WorkerError("The worker is busy with another turn.")
-        if code == 123:
-            raise WorkerError("The work used too much space on the disk and was stopped.")
-        if code == 124:
-            raise WorkerError("The model took too long and was stopped.")
+        if code in _ENDED:
+            raise WorkerError(_ENDED[code])
         if code == 1 and b"no rollout found" in said:
             raise SessionLost("The model no longer knows this conversation.")
         if code == 2 and b"no such task" in said:

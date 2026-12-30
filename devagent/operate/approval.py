@@ -32,13 +32,15 @@ def parse_command(text: str) -> Command | None:
 
 
 def looks_like_a_plan(text: str) -> bool:
-    """Whether words of the model could pass for the message of a plan: they say how one is approved, or begin like
-    one and ask for approval. The approver could read them and approve something else."""
+    """Whether words of the model could pass for the message of a plan: a line begins as only that one does, they
+    say how a plan is approved, or name one at the start of a line and ask for approval. The approver could read
+    them and approve something else."""
     words = re.sub(r"[^\w\s]|_", "", unicodedata.normalize("NFKC", text)).lower()
     name = r"[0-9]{1,6}\s*[a-z](?![a-z0-9])"
     approve = "|".join(word for word, kind in _KINDS.items() if kind == "approve")
-    return bool(re.search(rf"(?:{approve})\s*{name}", words) or re.search(rf"^\s*plan\s*{name}", words, re.M)
-                and re.search(rf"(?<![a-z])(?:{approve})(?![a-z])", words))
+    begins = rf"^\s*plan\s*{name}"
+    return bool(re.search(rf"{begins}\s+asked\s+by\b|(?:{approve})\s*{name}", words, re.M)
+                or re.search(begins, words, re.M) and re.search(rf"(?<![a-z])(?:{approve})(?![a-z])", words))
 
 
 def refusal(command: Command, message: Message, plan: Plan | None, *, approver: str, now: float,

@@ -57,8 +57,11 @@ class Plans:
         check_plan(plan, self.registry)
         text, diff = describe(plan, task, before, self.registry)
         old, stuck, notes, file = self._takes_back(task, asked_by), self._stuck(task.number), "", ""
+        # What waits for approval in another plan is not free here: words about that one would start it beside it.
+        waits = [item for other in self._store.plans("proposed") for item in other.operations]
+        twice = any(item in waits and self.registry[item["name"]].approval != "never" for item in plan.operations)
         needed = (needs_approval(plan, self.registry, asked=said if asked_by == self._approver and not mixed else None)
-                  or bool(old or stuck or mixed and files))
+                  or bool(old or stuck or twice or mixed and files))
         if needed and files:
             notes = self._look(text, diff, second_look)
             old, stuck = self._takes_back(task, asked_by), self._stuck(task.number)     # it takes minutes

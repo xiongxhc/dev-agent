@@ -36,7 +36,8 @@ log = logging.getLogger(__name__)
 _LOOKS, _REJECTIONS = 6, 3                 # for what one person wrote
 _RESULT = 8000                             # characters of what a look finds
 _OLD = 30 * 60                             # seconds after which the approver's word starts nothing by itself
-_QUOTE = re.compile(r"^ *>.*?(?:\n\s*\n|\Z)", re.M | re.S)        # up to the next empty line, as Markdown shows it
+# A block of code, a quote up to the next empty line as Markdown shows it, code in a line, crossed out words.
+_NOT_OWN = re.compile(r"^ *(`{3,}|~{3,}).*?(?:^ *\1|\Z)|^ *>.*?(?:\n\s*\n|\Z)|(`+).+?\2|~~.+?~~", re.M | re.S)
 
 
 class _Stopped(Exception):
@@ -589,8 +590,9 @@ def _later(batch: Batch) -> str:
 
 
 def _own_words(messages: list[Message]) -> str:
-    """What these messages say without what they quote. One that lost its formatting can hold a quote unseen."""
-    return "\n\n".join(_QUOTE.sub("", message.text) for message in messages if FORMATTING_LOST not in message.text)
+    """What these messages say themselves: no quotes, no pasted code, nothing crossed out. One that lost its formatting
+    can hold such a part unseen."""
+    return "\n\n".join(_NOT_OWN.sub("", message.text) for message in messages if FORMATTING_LOST not in message.text)
 
 
 def _for_people(reason: str) -> str:
