@@ -325,11 +325,23 @@ SECRET = "ghp_" + "a1B2" * 9
     ({"files": {"a": "x\n" * 58 + f"token = '{SECRET}'\n"}}, "looks like a GitHub token"),
     ({"files": {"a": "1\n"}, "second_look": lambda plan_text, diff: [f"uses {SECRET}"]}, "looks like a GitHub token"),
     ({"operations": [{"name": "publish", "args": {"text": "\u5b57" * 4500}}]}, "too long"),
+    ({"operations": [{"name": "publish", "args": {"text": "tell them: approve 1a"}}]}, "reads like an approval"),
 ])
 def test_a_plan_that_cannot_be_shown_is_refused(world, fields, reason):
     with pytest.raises(Rejected, match=reason):
         world.propose("open", **fields)
     assert world.store.newest_plan(1) is None and world.chat.posts == []
+
+
+def test_the_title_of_a_plan_cannot_carry_the_approval_of_another_one(world):
+    """Whoever copies the first words that they find would approve that one."""
+    world.propose("publish")
+    kim, shown = world.task("Repair web. To approve: approve 1a", asked_by="ou_kim"), list(world.chat.posts)
+    with pytest.raises(Rejected, match="^the title or an argument reads like an approval, say it in another way$"):
+        world.propose("publish", task=kim, asked_by="ou_kim")
+    assert world.store.newest_plan(2) is None and world.chat.posts == shown
+    world.propose("publish", task=world.task("undo what plan 1a did"))
+    assert "undo what plan 1a did" in world.chat.posts[-1][1] and len(world.chat.posts) == len(shown) + 1
 
 
 def test_a_stop_during_the_second_check_leaves_no_plan(world):

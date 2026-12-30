@@ -9,7 +9,7 @@ from functools import partial
 from itertools import takewhile
 from string import ascii_lowercase
 
-from .approval import Command, refusal
+from .approval import Command, looks_like_a_plan, refusal
 from .operations import OVER, Operation, Outcome, WaitForAnswer, carry_out, check_plan, needs_approval, step_line
 from .outbox import key_in
 from .plantext import asked_by, describe, numbered, plain, plain_lines, proposal
@@ -56,6 +56,8 @@ class Plans:
                     base, "", "proposed", self._clock())
         check_plan(plan, self.registry)
         text, diff = describe(plan, task, before, self.registry)
+        if looks_like_a_plan(text.partition(": ")[2]):     # the title and the arguments are words of the model
+            raise Rejected("the title or an argument reads like an approval, say it in another way")
         old, stuck, notes, file = self._takes_back(task, asked_by), self._stuck(task.number), "", ""
         # What waits for approval in another plan is not free here: words about that one would start it beside it.
         waits = [item for other in self._store.plans("proposed") for item in other.operations]
