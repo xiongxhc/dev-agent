@@ -162,8 +162,10 @@ class Inbox:
                              "noted": self._clock(), "from": [m.sender, m.chat_id]}})
 
     def at_work(self, messages: list[Message]) -> None:
+        """Notes the begin of the work. A part without a mention gets its entry only now, that of the request."""
+        first = next((self._open[m.id] for m in messages if m.id in self._open), None)
         begun = {"since": self._clock(), "last": messages[-1].id}
-        self._change({m.id: self._open[m.id] | begun for m in messages if m.id in self._open})
+        self._change({m.id: self._open.get(m.id, first) | begun for m in messages if first})
 
     def judged(self, messages: list[Message], meant: tuple) -> None:
         """Notes how these were judged, and every later try keeps to it. A second look could find something else, and

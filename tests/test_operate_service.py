@@ -1441,6 +1441,20 @@ def test_what_is_written_in_parts_after_a_request_that_failed_is_one_request_wit
     assert pass_by(world, 10) == [] and world.store.get("unfinished") == {}
 
 
+@pytest.mark.parametrize("dies", [False, True], ids=["a call that fails", "a restart"])
+def test_a_part_without_a_mention_belongs_to_the_request_also_at_the_next_try(world, dies):
+    world.say("publish port 8080", wait=False, **to_bot())
+    if dies:
+        with pytest.raises(Killed):
+            world.say("on the test host, please", lambda: raising(Killed()))
+        assert restarted(world, reply("I do that.")) == ["I do that."]
+    else:
+        assert world.say("on the test host, please", BROKEN) == [LATER]
+        assert pass_by(world, 8, reply("I do that.")) == ["I do that."]
+    assert in_order(world, "publish port 8080", "on the test host, please")
+    assert world.store.get("unfinished") == {}
+
+
 def test_who_adds_something_in_parts_while_the_model_is_away_is_not_told_so_again(world):
     assert world.say("publish port 8080", BROKEN, **to_bot()) == [LATER]
     world.say("on the test host, please", wait=False, **to_bot())
