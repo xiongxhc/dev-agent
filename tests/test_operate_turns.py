@@ -5,6 +5,7 @@ import json
 from contextlib import closing
 from dataclasses import replace
 from datetime import datetime
+from math import inf
 from pathlib import Path
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
@@ -681,7 +682,7 @@ def test_wait_asks_one_person_and_the_task_waits_for_the_answer(bench, clock):
     assert (task.what, task.who, task.state) == ("publish port 8080", "Helper", "waiting")
     assert (task.next, task.asked_by, task.message_id) == ("Kim: Which address has the backend?", ALEX, "om_1")
     assert (waiting.person, waiting.chat_id, waiting.what) == (KIM, TEAM, "Which address has the backend?")
-    assert waiting.until == clock.now + 7 * 86400
+    assert waiting.until == inf
     bench.ask("10.0.0.5", meant("answer", 1), reply("Thanks."), sender=KIM, kind="answer", tasks=(1,))
     assert [turn.folder for turn in bench.model.turns] == [1, 0, 1] and bench.store.task(1).state == "planned"
 
@@ -1586,7 +1587,7 @@ def test_the_task_waits_before_the_question_is_posted(bench, clock):
 
     bench.chat.send = slow
     bench.ask("publish it", wait())
-    assert (seen[0].person, seen[0].until) == (KIM, asked + 7 * 86400)
+    assert (seen[0].person, seen[0].asked, seen[0].until) == (KIM, asked, inf)
     assert bench.store.wait(1, KIM) == seen[0] and bench.store.waits(TEAM) == {KIM: (1,)}
 
 

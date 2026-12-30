@@ -10,6 +10,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
+from math import inf
 
 import pytest
 
@@ -291,6 +292,19 @@ def test_a_task_can_wait_for_several_people(store, clock):
     assert [wait.person for wait in store.questions(1)] == ["ou_sam"] and store.wait(1, "ou_alex").answered_by == "om_5"
     clock.now = 2000.1
     assert store.questions(1) == [] and store.wait(1, "ou_sam").answered_by is None         # over, not answered
+
+
+def test_a_question_without_an_end_is_open_as_long_as_its_task_waits(store, clock):
+    number = add(store, "Publish port 8080", state="waiting").number
+    store.add_wait(number, "ou_alex", "oc_group", "Can you open it?", inf)
+    clock.now += 90 * 86400
+    assert store.waits("oc_group") == {"ou_alex": (number,)} and store.questions(number)[0].until == inf
+    store.add_wait(number, "ou_sam", "oc_group", "Which port?", clock.now + 86400)         # of a plan
+    store.change_task(number, by="ou_sam", state="working")
+    clock.now += 1
+    assert store.waits("oc_group") == {"ou_sam": (number,)}
+    store.change_task(number, by="ou_sam", state="waiting")                 # for something else now
+    assert [wait.person for wait in store.questions(number)] == ["ou_sam"]
 
 
 def test_a_wait_counts_for_what_was_written_a_minute_before_it_at_most(store):

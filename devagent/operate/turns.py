@@ -9,6 +9,7 @@ import logging
 import time
 from collections.abc import Callable, Iterable
 from contextlib import contextmanager, suppress
+from math import inf
 
 from devagent.operate.calls import CHECK, Calls, Paused
 from devagent.operate.config import Config, Extensions, Repository
@@ -442,9 +443,8 @@ class Turns:
         if person not in people:
             raise Rejected("`person` must be the account ID of someone in this chat.")
         task = self._without_plan(work)
-        # Before the post: an answer can come while it is still running.
-        until = self.clock() + self.config.limits.wait_days * 86400
-        self.store.add_wait(task.number, person, work.chat_id, question, until)
+        # Before the post: an answer can come while it is still running. It has no end, the task waits for it.
+        self.store.add_wait(task.number, person, work.chat_id, question, inf)
         try:
             self._end(work, question, mention=[person])
         except Rejected:

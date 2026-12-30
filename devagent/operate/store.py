@@ -198,7 +198,8 @@ class Store:
     def change_task(self, number: int, *, by: str, **fields) -> Task:
         """A task with an open plan cannot be `done`: an answer the plan waits for would no longer
         count, and the list would hide what the plan has opened. `dropped` rejects a plan that is
-        only proposed. One that was approved is for the service to take back."""
+        only proposed. One that was approved is for the service to take back. A question without an
+        end is over when its task does not wait any more."""
         _check(fields, _TASK_FIELDS, "field")
         if "state" in fields:
             _check([fields["state"]], STATES, "state")
@@ -223,6 +224,8 @@ class Store:
                 self._run("UPDATE tasks SET what = ?, topic = ?, who = ?, state = ?, next = ?, "
                           "updated = ? WHERE number = ?",
                           new.what, new.topic, new.who, new.state, new.next, now, number)
+                if old.state == "waiting" != new.state:
+                    self._run("UPDATE waits SET until = ? WHERE task = ? AND until = 9e999", now, number)
                 self._note(number, now, by, ", ".join(changes))
             return self.task(number)
 

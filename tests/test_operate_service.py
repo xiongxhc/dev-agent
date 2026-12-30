@@ -904,6 +904,14 @@ def test_a_second_question_of_a_task_leaves_the_first_one_open(world):
     assert plan.startswith("Plan 1a") and "still open" not in world.model.prompts[-1]
 
 
+def test_an_answer_counts_also_after_two_weeks(world):
+    ask_alex(world)
+    pass_by(world, 60)
+    world.now += 14 * 86400
+    [plan] = world.say("done, 8080 is open", meant(), propose())
+    assert plan.startswith("Plan 1a")
+
+
 # work that failed
 
 BROKEN = WorkerError("The model did not finish this turn.")

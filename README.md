@@ -393,6 +393,9 @@ needs approval, also one that the approver asks for. `stop` takes effect before 
 works even when nothing can be saved. Whoever's request it cuts off in another chat gets one line that
 says so.
 
+Whoever the bot asks something can answer without a mention, as long as the task on the list says that
+it waits for them. A question that is part of a plan counts for `wait_days`.
+
 When the model or GitHub gives no answer, the work is not over. The bot says so once and tries again
 by itself for a day, after 5, 15 and 60 minutes and then every hour. At a limit it goes on as soon as
 it has calls again, on the next day or after `resume`. It says when it gives something up, only then
