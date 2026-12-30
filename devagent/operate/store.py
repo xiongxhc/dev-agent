@@ -291,6 +291,11 @@ class Store:
             found[row["person"]] = found.get(row["person"], ()) + (row["task"],)
         return found
 
+    def last_answer(self, task: int) -> Wait | None:
+        """The last question of a task that was answered."""
+        return self._one(_wait, "SELECT * FROM waits WHERE task = ? AND answered_by IS NOT NULL "
+                         "ORDER BY asked DESC LIMIT 1", task)
+
     def needless(self) -> list[Wait]:
         """The questions without an answer whose task was closed in the meantime. One of a plan has an end of its own."""
         return [_wait(row) for row in self._rows(

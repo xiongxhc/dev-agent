@@ -57,7 +57,7 @@ def first_prompt(*, now: float, bot: str, requester: str, is_approver: bool, tas
     if task:
         about = f"It belongs to task {task.number}: {_json(task.what)}"
     if plan_state:
-        about += f"\nIts plan: {_json(plan_state)}"
+        about += f"\nSo far: {_json(plan_state)}"
     return f"""\
 You are {bot}, a member of a team that works in a group chat. You answer questions about the team's services and
 repositories, change files, and carry out operations from a fixed list.

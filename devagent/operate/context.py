@@ -1,6 +1,8 @@
 """What the model gets to know: who wrote what in the chat, the people, the open tasks, what it can do."""
 
 from dataclasses import replace
+from itertools import takewhile
+from string import ascii_lowercase
 
 from devagent.operate.config import Config, Extensions
 from devagent.operate.entries import Work
@@ -9,6 +11,7 @@ from devagent.operate.plans import Plans
 from devagent.operate.prompt import first_prompt
 from devagent.operate.records import Message
 from devagent.operate.store import OPEN_PLAN_STATES, Store
+from devagent.operate.worker import secret_like
 
 _LONGEST = 4000                            # characters of a message that is only background
 _ASKED = 3 * 86400                         # seconds in which people answer what another program asked them
@@ -65,11 +68,25 @@ class Context:
         return first_prompt(
             now=now, bot=self.config.bot.name, requester=work.person,
             is_approver=work.person == self.config.approver.id,
-            task=self.store.task(number) if number else None, plan_state=self.plan_state(number),
+            task=self.store.task(number) if number else None, plan_state=self._so_far(number),
             messages=messages, open_tasks=self.store.tasks(private=work.private), people=self.people(work.chat_id),
             operations={each.name: (each.approval, each.about) for each in self.plans.registry.values()},
             looks={name: about for name, (about, _) in self.extensions.looks.items()}, editable=self.editable,
             follow_up=self.config.limits.follow_up_minutes, approver=self.config.approver.name)
+
+    def _so_far(self, number: int | None) -> str | None:
+        """What a task has behind it: what its plans did, how the last one ended, and the last answer."""
+        plans = takewhile(bool, (self.store.plan(f"{number}{letter}") for letter in ascii_lowercase))
+        said = [f"{plan.name} is {plan.state}: " + "; ".join(
+            self.plans.registry[item["name"]].describe(plan, item["args"]) for item in plan.operations
+            if item["name"] in self.plans.registry) for plan in plans]
+        outcome = said and self.store.get(f"outcome:{self.store.newest_plan(number).name}")
+        if outcome and not secret_like(outcome):
+            said.append(f"It ended like this: {outcome[:_LONGEST]}")
+        if (wait := self.store.last_answer(number or 0)) and (answer := self.store.message(wait.answered_by)):
+            name = (self._names | self.feishu.names(wait.chat_id)).get(wait.person, "someone")
+            said.append(f"{name} was asked: {wait.what} The answer was: {answer.text[:_LONGEST]}")
+        return "\n".join(filter(None, [*said, self.plan_state(number)])) or None
 
     def plan_state(self, number: int | None) -> str | None:
         """How the plan of this task stands, for the model."""

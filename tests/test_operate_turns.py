@@ -1409,6 +1409,20 @@ def test_a_lost_session_starts_again_with_the_record_and_keeps_the_folder(bench)
     assert bench.store.session(1).codex == "codex3"
 
 
+def test_a_new_session_knows_what_its_task_has_behind_it(bench):
+    waiting_task(bench)
+    bench.ask("10.0.0.5", meant("answer"), reply("Thanks."), kind="answer", tasks=(1,))
+    bench.ask("restart web", propose("restart"), parent="om_bot1")
+    bench.store.change_plan("1a", state="done")
+    for outcome, told in (("restart web: it answers", True), ("the key is ghp_" + "a1" * 18, False)):
+        bench.store.set("outcome:1a", outcome)
+        bench.store.change_session(1, codex=None)
+        bench.ask("and now?", reply(), parent="om_bot1")
+        [line] = [line for line in bench.model.turns[-1].prompt.splitlines() if line.startswith("So far: ")]
+        assert (outcome in line) is told and "1a is done: restart web" in line
+        assert "Alex was asked: Which address has the backend? The answer was: 10.0.0.5" in line
+
+
 def test_what_the_model_has_to_know_survives_a_lost_session(bench):
     bench.found = "running since May"
     bench.ask("is it up?", inspect(), LOST, reply("Yes."))
