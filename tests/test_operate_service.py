@@ -1436,8 +1436,8 @@ ASKED = ("ask Alex, then publish it", to_bot()), ("done, 8080 is open", {}), ("a
 
 
 def lived(folder, dies_at, model=Script, said=PLANNED, rounds=4):
-    """The world after these messages, when the process dies right before its step number `dies_at`. A step is a write to
-    the store, a post, a call of the model or an operation."""
+    """The world after these messages, when the process dies right before its step number `dies_at`. A step is a write
+    to the store, a post, a call of the model or an operation."""
     world = World(folder)
     world.model, world.steps = model(), 0
     world.registry |= {"open_port": Port(), "wait_for_answer": None}

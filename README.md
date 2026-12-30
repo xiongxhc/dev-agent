@@ -393,6 +393,11 @@ needs approval, also one that the approver asks for. `stop` takes effect before 
 works even when nothing can be saved. Whoever's request it cuts off in another chat gets one line that
 says so.
 
+When the model or GitHub gives no answer, the work is not over. The bot says so once and tries again
+by itself for a day, after 5, 15 and 60 minutes and then every hour. At a limit it goes on as soon as
+it has calls again, on the next day or after `resume`. It says when it gives something up, only then
+somebody has to ask again.
+
 To end the process, send it SIGTERM, for example with `systemctl stop`. That is safe at any moment:
 messages that are not finished, plans at work and awaited answers are in the data folder, and the next
 `serve` goes on from there. It ends by itself with exit code 1 when its connection to Feishu is dead,

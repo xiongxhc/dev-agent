@@ -308,9 +308,10 @@ silent.
 - After a restart, open tasks resume. An operation that was running is inspected and reported, never
   repeated blindly.
 - A message that cannot be saved is not confirmed, so Feishu sends it again.
-- If the model or its login fails, the bot says the task is paused and why. It does not switch
-  models.
-- A task gets 20 model turns and a day 60. At the limit the bot says that it is paused.
+- If the model, its login or GitHub fails, the bot says once that it cannot go on and why. It tries
+  again by itself for a day, after 5, 15 and 60 minutes and then every hour. It does not switch models.
+- A task gets 20 model turns and a day 60. At the limit the bot says so, and it goes on by itself when
+  it has calls again.
 
 The waiting times and turn limits in this document are defaults. The configuration can change them.
 
