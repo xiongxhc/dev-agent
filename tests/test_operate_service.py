@@ -441,6 +441,22 @@ def test_a_yes_that_names_a_plan_gets_the_words_also_while_a_task_waits_for_the_
     assert world.store.wait(2, SAM.id).answered_by is None
 
 
+@pytest.mark.parametrize("quotes, text", [(False, "approve 1a"), (False, "同意1a"), (True, "approve")])
+def test_the_exact_words_approve_a_plan_also_while_its_own_task_waits_for_the_approver(world, quotes, text):
+    open_plans(world, "8080")
+    wait_for(world, 1)
+    parent = world.store.plan("1a").message_id if quotes else None
+    assert world.say(text, sender=SAM.id, parent=parent)[0].startswith("Plan 1a is approved")
+    assert world.store.wait(1, SAM.id).answered_by is None
+
+
+def test_the_name_of_another_plan_is_no_answer_to_the_plan_that_is_quoted(world):
+    waiting_plan(world)
+    wait_for(world, 1)
+    said = world.say("approve 2a", sender=SAM.id, parent=world.store.plan("1a").message_id)
+    assert said == ["Your message quotes plan 1a but names 2a."] and world.store.wait(1, SAM.id).answered_by is None
+
+
 @pytest.mark.parametrize("quotes, text", [
     (True, "yes"), (True, "ok, go ahead"), (True, "同意"), (False, "yes, 1a"), (False, "approve 1a")])
 @pytest.mark.parametrize("asks", [True, False], ids=["it asks the approver", "it waits for something else"])
