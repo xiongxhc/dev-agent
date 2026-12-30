@@ -392,9 +392,20 @@ def test_an_answer_to_a_task_without_a_plan_is_a_turn_in_its_session(bench):
     assert (bench.store.task(1).state, bench.store.wait(1, ALEX).answered_by) == ("planned", "om_1")
 
 
+def test_a_request_that_names_no_task_is_a_new_one_also_from_somebody_a_task_waits_for(bench):
+    waiting_task(bench)
+    bench.store.mark_sent("a line", "om_line", 1)
+    assert bench.ask("which port has mail?", meant("other"), reply("25."), tasks=(1,)) == ["25."]
+    assert bench.model.turns[-1].folder == 2 and bench.store.task(1).state == "waiting"
+    bench.ask("about this one", meant("other"), reply(), tasks=(1,), parent="om_line")
+    assert bench.model.turns[-1].folder == 1                # quoted
+    bench.ask("it is not open yet", meant("other", 1), reply(), tasks=(1,))
+    assert bench.model.turns[-1].folder == 1 and bench.store.wait(1, ALEX).answered_by is None
+
+
 def test_an_answer_that_changes_the_wish_is_a_turn_and_does_not_count_as_the_answer(bench):
     waiting_task(bench, plan="waiting")
-    assert bench.ask("make it 8081 instead", meant("other"), reply("Fine."), kind="answer", tasks=(1,)) == ["Fine."]
+    assert bench.ask("make it 8081 instead", meant("other", 1), reply("Fine."), kind="answer", tasks=(1,)) == ["Fine."]
     assert bench.model.turns[-1].folder == 1 and "1a is waiting" in bench.model.turns[-1].prompt
     assert bench.ran == [] and bench.store.wait(1, ALEX).answered_by is None
 
@@ -415,7 +426,7 @@ def test_a_follow_up_meant_for_the_bot_goes_on_in_the_last_session(bench):
 
 def test_a_message_to_the_bot_is_answered_whatever_the_check_says(bench):
     waiting_task(bench, plan="waiting")
-    for sorted_as, folder in ((meant("not_for_me"), 2), (meant("other"), 1)):
+    for sorted_as, folder in ((meant("not_for_me"), 2), (meant("other"), 3), (meant("other", 1), 1)):
         assert bench.ask("is the page up?", sorted_as, reply("Yes."), tasks=(1,)) == ["Yes."]
         assert bench.model.turns[-1].folder == folder
         bench.clock.now += 3600
@@ -720,7 +731,7 @@ def test_finish_closes_the_task_with_the_result(bench):
 def test_wait_and_finish_are_refused_while_a_plan_is_open(bench, answer, state):
     waiting_task(bench, plan=state)
     before = bench.store.wait(1, ALEX)
-    bench.ask("go on", meant("other"), answer, reply("Plan 1a is open."), tasks=(1,))
+    bench.ask("go on", meant("other", 1), answer, reply("Plan 1a is open."), tasks=(1,))
     assert f"open plan 1a, it is {state}" in bench.model.turns[-1].prompt
     assert bench.store.wait(1, ALEX) == before and bench.store.task(1).state == "waiting"
 
@@ -1278,7 +1289,7 @@ def test_the_approvers_own_change_starts_at_once(bench):
 
 def test_a_changed_wish_leads_to_the_next_letter(bench):
     waiting_task(bench, plan="waiting")
-    [text] = bench.ask("make it 8081 instead", meant("other"), propose(title="Publish port 8081"),
+    [text] = bench.ask("make it 8081 instead", meant("other", 1), propose(title="Publish port 8081"),
                        kind="answer", tasks=(1,))
     assert text.startswith("Plan 1b, asked by Alex") and bench.model.turns[-1].folder == 1
     assert bench.ran == [] and bench.store.wait(1, ALEX).answered_by is None
@@ -1300,7 +1311,7 @@ def test_not_everybody_can_take_a_plan_back_that_is_at_work(bench, state, sender
 
 def test_who_a_plan_waits_for_can_change_it(bench):
     waiting_task(bench, KIM, plan="waiting", asked_by=ALEX)
-    bench.ask("not this one, publish mail", meant("other"), propose("merge"), sender=KIM, kind="answer", tasks=(1,))
+    bench.ask("not this one, publish mail", meant("other", 1), propose("merge"), sender=KIM, kind="answer", tasks=(1,))
     assert (bench.store.newest_plan(1).name, bench.store.plan("1b").asked_by) == ("1b", KIM)
 
 
@@ -1422,10 +1433,10 @@ def test_a_stop_during_a_turn_gives_no_message_and_does_nothing(bench, stopped):
     updates = [change(what="Something new"), change(1, state="done")]
     for answer in (BROKEN, reply("Done.", updates=updates), propose("restart")):
         bench.stopped = set()
-        assert bench.ask("go on", meant("other"), stop(answer), sender=ALEX, tasks=(1,)) == []
+        assert bench.ask("go on", meant("other", 1), stop(answer), sender=ALEX, tasks=(1,)) == []
         assert bench.turns.pause == ""
     made = len(bench.model.turns), bench.store.get("calls:1")
-    assert bench.ask("and now?", *([] if stopped is None else [meant("other")]), tasks=(1,)) == []
+    assert bench.ask("and now?", *([] if stopped is None else [meant("other", 1)]), tasks=(1,)) == []
     assert (len(bench.model.turns) - (stopped is not None), bench.store.get("calls:1")) == made      # not even asked
     assert bench.store.tasks(private=True) == [bench.store.task(1)] and bench.store.newest_plan(1) is None
     assert bench.ran == []
@@ -1540,7 +1551,7 @@ def test_a_message_to_the_bot_is_answered_when_the_check_fails(bench):
 def test_the_running_task_can_be_seen_from_outside(bench):
     waiting_task(bench)
     seen = []
-    bench.ask("go on", meant("other"), lambda: seen.append(bench.turns.running) or reply(), tasks=(1,))
+    bench.ask("go on", meant("other", 1), lambda: seen.append(bench.turns.running) or reply(), tasks=(1,))
     assert seen == [1] and bench.turns.running is None
 
 

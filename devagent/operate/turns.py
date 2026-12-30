@@ -223,7 +223,7 @@ class Turns:
         log.info("Message %s is %s", batch.messages[-1].id, found["meaning"])
         if found["meaning"] == "not_for_me":
             return "other" if kind == "ask" else "not_for_me", None
-        task = found["task"] or only
+        task = found["task"] or (only if found["meaning"] == "answer" else None)       # `other` can be a new request
         return found["meaning"], task if task in tasks else None
 
     def _waiting(self, batch: Batch) -> tuple[int, ...]:
