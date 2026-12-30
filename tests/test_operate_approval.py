@@ -74,7 +74,7 @@ def test_each_refusal_says_what_is_wrong():
         "decided": why(shown=plan(state="approved")),      # a second approval
         "replaced": why(shown=plan(state="replaced")),
         "expired": why(now=CREATED + DAY + 1),
-        "not been shown": why(shown_at=None),
+        "not been shown yet": why(shown_at=None),
         "shown after": why(written=CREATED + 4),
         "changed": why(shown=plan(base="9c01d7e")),
     }

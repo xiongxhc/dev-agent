@@ -10,7 +10,9 @@ import re
 import threading
 import time
 from collections.abc import Callable, Iterable, Iterator
+from email.utils import mktime_tz, parsedate_tz
 from operator import itemgetter
+from typing import NamedTuple
 from urllib.parse import quote
 
 import requests
@@ -46,6 +48,13 @@ class FeishuError(RuntimeError):
     def __init__(self, text: str, code: int | None = None):
         super().__init__(text)
         self.code = code                       # Feishu's own number for the reason
+
+
+class Chat(NamedTuple):
+    """A group that the bot is in."""
+    id: str
+    name: str
+    tenant: str                                # of its owner, empty when Feishu does not say it
 
 
 def parse_event(event: dict, *, bot: str, tenant: str) -> Message | None:
@@ -205,13 +214,21 @@ class Feishu:
         self.bot, self.tenant = bot, tenant
         self._app_id, self._app_secret, self._http = app_id, app_secret, http
         self._lock = threading.Lock()
-        self._token, self._expires = "", 0.0
+        self._token, self._expires, self._date = "", 0.0, None
         self._names: dict[str, tuple[float, dict[str, str]]] = {}
 
     def verify(self) -> None:
         """Raises FeishuError when this app's bot is not the configured one."""
         if self._call("GET", "/bot/v3/info", lambda answer: answer["bot"]["open_id"]) != self.bot:
             raise FeishuError("This app's bot is not the configured one")
+
+    def clock(self) -> str:
+        """How far the clock here is off, by the last answer. Empty below ten seconds. A message seems late or early
+        with a wrong one."""
+        date = parsedate_tz(self._date)
+        ahead = time.time() - mktime_tz(date) if date else 0
+        return (f"The clock here is {abs(ahead):.0f} seconds {'ahead of' if ahead > 0 else 'behind'} the one of Feishu"
+                if abs(ahead) >= 10 else "")
 
     def send(self, chat_id: str, text: str, *, key: str, mention: Iterable[tuple[str, str]] = (),
              reply_to: str | None = None) -> str:
@@ -263,6 +280,15 @@ class Feishu:
                     break
                 messages.append(message)
         return messages
+
+    def chats(self) -> list[Chat]:
+        """The groups that the bot is in. Raises FeishuError when the list is not readable."""
+        try:
+            return [Chat(chat["chat_id"], _whole(chat.get("name") or ""), chat.get("tenant_key") or "")
+                    for chat in self._pages("/im/v1/chats", page_size=100)]
+        except _ODD as error:
+            kind = type(error).__name__        # not raised here, it would keep the answer
+        raise FeishuError(f"Feishu gave no usable list of chats ({kind})")
 
     def names(self, chat_id: str) -> dict[str, str]:
         """Account ID -> shown name, kept for ten minutes. Empty when they are not readable."""
@@ -392,8 +418,8 @@ class Feishu:
         """
         try:
             # A redirect would take the secret or a message to another server.
-            answer = self._http.request(method, _API + path, timeout=10, allow_redirects=False,
-                                        **kwargs).json()
+            response = self._http.request(method, _API + path, timeout=10, allow_redirects=False, **kwargs)
+            self._date, answer = response.headers.get("Date"), response.json()
             code = int(answer["code"])
             if code == 0:
                 return pick(answer)

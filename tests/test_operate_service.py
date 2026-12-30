@@ -1,0 +1,2064 @@
+"""The service: messages in, commands, the clock. The real store, outbox, plans and turns, a chat and a
+worker that play given parts, and lanes that wait until the test runs them."""
+
+import json
+import re
+import sqlite3
+import time
+from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from dataclasses import replace
+from datetime import datetime
+from pathlib import Path
+from threading import Barrier, Event, Lock, Thread
+from types import SimpleNamespace
+from zoneinfo import ZoneInfo
+
+import pytest
+
+from devagent.operate.config import Config, Extensions, Limits, Person, Repository
+from devagent.operate.feishu import FORMATTING_LOST, FeishuError
+from devagent.operate.operations import Failed, WaitForAnswer, Waiting
+from devagent.operate.outbox import Outbox
+from devagent.operate.prompt import MEANT_SCHEMA
+from devagent.operate.records import Message
+from devagent.operate.service import Service
+from devagent.operate.store import Store
+from devagent.operate.worker import ACTION_SCHEMA, Turn, WorkerError, action_of
+
+BOT, SAM, ALEX, KIM = Person("ou_bot", "Helper"), Person("ou_sam", "Sam"), "ou_alex", "ou_kim"     # Sam approves
+TEAM, OTHER_TEAM, PRIVATE = "oc_team", "oc_other", "oc_private"
+WEB = "services/web/web.service"
+
+
+class Chat:
+    """In place of `Feishu`: keeps what was posted, and `said` is what a poll finds."""
+
+    def __init__(self):
+        self.posts, self.said, self.down = [], [], False
+
+    def names(self, chat_id):
+        return {ALEX: "Alex", KIM: "Kim", SAM.id: "Sam"}
+
+    def send(self, chat_id, text, *, key, mention=(), reply_to=None):
+        for post in self.posts:            # Feishu posts a key only once and gives the same message again
+            if post.key == key:
+                return post.id
+        if self.down:
+            raise FeishuError("Feishu gave no usable answer to POST /im/v1/messages (ConnectionError)")
+        self.posts.append(SimpleNamespace(id=f"om_bot{len(self.posts) + 1}", chat=chat_id, text=text, key=key,
+                                          mention=[person for person, _ in mention], reply_to=reply_to))
+        return self.posts[-1].id
+
+    def send_file(self, chat_id, name, data, *, key):
+        return self.send(chat_id, f"[file: {name}]", key=key)
+
+    def message(self, message_id):
+        return next((each for each in self.said if each.id == message_id), None)
+
+    def react(self, message_id, emoji="Typing"):
+        return "reaction"
+
+    def unreact(self, message_id, reaction_id):
+        pass
+
+    def since(self, chat_id, after):
+        return [each for each in self.said if each.chat_id == chat_id and each.created > after][:500]
+
+
+class Model:
+    """In place of `Worker`: gives the next of `answers`. One can be a function that is called for it."""
+
+    def __init__(self):
+        self.answers, self.prompts, self.stops, self.folders = [], [], 0, {}
+
+    def put(self, id, files):
+        self.folders[id] = dict(files)
+
+    def files(self, id):
+        return {path[5:]: data for path, data in self.folders[id].items() if path.startswith("repo/")}
+
+    def drop(self, id, session=None):
+        del self.folders[id]
+
+    def turn(self, id, prompt, session=None, schema=ACTION_SCHEMA):
+        self.prompts.append(prompt)
+        answer = self.answers.pop(0)
+        answer = answer() if callable(answer) else answer
+        if isinstance(answer, Exception):
+            raise answer
+        answer = action_of(answer) if schema is ACTION_SCHEMA else answer
+        return Turn(answer, session or f"codex{len(self.prompts)}", 100)
+
+    def stop(self):
+        self.stops += 1
+
+
+class Main:
+    """In place of `GitHub`: one commit with one file."""
+
+    def head(self):
+        return "c0"
+
+    def snapshot(self, commit, folders):
+        return {WEB: b"port=80\n"}
+
+    def differs(self, base, commit, paths):
+        return []
+
+
+class Lanes:
+    """In place of the threads. A lane in `held` is busy with something that does not end."""
+
+    def __init__(self):
+        self.work, self.held = [], set()
+
+    def __call__(self, lane, function):
+        self.work.append((lane, function))
+
+    def run(self):
+        while found := next((each for each in self.work if each[0] not in self.held), None):
+            self.work.remove(found)
+            found[1]()
+
+
+class World:
+    """One service on one data folder. `restart` leaves nothing but the folder, the chat and the worker."""
+
+    def __init__(self, folder, polled=True, **limits):
+        repository = Repository("example/web", "main", Path("token"), ("services/",), ("services/",),
+                                {"services/": ("tests",)})
+        self.config = Config("cli_app", Path("secret"), BOT, "tenant", SAM, {TEAM: "Team", OTHER_TEAM: "Other team"},
+                             {}, folder, ZoneInfo("Europe/Paris"), ("worker",), "model", "medium", (repository,), None,
+                             Limits(**limits), {})
+        self.now, self.count = 1_800_000_000.0, 0
+        self.chat, self.model, self.registry = Chat(), Model(), {}
+        self.start(polled)
+
+    def start(self, polled=True):
+        """`polled`: the first poll, for which everything waits, is back already."""
+        def clock():
+            return self.now
+
+        self.lanes, self.store = Lanes(), Store(self.config.data / "operate.db", clock)
+        outbox = Outbox(self.chat, self.store, bot=BOT, approver=SAM, clock=clock, sleep=lambda seconds: None)
+        self.service = Service(self.config, self.store, self.chat, self.model, outbox, self.registry,
+                               [(self.config.repositories[0], Main())], Extensions([], {}, None), submit=self.lanes,
+                               clock=clock)
+        if polled:
+            self.service.catch_up()
+
+    def restart(self, polled=True):
+        self.store.close()
+        self.start(polled)
+
+    def write(self, text, sender=ALEX, chat=TEAM, **fields):
+        """A message that is there but not delivered."""
+        self.now, self.count = self.now + 1, self.count + 1
+        return Message(f"om_{self.count}", chat, sender, text, **{"created": self.now, "private": chat == PRIVATE,
+                                                                  **fields})
+
+    def say(self, text, *answers, wait=True, **fields):
+        """Someone writes and the listener delivers it. The texts that the bot posted after that."""
+        before, message = len(self.chat.posts), self.write(text, **fields)
+        self.model.answers += answers
+        self.service.handle(message)
+        if wait:
+            self.lanes.run()
+            self.now += self.config.limits.pause_seconds
+            self.service.tick()
+            self.lanes.run()
+        return [post.text for post in self.chat.posts[before:]]
+
+
+def to_bot(**fields):
+    return {"mentions": frozenset({BOT.id}), **fields}
+
+
+def raising(error):
+    raise error
+
+
+def reply(text="Done.", **more):
+    return {"action": "reply", "text": text, **more}
+
+
+@pytest.fixture
+def world(tmp_path):
+    world = World(tmp_path)
+    yield world
+    world.store.close()
+
+
+# messages in
+
+def test_a_message_from_elsewhere_is_not_even_stored(world):
+    for fields in (to_bot(chat="oc_unknown"), {"chat": PRIVATE}, {"chat": PRIVATE, "sender": KIM}):
+        assert world.say("which port?", **fields) == []
+        assert world.store.message(f"om_{world.count}") is None
+    assert world.model.prompts == []
+
+
+def test_a_message_that_comes_twice_is_handled_once(world):
+    message = world.write("which port?", **to_bot())
+    world.model.answers = [reply("Port 80.")]
+    for _ in range(3):
+        world.service.handle(message)
+        world.now += 10
+        world.service.tick()
+        world.lanes.run()
+    assert [post.text for post in world.chat.posts] == ["Port 80."]
+
+
+def test_a_request_is_read_when_its_author_pauses(world):
+    world.say("which port", wait=False, **to_bot())
+    world.now += 8
+    world.say("does the web service use?", wait=False)
+    world.now += 9
+    world.service.tick()
+    world.lanes.run()
+    assert world.chat.posts == []
+    world.model.answers, world.now = [reply("Port 80.")], world.now + 1
+    world.service.tick()
+    assert [lane for lane, _ in world.lanes.work] == ["turn"]
+    world.lanes.run()
+    assert [post.text for post in world.chat.posts] == ["Port 80."]
+    assert "which port" in world.model.prompts[0] and "does the web service use?" in world.model.prompts[0]
+
+
+# stop
+
+STOPPED = "Everything is stopped. Mention me with `resume` and I go on."
+TAKES_BACK = "Nothing new starts. I am taking back plan 1a. Mention me with `resume` and I go on."
+
+
+def fail(*args, **kwargs):
+    raise sqlite3.OperationalError("database or disk is full")
+
+
+def test_stop_works_while_everything_else_is_held_up(world):
+    world.lanes.held = {"chat", "turn", "plan", "read"}
+    message = world.write("stop", sender=SAM.id)            # the approver needs no mention
+    world.service.handle(message)
+    assert world.service.halted(None)                       # on the listener's own thread
+    world.lanes.run()
+    assert world.model.stops == 1
+    assert [(post.text, post.reply_to) for post in world.chat.posts] == [(STOPPED, message.id)]
+    world.restart()
+    assert world.service.halted(None)
+
+
+@pytest.mark.parametrize("broken", [("_run",), ("_run", "_rows")], ids=["full", "not readable"])
+def test_stop_works_when_it_cannot_be_saved(world, monkeypatch, broken):
+    message = world.write("stop", sender=SAM.id)
+    with monkeypatch.context() as patch:
+        for name in broken:
+            patch.setattr(world.store, name, fail)
+        with pytest.raises(sqlite3.OperationalError):       # so that it comes again
+            world.service.handle(message)
+        world.lanes.run()
+        assert world.service.halted(None) and world.model.stops == 1
+        assert world.chat.posts == []                       # a restart would not know of it
+    world.service.handle(message)
+    world.lanes.run()
+    assert [post.text for post in world.chat.posts] == [STOPPED]
+    world.restart()
+    assert world.service.halted(None)
+
+
+@pytest.mark.parametrize("error", [WorkerError("The worker took too long and was stopped."), OSError(28, "disk full")])
+def test_the_answer_says_when_the_model_could_not_be_stopped(world, error):
+    world.model.stop = lambda: raising(error)
+    assert world.say("stop", sender=SAM.id) == [
+        "Nothing new starts. The model may still be at work. Mention me with `resume` and I go on."]
+    assert world.service.halted(None)
+
+
+def test_a_stop_of_the_worker_that_hangs_is_tried_for_ten_seconds_and_not_ten_times(world, monkeypatch):
+    now, tries = [0.0], []
+
+    def hang():
+        now[0] += 30
+        tries.append(now[0])
+        raise WorkerError("The worker took too long and was stopped.")
+
+    def turn():
+        world.service.handle(world.write("stop", sender=SAM.id))
+        world.lanes.run()
+        raise WorkerError("The model was stopped.")
+
+    world.model.stop = hang
+    monkeypatch.setattr("devagent.operate.service.time.monotonic", lambda: now[0])
+    assert "may still be at work" in world.say("which port?", turn, **to_bot())[0] and len(tries) == 1
+
+
+def test_only_the_approver_stops_everything(world):
+    assert world.say("stop", **to_bot()) == ["Only Sam can stop everything."]
+    assert world.say("stop") == []
+    assert world.say("stop", chat="oc_unknown", sender=SAM.id) == []
+    assert world.say("stop", sender=SAM.id, mentions=frozenset({KIM})) == []         # said to Kim
+    assert not world.service.halted(None) and world.model.stops == 0
+
+
+def test_an_edited_stop_counts(world):
+    assert world.say("stop", sender=SAM.id, edited=True) == [STOPPED]
+
+
+class Port:
+    """A harmless operation. What it changed is outside of the service and survives a restart."""
+    name, about, approval, stage, limit = "open_port", "Opens a port. port: its number", "always", 2, 3600
+
+    def __init__(self):
+        self.log, self.open, self.ready = [], set(), True
+
+    def describe(self, plan, args):
+        return f"Open port {args['port']}"
+
+    def check(self, plan, args):
+        pass
+
+    def before(self, plan, args):
+        return {}
+
+    def run(self, plan, args):
+        self.log.append(f"open {args['port']}")
+        self.open.add(args["port"])
+
+    def verify(self, plan, args, before):
+        if not self.ready:
+            raise Waiting("waiting for the port to answer")
+        if args["port"] not in self.open:
+            raise Failed("the port is not open")
+        return "it answers"
+
+    def undo(self, plan, args, before):
+        self.log.append(f"close {args['port']}")
+        self.open.discard(args["port"])
+
+
+def propose(port="8080"):
+    return {"action": "propose_plan", "text": f"Publish port {port}", "updates": [],
+            "operations": [{"name": "open_port", "args": [{"name": "port", "value": port}]}]}
+
+
+def waiting_plan(world, **where):
+    """Plan 1a, approved and on its way, while the port does not answer yet."""
+    world.registry["open_port"] = world.port = Port()
+    world.port.ready = False
+    world.say("publish port 8080", propose(), **where or to_bot())
+    world.store.change_plan("1a", state="approved", was="proposed")
+    world.service.plans.run("1a")
+    assert world.store.plan("1a").state == "waiting" and world.port.open == {"8080"}
+
+
+def test_stop_takes_back_a_plan_at_work(world):
+    waiting_plan(world)
+    said = world.say("stop", sender=SAM.id)
+    assert len(said) == 2 and TAKES_BACK in said and all("1a" in text for text in said)     # and how the plan ended
+    assert world.port.log == ["open 8080", "close 8080"] and world.store.plan("1a").state == "undone"
+
+
+def test_stop_does_not_call_a_plan_stopped_that_still_runs(world):
+    waiting_plan(world)
+    world.lanes.held = {"chat", "turn", "plan"}
+    assert world.say("stop", sender=SAM.id) == [TAKES_BACK]
+    assert world.port.open == {"8080"}
+    world.lanes.held = set()
+    world.lanes.run()
+    assert world.port.open == set()
+
+
+@contextmanager
+def threads(world):
+    """Real threads in place of the lanes, one for each. It ends when all work is done, also what other work left."""
+    lanes, left, counting = defaultdict(lambda: ThreadPoolExecutor(1)), Counter(), Lock()
+
+    def count(number):
+        with counting:
+            left["work"] += number
+
+    def submit(lane, work):
+        count(1)
+        lanes[lane].submit(lambda: (work(), count(-1)))
+
+    world.service.submit = submit
+    yield
+    limit = time.monotonic() + 10
+    while left["work"] and time.monotonic() < limit:
+        time.sleep(.01)
+    assert not left["work"]
+    for lane in lanes.values():
+        lane.shutdown()
+
+
+def test_a_turn_that_begins_together_with_stop_ends_too(world):
+    begun, ended = Event(), []
+
+    def turn():                            # it takes no notice of a stop from right before it
+        begun.set()
+        limit = time.monotonic() + 5
+        while world.model.stops < 2 and time.monotonic() < limit:
+            time.sleep(.01)
+        ended.append(len(world.chat.posts))
+        raise WorkerError("The model was stopped.")
+
+    world.model.answers = [turn]
+    with threads(world):
+        world.service.handle(world.write("which port?", **to_bot()))
+        world.now += 10
+        world.service.tick()
+        assert begun.wait(5)
+        world.service.handle(world.write("stop", sender=SAM.id))
+    assert ended == [0] and [post.text for post in world.chat.posts] == [STOPPED]
+
+
+# errors
+
+def test_an_error_is_logged_without_a_word_from_the_chat_and_told_once(world, caplog):
+    def turn():
+        raise ValueError("the secret plan")
+
+    assert world.say("the secret plan", turn, **to_bot()) == [
+        "Something went wrong on my side (ValueError). Sam can find the place in my log."]
+    [line] = [record.getMessage() for record in caplog.records if record.levelname == "ERROR"]
+    assert re.fullmatch(r"Message om_1: ValueError in test_operate_service.py, line \d+", line)
+    assert "secret" not in caplog.text
+    assert world.say("which port?", reply("Port 80."), **to_bot()) == ["Port 80."]      # and the lane goes on
+
+
+# resume
+
+GOES_ON = "I go on. What was asked in the meantime has to be asked again."
+
+
+def test_resume_lets_it_go_on(world):
+    world.say("stop", sender=SAM.id)
+    assert world.say("resume", sender=SAM.id, **to_bot()) == [GOES_ON]
+    assert not world.service.halted(None)
+    world.restart()
+    assert not world.service.halted(None)
+    assert world.say("which port?", reply("Port 80."), **to_bot()) == ["Port 80."]
+
+
+def test_stop_and_resume_count_in_the_order_in_which_they_were_written(world):
+    first, resume, stop = (world.write(text, sender=SAM.id, **to_bot()) for text in ("stop", "resume", "stop"))
+    for message, halted in ((stop, True), (resume, True), (first, True)):
+        world.service.handle(message)
+        world.lanes.run()
+        assert world.service.halted(None) is halted
+    assert [post.reply_to for post in world.chat.posts] == [stop.id, first.id]
+    late, resume = (world.write(text, sender=SAM.id, **to_bot()) for text in ("stop", "resume"))
+    stops = world.model.stops
+    for message in (resume, late):
+        world.service.handle(message)
+        world.lanes.run()
+        assert not world.service.halted(None)
+    assert world.model.stops == stops and world.chat.posts[-1].reply_to == resume.id
+    world.restart()
+    assert not world.service.halted(None)
+
+
+def test_only_a_new_message_of_the_approver_resumes(world):
+    world.say("stop", sender=SAM.id)
+    assert world.say("resume", sender=SAM.id, edited=True, **to_bot()) == [
+        "An edited message does not let me go on, send `resume` as a new one."]
+    assert world.say("resume", **to_bot()) == ["Only Sam can let me go on."]
+    assert world.say("resume", sender=SAM.id) == []         # not addressed to the bot
+    assert world.service.halted(None)
+
+
+def add_task(world, what="publish port 8080", **fields):
+    return world.store.add_task(what, **{"who": "Helper", "asked_by": ALEX, "chat_id": TEAM, "message_id": "om_0",
+                                         "by": ALEX, **fields}).number
+
+
+def wait_for(world, task, person=SAM.id, what="Shall I go on?"):
+    world.store.add_wait(task, person, TEAM, what, world.now + 7 * 86400)
+    world.now += 1
+
+
+def meant(meaning="answer", task=1):
+    return {"meaning": meaning, "task": task, "why": ""}
+
+
+def test_resume_gives_a_day_or_a_task_its_calls_again(tmp_path):
+    world = World(tmp_path, turns_per_day=1, turns_per_task=1)
+    by_sam = to_bot(sender=SAM.id)
+    world.say("which port?", reply(), **to_bot())
+    [paused] = world.say("which port?", **to_bot())
+    assert "`resume`" in paused
+    assert world.say("resume", **by_sam) == ["I can use the model again today."]
+    assert world.say("which port?", reply("Port 80."), **to_bot()) == ["Port 80."]
+    add_task(world)
+    world.service.turns.allow_more(None)
+    world.service.turns.calls.spend(1)
+    assert world.service.turns.calls.missing(1)
+    assert world.say("resume 1", **by_sam) == ["I can use the model for task 1 again."]
+    assert not world.service.turns.calls.missing(1)
+    world.store.close()
+
+
+def test_resume_when_there_is_nothing_to_resume(world):
+    add_task(world, private=True)
+    by_sam = to_bot(sender=SAM.id)
+    assert world.say("resume", **by_sam) == ["Nothing is stopped."]
+    assert world.say("resume 9", **by_sam) == ["There is no task 9."]
+    assert world.say("resume 1", **by_sam) == ["There is no task 1."]        # it is private, this is a group
+    world.say("stop", sender=SAM.id)
+    for text in ("resume 1", "resume 0"):
+        assert world.say(text, **by_sam) == ["Everything is stopped, `resume` without a number lets me go on."]
+    assert world.service.halted(None)
+
+
+@pytest.mark.parametrize("sender, stopped, is_answer", [
+    (SAM.id, False, True), (KIM, True, True), (SAM.id, True, False)])
+def test_resume_can_be_the_awaited_answer(world, sender, stopped, is_answer):
+    add_task(world)
+    wait_for(world, 1, sender)
+    if stopped:
+        world.say("stop", sender=SAM.id)
+    world.say("继续", meant(), reply(), sender=sender, **to_bot())
+    kind = world.store._rows("SELECT kind FROM messages WHERE id = ?", f"om_{world.count}")[0][0]
+    assert kind == ("ask" if is_answer else "resume")
+    assert world.service.halted(None) is (stopped and is_answer)
+    assert (world.store.wait(1).answered_by is not None) is (is_answer and not stopped)
+
+
+# stop for one task
+
+@pytest.mark.parametrize("sender", [SAM.id, ALEX], ids=["the approver", "who asked"])
+def test_stop_with_a_number_drops_the_task_and_takes_its_plan_back(world, sender):
+    waiting_plan(world)
+    other = add_task(world, "restart mail")
+    said = world.say("stop 1a", sender=sender, **to_bot())      # the plan's name is as good as the number
+    assert "Task 1 is dropped. I am taking back plan 1a." in said and len(said) == 2
+    assert world.port.log == ["open 8080", "close 8080"]
+    assert [world.store.task(number).state for number in (1, other)] == ["dropped", "planned"]
+    assert not world.service.halted(None) and world.model.stops == 0
+
+
+def test_stop_with_a_number_rejects_a_plan_that_waits_for_approval(world):
+    world.registry["open_port"] = Port()
+    world.say("publish port 8080", propose(), **to_bot())
+    assert world.say("stop 1", sender=SAM.id) == ["Task 1 is dropped."]
+    assert world.store.plan("1a").state == "rejected"
+
+
+def test_who_may_not_stop_a_task_changes_nothing(world):
+    add_task(world)
+    add_task(world, "a private matter", private=True, asked_by=SAM.id)
+    world.store.change_task(add_task(world, "restart mail"), by=ALEX, state="done")
+    kim, sam = to_bot(sender=KIM), {"sender": SAM.id}
+    assert world.say("stop 1", **kim) == ["Only Sam or whoever asked for task 1 can stop it."]
+    for number, fields in ((2, kim), (2, sam), (9, sam)):
+        assert world.say(f"stop {number}", **fields) == [f"There is no task {number}."]
+    assert world.say("stop 3", **sam) == ["Task 3 is done."]
+    assert [world.store.task(number).state for number in (1, 2, 3)] == ["planned", "planned", "done"]
+    assert not any(world.service.halted(number) for number in (1, 2, 3))
+    assert world.say("stop 2", chat=PRIVATE, sender=SAM.id) == ["Task 2 is dropped."]
+
+
+def test_stop_for_one_task_works_when_it_cannot_be_saved(world, monkeypatch):
+    add_task(world)
+    message = world.write("stop 1", sender=SAM.id)
+    with monkeypatch.context() as patch:
+        patch.setattr(world.store, "_run", fail)
+        with pytest.raises(sqlite3.OperationalError):
+            world.service.handle(message)
+        assert world.service.halted(1) and not world.service.halted(None)
+    world.service.handle(message)
+    world.lanes.run()
+    assert world.store.task(1).state == "dropped" and world.chat.posts[-1].text == "Task 1 is dropped."
+    world.store.change_task(1, by=SAM.id, state="working")      # taken up again
+    assert not world.service.halted(1)
+
+
+def working(world, before=lambda: None, seconds=5):
+    """A turn for task 1 of Alex on its real lane, which goes on until the worker is stopped or the time is over."""
+    begun = Event()
+
+    def turn():
+        before()
+        begun.set()
+        limit = time.monotonic() + seconds
+        while not world.model.stops and time.monotonic() < limit:
+            time.sleep(.01)
+        return raising(WorkerError("The model was stopped.")) if world.model.stops else reply("Port 80.")
+
+    add_task(world)
+    world.store.add_session(TEAM, 1)
+    wait_for(world, 1, ALEX)
+    world.model.answers = [meant("other"), turn]
+    world.service.handle(world.write("go on", **to_bot()))
+    world.now += 10
+    world.service.tick()
+    assert begun.wait(5)
+
+
+@pytest.mark.parametrize("number, ends", [(1, True), (2, False)])
+def test_stop_with_a_number_ends_the_turn_of_this_task_and_no_other(world, number, ends):
+    with threads(world):
+        working(world, seconds=5 if ends else .5)
+        add_task(world, "restart mail")
+        world.service.handle(world.write(f"stop {number}", **to_bot()))
+    said = sorted(post.text for post in world.chat.posts)
+    assert said == sorted([f"Task {number} is dropped."] + ["Port 80."] * (not ends))
+    assert bool(world.model.stops) is ends
+
+
+def test_the_clock_ends_a_turn_that_began_together_with_the_stop_of_its_task(world):
+    with threads(world):
+        working(world, before=lambda: world.store.change_task(1, by=SAM.id, state="dropped"))
+        world.service.tick()
+    assert world.model.stops and world.chat.posts == []
+
+
+# while everything is stopped
+
+def test_while_it_is_stopped_each_chat_hears_it_once_and_so_does_who_is_waited_for(world):
+    waits = "I am stopped. Sam can let me go on with `resume`, please write again after that."
+    add_task(world)
+    wait_for(world, 1, KIM)
+    world.say("which port?", wait=False, **to_bot())        # it was not read yet
+    assert world.say("stop", sender=SAM.id) == [STOPPED, waits]
+    assert world.say("which port?", **to_bot()) == []
+    assert world.say("which port?", chat=OTHER_TEAM, **to_bot()) == [waits]
+    assert [world.say("port 80", sender=KIM) for _ in range(2)] == [[waits], []]     # nobody else tells Kim
+    assert world.model.prompts == []
+    world.say("resume", sender=SAM.id, **to_bot())
+    world.say("stop", sender=SAM.id)
+    assert world.say("port 80", sender=KIM) == [waits]
+    world.restart()
+    assert world.say("port 80", sender=KIM) == []
+
+
+# the other commands
+
+def test_an_approval_starts_the_plan_once(world):
+    world.registry["open_port"] = world.port = Port()
+    world.say("publish port 8080", propose(), **to_bot())
+    assert (world.chat.posts[-1].key, world.chat.posts[-1].mention) == ("1a", [SAM.id])
+    assert len(world.say("approve 1a", **to_bot())) == 1 and world.store.plan("1a").state == "proposed"
+    said = world.say("approve 1a", reply("Port 8080 is open."), sender=SAM.id)      # no mention needed
+    assert "1a" in said[0] and said[1:] == ["Port 8080 is open."] and world.chat.posts[-1].mention == [ALEX]
+    assert len(world.say("approve 1a", sender=SAM.id)) == 1 and world.store.plan("1a").state == "done"
+    assert world.port.log == ["open 8080"]
+
+
+def test_the_quoted_plan_counts_before_the_named_one(world):
+    def states():
+        return [world.store.plan(name).state for name in ("1a", "2a")]
+
+    world.registry["open_port"] = world.port = Port()
+    for port in ("8080", "9090"):
+        world.now += 400                                    # each request is a session of its own
+        world.say(f"publish port {port}", propose(port), **to_bot())
+    first, second = (world.store.plan(name).message_id for name in ("1a", "2a"))
+    assert len(world.say("approve 2a", sender=SAM.id, parent=first)) == 1 and states() == ["proposed"] * 2
+    [which] = world.say("approve", sender=SAM.id, **to_bot())
+    assert "1a" in which and "2a" in which and states() == ["proposed"] * 2
+    world.say("reject", sender=SAM.id, parent=first)
+    assert states() == ["rejected", "proposed"]
+    world.say("approve", reply(), sender=SAM.id, parent=second)
+    assert states() == ["rejected", "done"] and world.port.log == ["open 9090"]
+
+
+def test_an_approval_can_be_the_awaited_answer(world):
+    add_task(world)
+    wait_for(world, 1)
+    assert world.say("同意", meant(), reply("Then I go on."), sender=SAM.id, **to_bot()) == ["Then I go on."]
+    assert world.store.wait(1).answered_by == f"om_{world.count}"
+
+
+def test_the_task_list_holds_no_private_task_in_a_group(world):
+    add_task(world)
+    add_task(world, "a private matter", private=True, chat_id=PRIVATE)
+    world.store.change_task(add_task(world, "restart mail"), by=ALEX, state="done")
+    world.store.add_plan(1, asked_by=ALEX, operations=[], files={}, base="c0")
+    [shown] = world.say("tasks", **to_bot())
+    assert shown.startswith("```\n") and "publish port 8080" in shown and shown.rstrip("`\n").endswith("plan 1a")
+    assert "private matter" not in shown and "restart mail" not in shown
+    [all_of_them] = world.say("tasks", chat=PRIVATE, sender=SAM.id)
+    assert "a private matter" in all_of_them and "publish port 8080" in all_of_them
+    assert "restart mail" in world.say("tasks done", **to_bot())[0]
+    assert world.say("tasks waiting", **to_bot()) == ["No tasks."]
+    assert world.say("tasks matter", reply("Which matter?"), **to_bot()) == ["Which matter?"]       # a sentence
+    world.say("stop", sender=SAM.id)
+    assert "publish port 8080" in world.say("tasks", **to_bot())[0]
+
+
+def test_a_long_task_list_is_a_file(world):
+    for number in range(100):
+        add_task(world, f"{number} " + "x" * 290)
+    assert world.say("tasks", **to_bot()) == ["[file: tasks.txt]"]
+
+
+def test_in_quiet_time_only_a_mention_gets_an_answer(world):
+    world.say("which port?", reply(), **to_bot())
+    assert world.say("be quiet", **to_bot()) == [
+        "I am quiet here for the rest of the day. A mention still reaches me."]
+    assert world.store.get(f"quiet:{TEAM}") == datetime(2027, 1, 16, tzinfo=ZoneInfo("Europe/Paris")).timestamp()
+    assert world.say("and since when?") == [] and len(world.model.prompts) == 1
+    assert world.say("which port?", reply("Port 80."), **to_bot()) == ["Port 80."]
+
+
+@pytest.mark.parametrize("text", [
+    "`approve 1a`", "~~stop~~", "```\nstop\n```", f"{FORMATTING_LOST}\napprove 1a", "# 停"])
+def test_the_approver_hears_that_a_command_did_not_count(world, text):
+    for fields in ({}, to_bot()):
+        assert world.say(text, sender=SAM.id, **fields) == [
+            "This does not count as a command. Send it again as plain text."]
+    assert not world.service.halted(None) and world.say(text) == []
+    assert world.say("`ls`", sender=SAM.id) == []
+
+
+# the clock
+
+def status(world):
+    """What the file says after the next half minute."""
+    world.now += 30
+    world.service.tick()
+    world.lanes.run()
+    return json.loads((world.config.data / "status.json").read_text())
+
+
+def test_the_status_file_leaves_private_tasks_out(world):
+    world.registry["open_port"] = Port()
+    world.say("publish port 8080", propose(), **to_bot())
+    world.say("publish port 9090", propose("9090"), chat=PRIVATE, sender=SAM.id)
+    assert [task.private for task in world.store.tasks(private=True)] == [False, True]
+    assert len(world.store.plans("proposed")) == 2
+    assert status(world) == {"time": world.now, "state": "running", "reason": "", "open": 1, "needs_approval": 1}
+    assert [path.name for path in world.config.data.iterdir() if "status" in path.name] == ["status.json"]
+
+
+def test_the_status_is_paused_after_two_failed_requests_in_a_row_and_not_after_one(world):
+    broken = WorkerError("The model did not finish this turn.\n" + "x" * 300)
+    for states in ("running", "paused"):
+        world.say("which port?", broken, **to_bot())
+        assert status(world)["state"] == states
+    reason = status(world)["reason"]
+    assert reason.startswith("The model did not finish this turn. x") and len(reason) == 200
+    world.say("which port?", reply(), **to_bot())
+    assert status(world)["state"] == "running"
+
+
+def test_the_status_says_when_the_day_is_used_up_and_when_all_is_stopped(tmp_path):
+    world = World(tmp_path, turns_per_day=1)
+    world.say("which port?", reply(), **to_bot())
+    found = status(world)
+    assert found["state"] == "paused" and found["reason"]
+    world.say("stop", sender=SAM.id)
+    found = status(world)
+    assert (found["state"], found["reason"]) == ("stopped", "stopped by Sam")
+    world.store.close()
+
+
+def test_a_waiting_plan_goes_on_by_the_clock(world):
+    waiting_plan(world)
+    world.port.ready = True
+    world.model.answers = [reply("Port 8080 is open.")]
+    status(world)
+    assert world.store.plan("1a").state == "done" and world.chat.posts[-1].text == "Port 8080 is open."
+
+
+def test_old_messages_go_once_a_day(world):
+    world.say("which port?")
+    world.now += 29 * 86400
+    status(world)
+    assert world.store.message("om_1")
+    world.now += 2 * 86400
+    status(world)
+    assert world.store.message("om_1") is None
+
+
+def test_the_clock_goes_on_when_the_store_does_not(world, monkeypatch, caplog):
+    monkeypatch.setattr(world.store, "_rows", fail)
+    world.now += 30
+    world.service.tick()
+    world.lanes.run()
+    assert "OperationalError" in caplog.text
+
+
+# a restart
+
+class Killed(BaseException):
+    """The process ends here. Nothing after it runs, also no `finally` counts, see `die`."""
+
+
+def restarted(world, *answers, wait=20):
+    """What is said after the process came up again."""
+    before = len(world.chat.posts)
+    world.restart(polled=False)
+    world.model.answers = list(answers)
+    world.service.start()
+    for _ in range(3):
+        world.service.tick()
+        world.lanes.run()
+        world.now += wait
+    return [post.text for post in world.chat.posts[before:]]
+
+
+@pytest.mark.parametrize("before, counts", [(1, True), (60, True), (61, False)])
+def test_an_answer_counts_from_a_minute_before_the_question(world, before, counts):
+    """The server's clock can be ahead of the chat's, and a question is there before its post has come back."""
+    add_task(world)
+    world.store.add_wait(1, KIM, TEAM, "Which port?", world.now + 7 * 86400)
+    said = world.say("8080", meant(), reply("Port 8080 it is."), sender=KIM, created=world.now - before)
+    assert said == (["Port 8080 it is."] if counts else [])
+
+
+def test_an_answer_in_the_last_hour_of_a_wait_counts_when_it_is_read_later(world):
+    world.service.catch_up()
+    add_task(world)
+    wait_for(world, 1, KIM, "Which port?")
+    world.now += 7 * 86400 - 3600
+    world.chat.said = [world.write("8080", sender=KIM)]
+    world.now += 7200
+    assert restarted(world, meant(), reply("Port 8080 it is.")) == ["Port 8080 it is."]
+
+
+def test_after_a_weekend_an_awaited_answer_counts_and_the_chat_hears_about_the_rest(world):
+    world.service.catch_up()
+    add_task(world)
+    wait_for(world, 1, KIM, "Which port?")
+    world.chat.said = [world.write("8080", sender=KIM), world.write("and the call server?", **to_bot()),
+                       world.write("open it now", sender=SAM.id)]
+    world.now += 3 * 86400
+    answer, line = sorted(restarted(world, meant(), reply("Port 8080 it is.")), key=len)
+    assert answer == "Port 8080 it is." and "I was away from" in line
+    assert all(world.store.message(each.id) for each in world.chat.said)
+    assert restarted(world) == []
+
+
+def test_a_message_that_was_only_saved_is_answered_after_a_restart(world):
+    world.say("which port", wait=False, **to_bot())
+    world.say("does the web service use?", wait=False)
+    assert restarted(world, reply("Port 80.")) == ["Port 80."]
+    assert "which port" in world.model.prompts[0]
+    assert restarted(world) == [] and len(world.model.prompts) == 1
+
+
+def test_a_message_that_the_model_was_working_on_is_answered_after_a_restart(world):
+    with pytest.raises(Killed):
+        world.say("which port?", lambda: raising(Killed()), **to_bot())
+    assert restarted(world, reply("Port 80.")) == ["Port 80."]
+
+
+def test_an_answer_that_went_out_is_not_repeated(world, monkeypatch):
+    monkeypatch.setattr(world.chat, "unreact", lambda *args: raising(Killed()))
+    with pytest.raises(Killed):
+        world.say("which port?", reply("Port 80."), **to_bot())
+    monkeypatch.undo()
+    assert [post.text for post in world.chat.posts] == ["Port 80."] and restarted(world) == []
+
+
+def test_a_plan_that_went_out_is_not_made_again(world, monkeypatch):
+    world.registry["open_port"] = Port()
+    monkeypatch.setattr(world.chat, "unreact", lambda *args: raising(Killed()))
+    with pytest.raises(Killed):
+        world.say("publish port 8080", propose(), **to_bot())
+    monkeypatch.undo()
+    assert len(world.chat.posts) == 1 and restarted(world) == []
+
+
+def test_a_command_that_was_only_saved_runs_after_a_restart(world):
+    add_task(world)
+    for text in ("tasks", "be quiet", "stop"):
+        world.say(text, wait=False, sender=SAM.id, **to_bot())
+    listed, quiet, stopped = sorted(restarted(world), key=len, reverse=True)
+    assert "publish port 8080" in listed and "quiet" in quiet and stopped == STOPPED
+    assert restarted(world) == []
+
+
+@pytest.mark.parametrize("by_plan", [False, True])
+def test_an_awaited_answer_that_was_noted_is_not_lost(world, by_plan):
+    waiting_plan(world) if by_plan else add_task(world)
+    question = "Shall I go on?"
+    if by_plan:                            # the plan goes on by itself
+        world.store._run("UPDATE plans SET operations = ?", json.dumps(
+            [{"name": "open_port", "args": {"port": "8080", "what": question}}]))
+    wait_for(world, 1, ALEX, question)
+    world.say("yes", wait=False)
+    assert world.store.answer_wait(1, f"om_{world.count}")   # and the process ends right after it
+    said = restarted(world, *[] if by_plan else [meant("not_for_me"), reply("Then I go on.")])
+    assert said == ([] if by_plan else ["Then I go on."])
+
+
+# polls
+
+def polled(world, *answers):
+    before, world.model.answers = len(world.chat.posts), list(answers)
+    for seconds in (120, 10, 10):
+        world.now += seconds
+        world.service.tick()
+        world.lanes.run()
+    return [post.text for post in world.chat.posts[before:]]
+
+
+def test_what_was_said_before_the_first_start_is_background(tmp_path):
+    world = World(tmp_path, polled=False)
+    world.registry["open_port"] = world.port = Port()
+    add_task(world)
+    world.store.add_plan(1, asked_by=ALEX, operations=[], files={}, base="c0")
+    world.chat.said = [world.write(text, created=world.now - ago, **fields) for ago, text, fields in (
+        (6 * 86400, "which port?", to_bot()), (3600, "approve 1a", {"sender": SAM.id}),
+        (60, "stop", {"sender": SAM.id}))]
+    world.now += 1
+    assert polled(world) == [] and world.model.prompts == [] and not world.service.halted(None)
+    assert world.store.plan("1a").state == "proposed"
+    world.say("and mail?", reply(), **to_bot())
+    assert "which port?" in world.model.prompts[0] and "approve 1a" in world.model.prompts[0]
+    world.store.close()
+
+
+def test_a_lost_message_is_answered_although_a_newer_one_came(world):
+    polled(world)
+    world.chat.said = [world.write("which port?", **to_bot())]
+    world.say("good morning", sender=KIM)
+    assert polled(world, reply("Port 80.")) == ["Port 80."] and not world.service.failed
+    assert polled(world) == []
+
+
+def test_the_status_says_when_a_message_waits_for_more_than_an_hour(world):
+    world.now -= 60000
+    late = world.write("which port?", **to_bot())
+    world.now += 60000                                     # written long ago, but the service has it only now
+    world.lanes.held = {"turn"}                            # something there does not come to an end
+    world.service.handle(late)
+    assert status(world)["state"] == "running"
+    world.now += 3600
+    now = status(world)
+    assert now["state"] == "paused" and now["reason"] == "A message has been waiting since 15 Jan 09:00"
+    world.lanes.held.clear()
+    world.model.answers = [reply("Port 80.")]
+    world.lanes.run()
+    assert status(world)["state"] == "running"
+
+
+@pytest.mark.parametrize("chat, name", [(TEAM, "The group Team"), (PRIVATE, "The private chat")])
+def test_a_chat_that_cannot_be_read_shows_in_the_status_and_the_log(world, monkeypatch, caplog, chat, name):
+    world.say("hi", reply("Hello."), sender=SAM.id, chat=PRIVATE)
+    since = world.chat.since
+    monkeypatch.setattr(world.chat, "since", lambda id, after: raising(
+        FeishuError("Feishu refused it with code 230027", 230027)) if id == chat else since(id, after))
+    for _ in range(4):
+        world.service.catch_up()
+    assert status(world)["state"] == "running"
+    world.service.catch_up()
+    assert status(world)["state"] == "paused" and status(world)["reason"] == f"{name} cannot be read"
+    assert "230027" in caplog.text
+    monkeypatch.undo()
+    world.service.catch_up()
+    assert status(world)["state"] == "running"
+
+
+def test_the_status_names_what_hurts_most(world, monkeypatch):
+    service = world.service
+    reasons = {"pause": (type(service.turns), "No model.\n" + "x" * 300), "deaf": (type(service.inbox), "only polling"),
+               "unread": (service.inbox, lambda names: "a group"), "waiting": (service.inbox, lambda zone: "a message")}
+    for name, (owner, reason) in reasons.items():
+        monkeypatch.setattr(owner, name, reason)
+    monkeypatch.setattr(service.outbox, "waiting", lambda: 1.0)
+    world.say("stop", sender=SAM.id)
+    assert status(world)["state"] == "stopped"
+    world.say("resume", sender=SAM.id, **to_bot())
+    first = status(world)["reason"]
+    assert first.startswith("No model. x") and len(first) == 200
+    reasons["chat"] = service.outbox, None
+    for name, nothing, next_one in (("pause", "", "the chat takes no messages"), ("chat", lambda: None, "a message"),
+                                    ("waiting", lambda zone: "", "a group"),
+                                    ("unread", lambda names: "", "only polling")):
+        monkeypatch.setattr(reasons[name][0], "waiting" if name == "chat" else name, nothing)
+        now = status(world)
+        assert (now["state"], now["reason"]) == ("paused", next_one)
+
+
+def test_what_was_written_while_the_process_was_away_is_answered(world):
+    polled(world)
+    world.chat.said = [world.write("which port?", **to_bot())]
+    world.now += 3600
+    world.restart()
+    assert polled(world, reply("Port 80.")) == ["Port 80."] and not world.service.inbox.dead
+
+
+def test_a_message_that_could_not_be_saved_is_no_sign_of_a_dead_connection(world, monkeypatch):
+    polled(world)
+    message = world.write("which port?", **to_bot())
+    world.chat.said = [message]
+    with monkeypatch.context() as broken:
+        broken.setattr(world.store, "add_message", lambda *_: raising(sqlite3.OperationalError("disk full")))
+        with pytest.raises(sqlite3.OperationalError):
+            world.service.handle(message)
+    assert polled(world, reply("Port 80.")) == ["Port 80."] and not world.service.inbox.dead
+
+
+def test_what_the_last_process_left_is_known_before_the_listener_brings_more(world, monkeypatch):
+    """Otherwise a message that comes in this moment is handed on twice."""
+    order = []
+    monkeypatch.setattr(world.service.inbox, "unfinished", lambda: order.append("left") or [])
+    monkeypatch.setattr("devagent.operate.service.time.sleep", lambda seconds: None)
+    world.chat.listen = lambda on_message: order.append("listen")
+    world.service.run()                                    # ends with its listener
+    assert order == ["left", "listen"]
+
+
+def missed(world):
+    """A message that only a poll finds."""
+    polled(world)
+    world.chat.said = [world.write("which port?", **to_bot())]
+    assert polled(world, reply("Port 80.")) == ["Port 80."]
+
+
+def test_a_lost_connection_does_not_end_the_process_in_the_middle_of_an_operation(world):
+    """The plan has waited for its first step, so in the store it is still `waiting` while the second one runs."""
+    world.registry["open_port"] = world.port = Port()
+    world.port.ready, run, seen = False, world.port.run, []
+
+    def slowly(plan, args):
+        world.service.catch_up()                            # the poll has a lane of its own
+        seen.append(world.service.failed)
+        run(plan, args)
+
+    steps = [*propose()["operations"], *propose("9090")["operations"]]
+    world.say("publish both ports", propose() | {"operations": steps}, **to_bot())
+    world.say("approve 1a", sender=SAM.id)
+    missed(world)
+    world.service.catch_up()
+    assert not world.service.failed                         # no hurry, a poll brings every message
+    world.now, world.port.ready, world.port.run = world.now + 3600, True, slowly
+    assert world.store.plan("1a").state == "waiting"
+    world.lanes.held = {"read", "turn"}
+    status(world)
+    assert seen == [""] and world.port.log == ["open 8080", "open 9090"] and world.store.plan("1a").state == "done"
+    world.service.catch_up()
+    assert "connection" in world.service.failed and "which port" not in world.service.failed
+
+
+def test_a_lost_connection_does_not_end_the_process_in_the_middle_of_a_turn(world):
+    seen = []
+
+    def turn():
+        world.service.catch_up()
+        seen.append(world.service.failed)
+        return reply("Port 80.")
+
+    missed(world)
+    world.now += 3600
+    assert world.say("which port?", turn, sender=KIM, **to_bot())[-1:] == ["Port 80."] and seen == [""]
+
+
+def test_nothing_begins_after_the_decision_to_end_and_the_next_process_does_it(world):
+    world.registry["open_port"] = world.port = Port()
+    world.say("publish port 8080", propose(), **to_bot())
+    missed(world)
+    world.now += 3600
+    world.service.catch_up()
+    assert world.service.failed
+    prompts = len(world.model.prompts)
+    world.say("approve 1a", sender=SAM.id)
+    world.say("and mail?", sender=KIM, **to_bot())
+    assert world.port.log == [] and len(world.model.prompts) == prompts
+    restarted(world, *[reply("Done.")] * 3)
+    assert world.port.log == ["open 8080"] and len(world.model.prompts) > prompts
+
+
+def test_the_end_of_the_listener_waits_for_the_work_as_well(world):
+    world.chat.listen, seen = lambda on_message: None, []
+
+    def turn():
+        Thread(target=world.service._listen, daemon=True).start()
+        time.sleep(.2)
+        seen.append(world.service.failed)
+        return reply("Port 80.")
+
+    assert world.say("which port?", turn, **to_bot()) == ["Port 80."] and seen == [""]
+    limit = time.monotonic() + 5
+    while not world.service.failed and time.monotonic() < limit:
+        time.sleep(.02)
+    assert "listener ended" in world.service.failed
+
+
+def test_the_status_says_when_the_connection_fails_twice_in_a_day(world):
+    """A second listener with the same app takes messages away, and a new process does not help."""
+    for state in ("running", "paused"):
+        missed(world)
+        world.now += 3600
+        world.service.catch_up()
+        assert world.service.failed
+        world.restart()
+        assert status(world)["state"] == state
+    assert "second listener" in status(world)["reason"]
+    world.now += 86400
+    assert status(world)["state"] == "running"
+
+
+def test_the_status_does_not_wait_for_the_second_end(world):
+    missed(world)
+    world.now += 3600
+    world.service.catch_up()
+    world.restart()
+    missed(world)                                          # the new process has the same trouble at once
+    assert status(world)["state"] == "paused" and not world.service.failed
+
+
+def test_a_second_listener_does_not_end_the_process_again_and_again(world):
+    """For two hours it takes every message, and a turn of ten minutes is at work when the first hour ends."""
+    ends = begun = asked = 0
+
+    def half_a_minute():
+        world.now += 30
+        if world.now % 180 < 30:
+            world.chat.said.append(world.write("hello", sender=KIM))
+        world.service.tick()
+        world.lanes.run()
+
+    def long_turn():
+        nonlocal begun
+        begun += 1
+        for _ in range(20):
+            half_a_minute()
+        return reply("Port 80.")
+
+    polled(world)
+    end = world.now + 7200
+    while world.now < end:
+        if not asked and world.now > end - 3900:
+            asked = 1
+            world.model.answers = [long_turn] * 9
+            world.chat.said.append(world.write("which port?", **to_bot()))
+            world.now += 1
+        half_a_minute()
+        if world.service.failed:
+            ends += 1
+            world.now += 10
+            world.restart()
+            world.service.start()
+    assert (ends, begun) == (1, 1) and [post.text for post in world.chat.posts] == ["Port 80."]
+    assert "second listener" in status(world)["reason"]
+
+
+def test_a_poll_finds_what_the_approver_wrote_in_private(world):
+    world.say("which port?", reply(), chat=PRIVATE, sender=SAM.id)
+    assert world.store.get("private_chat") == PRIVATE
+    world.restart()
+    polled(world)
+    world.chat.said = [world.write("and mail?", chat=PRIVATE, sender=SAM.id, private=False)]
+    assert polled(world, reply("Port 25.")) == ["Port 25."]
+    assert world.store.message(f"om_{world.count}").private
+
+
+def test_a_stop_that_a_poll_finds_late(world):
+    polled(world)
+    stop, resume = (world.write(text, sender=SAM.id, **to_bot()) for text in ("stop", "resume"))
+    world.service.handle(resume)
+    world.chat.said = [stop]
+    assert polled(world) == ["Nothing is stopped."] and not world.service.halted(None) and world.model.stops == 0
+    world.chat.said = [world.write("stop", sender=SAM.id)]
+    assert polled(world) == [STOPPED] and world.service.halted(None)
+
+
+def test_one_chat_that_cannot_be_read_does_not_hide_the_others(world, monkeypatch, caplog):
+    polled(world)
+    since = world.chat.since
+    monkeypatch.setattr(world.chat, "since", lambda chat, after: raising(FeishuError("no")) if chat == TEAM
+                        else since(chat, after))
+    world.chat.said = [world.write("which port?", chat=OTHER_TEAM, **to_bot())]
+    assert polled(world, reply("Port 80.")) == ["Port 80."] and "Chat oc_team cannot be read" in caplog.text
+
+
+class Script(Model):
+    """A model that always says the same to the same."""
+
+    def turn(self, id, prompt, session=None, schema=ACTION_SCHEMA):
+        question = {"name": "wait_for_answer", "args": [{"name": "person", "value": ALEX},
+                                                        {"name": "what", "value": "Free?"}]}
+        plan = propose()
+        self.answers = [meant() if schema is MEANT_SCHEMA else
+                        {"action": "finish", "text": "Port 8080 is open."} if "it answers" in prompt else
+                        plan | {"operations": [question, *plan["operations"]]}]
+        return super().turn(id, prompt, session, schema)
+
+
+def lived(folder, dies_at):
+    """The world after a request, its approval and an awaited answer, when the process dies right before its step
+    number `dies_at`. A step is a write to the store, a post, a call of the model or an operation."""
+    world = World(folder)
+    world.model, world.steps = Script(), 0
+    world.registry |= {"open_port": Port(), "wait_for_answer": None}
+
+    def counted(target, name):
+        real = getattr(target, name)
+
+        def step(*args, **kwargs):
+            world.steps += 1
+            if world.steps == dies_at:
+                raise Killed
+            return real(*args, **kwargs)
+        setattr(target, name, step)
+
+    def begin():
+        world.restart()
+        world.registry["wait_for_answer"] = WaitForAnswer(world.store, 7, clock=lambda: world.now)
+        counted(world.store, "_run")
+
+    def survive(action):
+        while True:
+            try:
+                return action()
+            except Killed:                 # Feishu brings a message again that nobody took
+                begin()
+                world.service.start()
+
+    for target, name in ((world.chat, "send"), (world.model, "turn"), (world.registry["open_port"], "run")):
+        counted(target, name)
+    begin()
+    for text, fields in (("publish port 8080", to_bot()), ("approve 1a", {"sender": SAM.id}), ("yes", {})):
+        message = world.write(text, **fields)
+        survive(lambda: world.service.handle(message))
+        for _ in range(4):
+            world.now += 15
+            survive(lambda: (world.service.tick(), world.lanes.run()))
+    return world
+
+
+def test_nothing_runs_or_is_said_twice_wherever_the_process_dies(tmp_path):
+    def outcome(dies_at):
+        folder = tmp_path / str(dies_at)
+        folder.mkdir()
+        world = lived(folder, dies_at)
+        said = [post.key for post in world.chat.posts]
+        assert len(set(said)) == len(said) and world.registry["open_port"].log.count("open 8080") <= 1
+        state = world.store.plan("1a").state
+        world.store.close()
+        return state, said, world.steps
+
+    state, said, steps = outcome(None)
+    assert state == "done" and len(said) == 4 and steps > 50
+    ends = [outcome(number)[:2] for number in range(1, steps + 1)]
+    assert [found for found in ends if found[0] == "done" and found[1] != said] == []
+    # A step that was noted as started and never ran is not repeated, and people hear how the plan ended.
+    undone = [keys for state, keys in ends if state != "done"]
+    assert 1 <= len(undone) <= 2 and all("1a:report" in keys for keys in undone)
+    assert {state for state, _ in ends} == {"done", "undone"}
+
+
+def test_a_message_from_before_the_question_is_not_its_answer(world):
+    add_task(world)
+    early, early_to_bot = world.write("yes"), world.write("yes", **to_bot())
+    world.now += 61                        # nearer than a minute it may be the answer
+    wait_for(world, 1, ALEX)
+    for message, answers in ((early, []), (early_to_bot, [reply("Yes to what?")])):
+        world.service.handle(message)
+        assert polled(world, *answers) == [answer["text"] for answer in answers]
+        assert world.store.wait(1).answered_by is None
+    assert world.say("yes", meant(), reply("Then I go on.")) == ["Then I go on."]
+    assert world.store.wait(1).answered_by == f"om_{world.count}"
+
+
+def test_nobody_else_can_hold_up_the_stop_of_the_approver(world):
+    world.say("stop", wait=False, **to_bot())
+    assert [lane for lane, _ in world.lanes.work] == ["chat"]
+
+
+@pytest.mark.parametrize("sender", [SAM.id, ALEX], ids=["the approver", "who asked"])
+def test_a_stop_for_a_task_that_fails_counts_until_the_next_process_makes_it_good(world, monkeypatch, sender):
+    add_task(world)
+    monkeypatch.setattr(world.store, "change_task", fail)
+    assert "went wrong" in world.say("stop 1", sender=sender, **to_bot())[0]
+    world.say("stop 1", sender=KIM, **to_bot())             # who may not stop it, changes nothing about that
+    assert world.service.halted(1) and world.store.task(1).state == "planned"
+    restarted(world)
+    assert world.store.task(1).state == "dropped" and world.store.get("unfinished") == {}
+
+
+@pytest.fixture
+def stuck(world, monkeypatch):
+    """Plan 1a could not be taken back. `stuck.undo()` makes the port reachable again."""
+    waiting_plan(world)
+    monkeypatch.setattr(world.port, "undo", lambda *args: raising(Failed("the port cannot be reached")))
+    world.say("stop 1", sender=SAM.id)
+    assert (world.store.plan("1a").state, world.store.task(1).state) == ("stuck", "waiting")
+    return monkeypatch
+
+
+def test_a_task_with_a_stuck_plan_leaves_the_list_only_when_it_is_taken_back(world, stuck):
+    assert world.say("stop 1", sender=SAM.id)[-1] == "Plan 1a is still stuck, so task 1 stays on the list."
+    assert (world.store.plan("1a").state, world.store.task(1).state) == ("stuck", "waiting")
+    assert not world.service.halted(1)
+    stuck.undo()
+    status(world)
+    assert world.port.open == {"8080"}                      # the clock does not try it
+    assert world.say("stop 1", sender=KIM, **to_bot()) == ["Only Sam or whoever asked for task 1 can stop it."]
+    assert world.say("stop 1", sender=SAM.id)[-1] == "Task 1 is dropped."
+    assert (world.store.plan("1a").state, world.store.task(1).state) == ("undone", "dropped")
+    assert world.port.open == set()
+
+
+@pytest.mark.parametrize("works", [True, False], ids=["taken back", "still stuck"])
+@pytest.mark.parametrize("sender", [SAM.id, ALEX], ids=["the approver", "who asked"])
+@pytest.mark.parametrize("state", ["proposed", "approved"])
+def test_nothing_newer_of_the_task_goes_forward_beside_a_stuck_plan(world, stuck, state, sender, works):
+    world.say("publish port 9090", propose("9090"), **to_bot(parent=world.store.plan("1a").message_id))
+    world.lanes.held = {"plan"}                             # busy, and the approved plan waits there for its turn
+    if state == "approved":
+        world.say("approve 1b", sender=SAM.id)
+    assert world.store.plan("1b").state == state
+    world.say("stop 1", sender=sender, **to_bot())
+    world.lanes.held = set()
+    if works:
+        stuck.undo()
+    world.lanes.run()
+    status(world)
+    assert "open 9090" not in world.port.log and world.store.plan("1b").state in ("rejected", "undone")
+    assert world.store.plan("1a").state in (("undone", "replaced") if works else ("stuck",))
+    assert world.store.task(1).state == ("dropped" if works else "waiting")
+    assert world.store.get("unfinished") == {}
+
+
+def test_a_new_try_for_a_stuck_plan_outlives_a_restart(world, stuck):
+    world.lanes.held = {"plan"}
+    world.say("stop 1", sender=SAM.id)
+    stuck.undo()
+    restarted(world)
+    assert (world.store.plan("1a").state, world.store.task(1).state) == ("undone", "dropped")
+
+
+def test_only_what_leads_to_something_is_kept_for_a_restart(world):
+    world.say("good morning", wait=False)
+    assert world.store.get("unfinished", {}) == {}
+    world.say("which port?", reply(), **to_bot())
+    assert world.store.get("unfinished") == {}
+
+
+def test_a_message_from_the_listener_and_a_poll_at_once_is_taken_once(world):
+    taken, both = [], Barrier(2)
+    world.service._dispatch = lambda m, decision: taken.append(m.id)
+    messages = [world.write("which port?", **to_bot()) for _ in range(30)]
+
+    def bring(_):
+        for message in messages:
+            both.wait()
+            world.service._take(message)
+
+    with ThreadPoolExecutor(2) as pool:
+        list(pool.map(bring, range(2)))
+    assert sorted(taken) == sorted(message.id for message in messages)
+
+
+def test_while_it_is_stopped_small_talk_after_an_answer_gets_silence(world):
+    world.say("which port?", reply("Port 80."), **to_bot())
+    world.say("stop", sender=SAM.id)
+    assert world.say("thanks") == []
+
+
+def test_regular_work_never_waits_twice_on_a_lane(world):
+    world.lanes.held = {"read", "plan", "chat", "say", "turn"}
+    for _ in range(10):
+        world.now += 300
+        world.service.tick()
+    assert sorted(lane for lane, _ in world.lanes.work) == ["chat", "plan", "read", "read", "say", "turn"]
+    world.lanes.held = set()
+    world.lanes.run()
+    world.now += 300
+    world.service.tick()
+    assert sorted(lane for lane, _ in world.lanes.work) == ["chat", "plan", "read", "say", "turn"]
+
+
+def test_regular_work_on_two_lanes_may_have_the_same_name(world):
+    def look_after():
+        pass
+
+    for lane in ("plan", "turn"):
+        world.service._regularly(lane, 30, look_after)
+    assert [lane for lane, _ in world.lanes.work] == ["plan", "turn"]
+
+
+def test_a_message_that_cannot_be_saved_is_handled_when_it_comes_again(world, monkeypatch):
+    message = world.write("which port?", **to_bot())
+    with monkeypatch.context() as patch:
+        patch.setattr(world.store, "_run", fail)
+        with pytest.raises(sqlite3.OperationalError):
+            world.service.handle(message)
+    assert polled(world) == [] and world.model.prompts == []
+    world.service.handle(message)
+    assert polled(world, reply("Port 80.")) == ["Port 80."]
+
+
+def test_what_two_people_write_at_the_same_time_keeps_the_rights_of_each(world):
+    world.registry["open_port"] = world.port = Port()
+    world.port.approval = "unless_approver"                 # the approver would not be asked
+    world.say("which port?", wait=False, sender=SAM.id, **to_bot())
+    world.say("publish port 8080", wait=False, **to_bot())
+    assert polled(world, reply("Port 80."), propose())[0] == "Port 80." and world.port.log == []
+    assert (world.store.plan("1a").asked_by, world.store.plan("1a").state) == (ALEX, "proposed")
+    assert world.say("publish port 9090", propose("9090"), reply("Port 9090 is open."), sender=SAM.id, **to_bot()) == [
+        "Port 9090 is open."] and world.port.log == ["open 9090"]
+
+
+def test_while_a_plan_waits_others_get_their_answers(world):
+    waiting_plan(world)
+    assert world.say("which port?", reply("Port 80."), sender=KIM, **to_bot()) == ["Port 80."]
+    assert world.store.plan("1a").state == "waiting"
+
+
+def test_a_stuck_plan_changes_nothing_about_stopping_everything(world, stuck):
+    world.lanes.held = {"plan", "chat", "turn"}
+    assert world.say("stop", sender=SAM.id) == [STOPPED] and world.service.halted(None)
+    assert world.store.task(1).state == "waiting"
+
+
+def test_an_error_after_a_message_was_saved_is_logged_and_does_not_raise(world, monkeypatch, caplog):
+    add_task(world)
+    monkeypatch.setattr(world.store, "plans", fail)
+    world.say("stop 1", sender=SAM.id)
+    assert "OperationalError" in caplog.text and world.service.halted(1)
+    restarted(world)
+    assert world.store.task(1).state == "dropped"
+
+
+def test_a_newer_plan_at_work_is_taken_back_beside_a_stuck_one(world, stuck):
+    stuck.undo()
+    undo = world.port.undo
+    stuck.setattr(world.port, "undo", lambda plan, args, before: raising(Failed("the port cannot be reached"))
+                  if args["port"] == "8080" else undo(plan, args, before))
+    world.say("publish port 9090", propose("9090"), **to_bot(parent=world.store.plan("1a").message_id))
+    world.say("approve 1b", sender=SAM.id)
+    assert world.store.plan("1b").state == "waiting" and world.port.open == {"8080", "9090"}
+    world.say("stop 1", sender=SAM.id)
+    status(world)
+    assert [world.store.plan(name).state for name in ("1a", "1b")] == ["stuck", "undone"]
+    assert world.port.open == {"8080"}
+    assert (world.store.task(1).state, world.store.task(1).next) == ("waiting", "Sam: plan 1a is stuck")
+
+
+def test_who_may_not_stop_a_task_does_not_hold_it_up_either(world, stuck):
+    world.lanes.held = {"plan"}
+    world.say("stop 1", sender=KIM, **to_bot())
+    assert not world.service.halted(1)
+
+
+# requests that a `stop` cuts off
+
+CUT_OFF = "Sam stopped me before this was finished. Please ask again after `resume`."
+
+
+def cut_off_by(world, text, chat, sender=SAM.id):
+    """A turn of the model in which somebody writes this."""
+    def turn():
+        world.service.handle(world.write(text, sender=sender, chat=chat, **to_bot()))
+        raise WorkerError("The model was stopped.")
+    return turn
+
+
+def heard(world):
+    return [(post.chat, post.text, post.reply_to) for post in world.chat.posts]
+
+
+def test_who_is_cut_off_from_another_chat_hears_it_once(world):
+    world.say("which port?", cut_off_by(world, "stop", PRIVATE), **to_bot())
+    assert heard(world) == [(TEAM, CUT_OFF, "om_1"), (PRIVATE, STOPPED, "om_2")]
+    assert restarted(world) == []
+
+
+def test_a_stop_in_the_same_chat_says_enough(world):
+    world.say("which port?", cut_off_by(world, "stop", TEAM), **to_bot())
+    assert heard(world) == [(TEAM, STOPPED, "om_2")]
+
+
+def test_a_request_that_waited_for_its_turn_is_cut_off_too(world):
+    world.say("which port?", wait=False, **to_bot())
+    world.say("and mail?", wait=False, sender=KIM, chat=OTHER_TEAM, **to_bot())
+    assert polled(world, cut_off_by(world, "stop", TEAM)) == [CUT_OFF, STOPPED]
+    assert heard(world)[0] == (OTHER_TEAM, CUT_OFF, "om_2") and len(world.model.prompts) == 1
+
+
+@pytest.mark.parametrize("sender, name, chat", [
+    (SAM.id, "Sam", PRIVATE), (SAM.id, "Sam", TEAM), (ALEX, "Alex", OTHER_TEAM)])
+def test_who_is_cut_off_by_a_stop_for_the_task_hears_that(world, sender, name, chat):
+    add_task(world)
+    world.store.add_session(TEAM, 1)
+    wait_for(world, 1, ALEX)
+    world.say("another port, please", meant("other"), cut_off_by(world, "stop 1", chat, sender))
+    line = (TEAM, f"{name} stopped task 1 before this was finished. Please ask again if it is still needed.", "om_1")
+    assert sorted(heard(world)) == sorted([line] * (chat != TEAM) + [(chat, "Task 1 is dropped.", "om_2")])
+
+
+def test_a_stop_for_everything_cuts_off_the_work_for_a_task_as_well(world):
+    add_task(world)
+    world.store.add_session(TEAM, 1)
+    wait_for(world, 1, ALEX)
+    world.say("another port, please", meant("other"), cut_off_by(world, "stop", PRIVATE))
+    assert heard(world) == [(TEAM, CUT_OFF, "om_1"), (PRIVATE, STOPPED, "om_2")]
+
+
+def test_a_request_after_resume_has_nothing_to_do_with_the_old_stop(world):
+    world.registry["open_port"] = Port()
+    world.say("which port?", cut_off_by(world, "stop", PRIVATE), **to_bot())
+    world.say("resume", sender=SAM.id, chat=PRIVATE)
+    world.say("publish port 8080", propose(), **to_bot())
+    assert world.chat.posts[-1].key == "1a" and [text for _, text, _ in heard(world)].count(CUT_OFF) == 1
+
+
+def test_an_answer_that_came_before_the_stop_is_enough(world):
+    world.say("which port?", reply("Port 80."), **to_bot())
+    world.say("stop", sender=SAM.id, chat=PRIVATE)
+    assert [text for _, text, _ in heard(world)] == ["Port 80.", STOPPED]
+
+
+def test_a_process_that_dies_before_it_said_so_leaves_that_to_the_next(world, monkeypatch):
+    monkeypatch.setattr(world.chat, "send", lambda *args, **kwargs: raising(Killed()))
+    with pytest.raises(Killed):
+        world.say("which port?", cut_off_by(world, "stop", PRIVATE), **to_bot())
+    monkeypatch.undo()
+    said = restarted(world)
+    assert len(said) == 2 and STOPPED in said and any(post.reply_to == "om_1" for post in world.chat.posts)
+
+
+def test_a_slow_line_in_another_chat_does_not_make_the_answer_to_stop_wrong(world, monkeypatch):
+    send = world.chat.send
+
+    def slow(chat, text, **kwargs):
+        time.sleep(1.2 * (chat == TEAM))
+        return send(chat, text, **kwargs)
+
+    monkeypatch.setattr(world.chat, "send", slow)
+    world.model.answers = [cut_off_by(world, "stop", PRIVATE)]
+    with threads(world):
+        world.service.handle(world.write("which port?", **to_bot()))
+        world.now += 10
+        world.service.tick()
+    assert {(chat, text) for chat, text, _ in heard(world)} == {(TEAM, CUT_OFF), (PRIVATE, STOPPED)}
+
+
+# when the chat takes no messages
+
+def test_what_somebody_waits_for_is_said_when_the_chat_works_again(world):
+    world.registry["open_port"] = world.port = Port()
+    world.say("publish port 8080", propose(), **to_bot())
+    world.chat.down = True
+    assert world.say("approve 1a", reply("Port 8080 is open."), sender=SAM.id) == [] and world.port.log == ["open 8080"]
+    assert world.say("which port?", lambda: raising(ValueError()), sender=KIM, **to_bot()) == []
+    assert world.say("`approve 1a`", sender=SAM.id) == []
+    world.chat.down = False
+    said = polled(world)
+    assert any("1a" in text for text in said) and any("went wrong" in text for text in said)
+    assert any("plain text" in text for text in said) and polled(world) == []
+
+
+def test_a_line_for_a_request_that_was_cut_off_is_kept_too(world):
+    world.chat.down = True
+    world.say("which port?", cut_off_by(world, "stop", PRIVATE), **to_bot())
+    world.chat.down = False
+    [said] = polled(world)
+    assert CUT_OFF in said                                  # that all is stopped may be wrong by now
+
+
+@pytest.mark.parametrize("text", ["tasks", "stop", "resume", "stop 1", "be quiet"])
+def test_what_is_only_true_at_that_moment_is_not_said_later(world, text):
+    add_task(world)
+    world.chat.down = True
+    world.say(text, sender=SAM.id, **to_bot())
+    world.chat.down = False
+    assert polled(world) == []
+
+
+def test_the_status_says_when_a_text_has_waited_for_ten_minutes(world):
+    world.chat.down = True
+    world.say("`stop`", sender=SAM.id)
+    world.now += 500
+    assert status(world)["state"] == "running"
+    world.now += 100
+    assert status(world) | {"time": 0} == {"time": 0, "state": "paused", "reason": "the chat takes no messages",
+                                           "open": 0, "needs_approval": 0}
+    world.chat.down = False
+    assert [status(world)["state"] for _ in range(3)][-1] == "running"
+
+
+# the awaited answer and the time
+
+def test_a_task_list_that_one_message_cannot_hold_is_a_file(world):
+    for number in range(20):
+        add_task(world, f"{number} " + "写一个很长的说明" * 30)       # 6 bytes a sign on the way
+    [said] = world.say("tasks", **to_bot())
+    assert said == "[file: tasks.txt]"
+
+
+def test_a_request_in_the_queue_is_answered_when_the_stop_is_over_before_its_turn(world):
+    world.lanes.held = {"turn"}
+    world.say("which port?", **to_bot())                    # it has not begun
+    for text in ("stop", "resume"):
+        world.say(text, sender=SAM.id, chat=PRIVATE)
+    world.lanes.held = set()
+    assert polled(world, reply("Port 80.")) == ["Port 80."]
+
+
+# nothing runs before the first poll is back
+
+def slowly_restarted(world, *answers):
+    """A new process whose first poll takes longer than all else. What it says after that."""
+    world.restart(polled=False)
+    before, prompts, world.model.answers = len(world.chat.posts), len(world.model.prompts), list(answers)
+    world.service.start()
+    world.lanes.held = {"read"}
+    for _ in range(3):
+        world.now += 15
+        world.service.tick()
+        world.lanes.run()
+    assert (len(world.chat.posts), len(world.model.prompts)) == (before, prompts)
+    world.lanes.held = set()
+    world.lanes.run()
+    return [post.text for post in world.chat.posts[before:]]
+
+
+@pytest.mark.parametrize("approved", ["before the process ended", "and only saved"])
+def test_a_stop_from_while_it_was_down_counts_before_anything_runs(world, approved):
+    world.registry["open_port"] = world.port = Port()
+    world.say("publish port 8080", propose(), **to_bot())
+    if approved == "and only saved":
+        world.say("approve 1a", wait=False, sender=SAM.id)
+    else:
+        world.store.change_plan("1a", state="approved", was="proposed")
+    world.chat.said = [world.write("stop", sender=SAM.id)]
+    assert slowly_restarted(world) and world.service.halted(None)
+    assert world.port.log == [] and world.store.plan("1a").state in ("proposed", "undone")
+
+
+def test_nothing_is_lost_that_came_before_the_first_poll_was_back(world):
+    waiting_plan(world)
+    world.port.ready = True
+    world.say("which port?", wait=False, **to_bot())
+    said = slowly_restarted(world, reply("Port 8080 is open."), reply("Port 80."))
+    assert sorted(said) == ["Port 80.", "Port 8080 is open."] and world.store.plan("1a").state == "done"
+
+
+def test_a_first_poll_that_fails_holds_up_nothing(world, monkeypatch):
+    waiting_plan(world)
+    world.port.ready = True
+    monkeypatch.setattr(world.chat, "since", lambda *args: raising(FeishuError("no")))
+    assert slowly_restarted(world, reply("Port 8080 is open.")) == ["Port 8080 is open."]
+
+
+def test_stop_works_before_the_first_poll_is_back(world):
+    world.restart(polled=False)
+    world.lanes.held = {"read"}
+    assert world.say("stop", sender=SAM.id) == [STOPPED] and world.model.stops == 1
+
+
+# no answer stands in front of the next `stop`
+
+def test_an_answer_that_does_not_go_out_does_not_hold_up_the_next_stop(world, monkeypatch):
+    waiting_plan(world)
+    add_task(world, "restart mail")
+    add_task(world, "restart the web service")
+    world.lanes.held = {"say"}                              # a post that takes a minute
+    world.say("stop 2", sender=SAM.id)
+    with monkeypatch.context() as patch:
+        patch.setattr(world.store, "change_task", fail)
+        world.say("stop 3", sender=SAM.id)                  # and an error, which is told as well
+    before = len(world.chat.posts)
+    world.say("stop", sender=SAM.id)
+    assert world.model.stops == 1 and world.port.open == set() and world.store.task(2).state == "dropped"
+    assert all("Plan 1a" in post.text for post in world.chat.posts[before:])
+    world.lanes.held = set()
+    said = polled(world)
+    assert "Task 2 is dropped." in said and any("went wrong" in text for text in said) and TAKES_BACK in said
+
+
+@pytest.mark.parametrize("text", ["stop", "stop 1", "which port?"])
+def test_an_answer_that_waits_on_its_lane_outlives_a_restart(world, text):
+    add_task(world)
+    world.lanes.held = {"say"}
+    if text == "which port?":
+        world.say(text, lambda: raising(ValueError()), **to_bot())
+    else:
+        world.say(text, sender=SAM.id)
+    assert world.chat.posts == []
+    said = restarted(world, reply("Port 80."))
+    assert said == [{"stop": STOPPED, "stop 1": "Task 1 is dropped."}.get(text, "Port 80.")]
+    assert restarted(world) == [] and world.store.get("unfinished") == {}
+
+
+def test_stop_does_not_wait_for_the_store(world):
+    message = world.write("stop", sender=SAM.id)
+    with ThreadPoolExecutor(1) as pool:
+        with world.store._lock:                             # another lane writes, and that takes long
+            handled = pool.submit(world.service.handle, message)
+            limit = time.monotonic() + 3
+            while not world.service.halted(None) and time.monotonic() < limit:
+                time.sleep(.01)
+            assert world.service.halted(None) and not handled.done()
+        handled.result()
+    assert world.store.get("stopped") == message.created
+
+
+def test_a_stop_that_comes_again_does_nothing_more(world):
+    message = world.write("stop 1", sender=SAM.id)
+    add_task(world)
+    world.service.handle(message)
+    world.lanes.run()
+    world.store.change_task(1, by=SAM.id, state="working")  # taken up again
+    world.service.handle(message)
+    world.lanes.run()
+    assert not world.service.halted(1) and world.store.task(1).state == "working"
+
+
+# what a `stop` has named stays stopped
+
+@pytest.mark.parametrize("stop", ["stop", "stop 1"])
+def test_a_plan_that_is_taken_back_does_not_go_on_after_resume(world, stop):
+    waiting_plan(world)
+    world.port.ready = True
+    world.lanes.held = {"plan"}                             # it has something else to do
+    assert "taking back plan 1a" in world.say(stop, sender=SAM.id)[0]
+    if stop == "stop":
+        world.say("resume", sender=SAM.id, **to_bot())
+    else:                                                   # who asked for it takes it up again
+        world.store.change_task(1, by=ALEX, state="working")
+    assert not world.service.halted(1)
+    world.lanes.held = set()
+    world.lanes.run()
+    assert world.store.plan("1a").state == "undone" and world.port.open == set()
+
+
+@pytest.mark.parametrize("chat", [TEAM, PRIVATE])
+def test_a_private_plan_is_only_named_in_private(world, chat):
+    waiting_plan(world, chat=PRIVATE, sender=SAM.id)
+    before = len(world.chat.posts)
+    world.say("stop", sender=SAM.id, chat=chat)
+    assert world.store.plan("1a").state == "undone"
+    said = {where: " ".join(post.text for post in world.chat.posts[before:] if post.chat == where)
+            for where in (TEAM, PRIVATE)}
+    assert said[TEAM] == ("Nothing new starts. Mention me with `resume` and I go on." if chat == TEAM else "")
+    assert "I am taking back plan 1a." in said[PRIVATE]
+
+
+# a `stop` ends what it is for and nothing later
+
+def test_a_stop_that_is_still_in_the_queue_does_not_end_the_next_turn(world):
+    waiting, stops = [], []
+
+    def of_alex():
+        world.lanes.held = {"stop"}                         # the worker needs a moment to stop
+        world.service.handle(world.write("stop 1", sender=SAM.id))
+        for _ in range(30):
+            world.now += 1
+            world.service.tick()
+        waiting.append([lane for lane, _ in world.lanes.work].count("stop"))
+        raise WorkerError("The model was stopped.")
+
+    def of_kim():
+        world.lanes.held = set()
+        world.lanes.run()
+        stops.append(world.model.stops)
+        return reply("Port 80.")
+
+    add_task(world)
+    world.store.add_session(TEAM, 1)
+    wait_for(world, 1, ALEX)
+    world.say("another port, please", wait=False)
+    world.say("which port?", wait=False, sender=KIM, **to_bot())
+    said = polled(world, meant("other"), of_alex, of_kim)
+    assert "Port 80." in said and "Task 1 is dropped." in said and len(said) == 2
+    assert stops == [0] and waiting[0] <= 4                 # not one more every second
+
+
+def test_a_stop_that_waits_in_the_queue_is_nothing_any_more_after_resume(world):
+    world.lanes.held = {"stop"}
+    world.say("stop", sender=SAM.id)
+    world.say("resume", sender=SAM.id, **to_bot())
+    world.lanes.held = set()
+    world.lanes.run()
+    assert world.model.stops == 0
+
+
+def test_a_stop_that_worked_ends_the_ones_before_it(world, monkeypatch):
+    add_task(world)
+    with monkeypatch.context() as patch:
+        patch.setattr(world.store, "change_task", fail)     # the store is locked for a moment
+        assert "went wrong" in world.say("stop 1", sender=SAM.id)[0]
+    assert world.say("stop 1", sender=SAM.id) == ["Task 1 is dropped."]
+    world.store.change_task(1, by=SAM.id, state="working")  # an hour later it is taken up again
+    assert not world.service.halted(1) and world.store.get("unfinished") == {}
+    assert restarted(world) == [] and world.store.task(1).state == "working"
+
+
+def test_a_stop_beside_a_stuck_plan_that_meets_an_error_is_not_forgotten(world, stuck):
+    with stuck.context() as patch:
+        patch.setattr(world.service.plans, "run", fail)
+        assert "went wrong" in world.say("stop 1", sender=SAM.id)[0]
+    assert world.service.halted(1)
+    stuck.undo()
+    restarted(world)
+    assert (world.store.plan("1a").state, world.store.task(1).state) == ("undone", "dropped")
+
+
+def test_a_stop_of_who_asked_counts_at_once(world):
+    waiting_plan(world)
+    world.port.ready = True
+    world.lanes.held = {"chat"}                             # it is busy with a post
+    world.say("stop 1", **to_bot())
+    assert world.service.halted(1)
+    status_plan = world.store.plan("1a").state
+    world.now += 30
+    world.service.tick()
+    world.lanes.run()
+    assert (status_plan, world.store.plan("1a").state) == ("waiting", "undone")
+
+
+def test_a_stop_in_a_group_does_not_touch_a_private_task(world):
+    add_task(world, private=True, asked_by=SAM.id, chat_id=PRIVATE)
+    world.lanes.held = {"stop"}
+    world.service.handle(world.write("stop 1", sender=SAM.id))
+    assert not world.service.halted(1)
+    world.lanes.held = set()
+    world.lanes.run()
+    assert [post.text for post in world.chat.posts] == ["There is no task 1."]
+
+
+# small things about commands
+
+def test_a_message_that_is_changed_into_stop_stops(world):
+    said = world.write("stpo", sender=SAM.id)
+    world.service.handle(said)
+    world.chat.said = [replace(said, text="stop", edited=True)]
+    assert polled(world) == [STOPPED] and world.service.halted(None) and polled(world) == []
+    world.say("resume", sender=SAM.id, **to_bot())
+    assert polled(world) == [] and not world.service.halted(None)
+
+
+@pytest.mark.parametrize("state", ["dropped", "done"])
+def test_resume_for_a_task_that_is_over_says_so(world, state):
+    add_task(world)
+    world.store.change_task(1, by=SAM.id, state=state)
+    assert world.say("resume 1", sender=SAM.id, **to_bot()) == [
+        f"Task 1 is {state}. Tell me what you want of it and I take it up again."]
+
+
+def test_an_approval_from_before_a_stop_has_to_be_sent_again(world):
+    world.registry["open_port"] = world.port = Port()
+    world.say("publish port 8080", propose(), **to_bot())
+    lost = world.write("approve 1a", sender=SAM.id)
+    for text in ("stop", "resume"):
+        world.say(text, sender=SAM.id, **to_bot())
+    world.chat.said = [lost]
+    [answer] = polled(world)
+    assert "send it again" in answer and world.store.plan("1a").state == "proposed"
+    world.say("approve 1a", reply(), sender=SAM.id)
+    assert world.port.log == ["open 8080"]
+
+
+@pytest.mark.parametrize("text", ["**stop**", "*stop*", "_stop_", "<u>stop</u>", "- stop", "1. stop", "* **stop**"])
+def test_a_command_in_bold_or_in_a_list_gets_a_word(world, text):
+    assert "plain text" in world.say(text, sender=SAM.id)[0] and not world.service.halted(None)
+
+
+def test_an_option_with_a_number_is_an_answer(world):
+    add_task(world)
+    wait_for(world, 1, ALEX, "Option 1 or 2?")
+    world.store.mark_sent("question", "om_q", None)
+    assert world.say("同意 2", meant(), reply("Option 2 it is."), parent="om_q") == ["Option 2 it is."]
+
+
+def test_an_approval_as_a_reply_to_the_plan_is_no_answer_to_another_question(world):
+    world.registry["open_port"] = world.port = Port()
+    world.say("publish port 8080", propose(), **to_bot())
+    add_task(world)
+    wait_for(world, 2)
+    world.say("同意", reply(), sender=SAM.id, parent=world.store.plan("1a").message_id)
+    assert world.port.log == ["open 8080"] and world.store.wait(2).answered_by is None
+
+
+def test_a_resume_that_cannot_be_saved_lets_nothing_go_on(world, monkeypatch):
+    world.say("stop", sender=SAM.id)
+    save = world.store.set
+    monkeypatch.setattr(world.store, "set", lambda name, value: fail() if name == "resumed" else save(name, value))
+    world.say("resume", sender=SAM.id, **to_bot())
+    assert world.service.halted(None)
+
+
+def test_an_error_under_small_talk_is_told_once_for_each_question(world):
+    add_task(world)
+    wait_for(world, 1, KIM)
+    error = OSError("too many open files")
+    said = [world.say(f"see you at {hour}", lambda: raising(error), sender=KIM) for hour in range(3)]
+    assert [len(texts) for texts in said] == [1, 0, 0]
+    world.now += 86400
+    wait_for(world, 1, KIM, "And the port?")
+    assert len(world.say("see you", lambda: raising(error), sender=KIM)) == 1
+    assert len(world.say("which port?", lambda: raising(error), sender=ALEX, **to_bot())) == 1      # as before
+
+
+@pytest.mark.parametrize("texts, halted", [(["stop"], True), (["stop", "resume"], False), (["resume", "stop"], True)])
+def test_a_stop_counts_at_any_age(world, texts, halted):
+    """They were written while the process was away for days, and are ordered by the time they were written."""
+    waiting_plan(world)
+    world.port.ready = True
+    world.chat.said = [world.write(text, sender=SAM.id, **to_bot()) for text in texts]
+    world.now += 3 * 86400
+    slowly_restarted(world, reply("Port 8080 is open."))
+    polled(world)
+    assert world.service.halted(None) is halted and world.store.plan("1a").state == "undone"
+
+
+def test_an_old_stop_from_a_poll_does_not_take_the_place_of_a_newer_one(world):
+    old, resume, new = (world.write(text, sender=SAM.id, **to_bot()) for text in ("stop", "resume", "stop"))
+    world.service.handle(resume)
+    world.lanes.run()
+    inside = Event()
+
+    class Slow(dict):
+        """The thread of the poll loses its turn right after it has compared the times."""
+        def __setitem__(self, task, m):
+            if m is old:
+                inside.set()
+                time.sleep(.2)
+            super().__setitem__(task, m)
+
+    world.service._stops = Slow()
+    with ThreadPoolExecutor(1) as poll:
+        found = poll.submit(world.service._take, old)
+        assert inside.wait(5)
+        world.service.handle(new)
+        found.result()
+    assert world.service.halted(None) and world.store.get("stopped") == new.created
+
+
+def test_an_approval_in_the_moment_in_which_the_plan_appears(world):
+    """Feishu shows the plan, but its answer has not come back yet."""
+    world.registry["open_port"] = Port()
+    add_task(world)
+    world.store.add_plan(1, asked_by=ALEX, operations=[], files={}, base="c0")
+    [answer] = world.say("approve 1a", sender=SAM.id)
+    assert "in a moment" in answer and world.store.plan("1a").state == "proposed"
+
+
+# a question that the chat does not take
+
+def asked_in_vain(world, hours):
+    """The model asks Kim something, and the chat takes nothing for so long. What sort of message Kim's next one is."""
+    world.chat.down = True
+    question = {"action": "wait", "text": "Which port?", "person": KIM, "updates": []}
+    assert world.say("publish the web service", question, **to_bot()) == []
+    assert world.store.waits(TEAM) == {KIM: (1,)}
+    for _ in range(3):
+        world.now += hours * 1200
+        status(world)
+    world.chat.down = False
+    for _ in range(3):
+        status(world)
+    world.say("port 80", *[meant(), reply("Port 80, thanks.")] * (hours < 24), sender=KIM)
+    return world.store._rows("SELECT kind FROM messages WHERE id = ?", f"om_{world.count}")[0][0]
+
+
+def test_nobody_waits_for_the_answer_to_a_question_that_was_given_up(world):
+    assert asked_in_vain(world, hours=25) == "ignore"        # it is no answer any more
+    task = world.store.task(1)
+    assert task.state == "planned" and "Which port?" in task.next and world.store.waits(TEAM) == {}
+    assert not any("Which port?" in post.text for post in world.chat.posts)
+
+
+def test_a_question_that_goes_out_after_an_hour_still_waits_for_its_answer(world):
+    assert asked_in_vain(world, hours=1) == "answer"
+    question, answer = (post.text for post in world.chat.posts)
+    assert question.endswith("\n\nWhich port?") and answer == "Port 80, thanks."
+    assert world.store.wait(1).answered_by == f"om_{world.count}"
+
+
+@pytest.mark.parametrize("lane", ["turn", "plan"])
+def test_work_waits_while_the_end_of_the_process_is_decided(world, lane):
+    deciding, begun = Event(), []
+
+    def why():
+        deciding.set()
+        time.sleep(.2)
+        return "the connection is lost"
+
+    end = Thread(target=world.service._end, args=(why,))
+    end.start()
+    assert deciding.wait(5)
+    world.service._on(lane, lambda: begun.append(lane))
+    world.lanes.run()
+    end.join()
+    assert begun == [] and world.service.failed == "the connection is lost"
+
+
+def test_who_is_waited_for_hears_later_that_everything_was_stopped(world):
+    """Nothing else would tell Kim, and the bot would go on waiting for her."""
+    add_task(world)
+    wait_for(world, 1, KIM)
+    world.say("stop", sender=SAM.id)
+    world.chat.down = True
+    assert world.say("port 80", sender=KIM) == []
+    world.chat.down = False
+    [said] = polled(world)
+    assert "I am stopped." in said and world.chat.posts[-1].reply_to == f"om_{world.count}"
+
+
+@pytest.mark.parametrize("over", ["stop 1", "done"])
+def test_nobody_is_asked_for_a_task_that_is_over(world, over):
+    world.chat.down = True
+    question = {"action": "wait", "text": "Which port?", "person": KIM, "updates": []}
+    world.say("publish the web service", question, **to_bot())
+    if over == "done":
+        world.store.change_task(1, by=SAM.id, state="done")
+    else:
+        world.say(over, sender=SAM.id)
+    world.chat.down = False
+    for _ in range(4):
+        status(world)
+    assert not any("Which port?" in post.text for post in world.chat.posts)
+    assert world.store.task(1).state == ("done" if over == "done" else "dropped")
+
+
+def test_a_stop_is_over_when_only_the_note_of_its_answer_failed(world, monkeypatch):
+    add_task(world)
+    with monkeypatch.context() as patch:
+        patch.setattr(world.store, "mark_sent", fail)       # locked for a moment, right after the post
+        assert world.say("stop 1", sender=SAM.id) == ["Task 1 is dropped."]
+    assert world.store.get("unfinished") == {}
+    world.store.change_task(1, by=SAM.id, state="working")  # taken up again, and days later the service restarts
+    restarted(world)
+    assert world.store.task(1).state == "working"
+
+
+def test_a_stop_that_is_answered_with_still_stuck_ends_the_failed_ones_before_it(world, stuck):
+    with stuck.context() as patch:
+        patch.setattr(world.service.plans, "run", fail)
+        world.say("stop 1", sender=SAM.id)
+    assert world.service.halted(1)
+    assert "still stuck" in world.say("stop 1", sender=SAM.id)[-1]
+    assert not world.service.halted(1) and world.store.get("unfinished") == {}
+
+
+def test_the_answer_to_a_stop_does_not_come_after_the_resume(world):
+    world.lanes.held = {"say"}                              # it stands behind a post that takes a minute
+    world.say("stop", sender=SAM.id)
+    assert world.say("resume", sender=SAM.id, **to_bot()) == [GOES_ON]
+    world.lanes.held = set()
+    assert polled(world) == [] and world.store.get("unfinished") == {}
+
+
+def test_a_late_stop_does_not_count_for_a_task_that_was_taken_up_again(world):
+    polled(world)
+    add_task(world)
+    lost = world.write("stop 1", sender=SAM.id)
+    world.say("stop 1", sender=SAM.id)
+    world.now += 120
+    world.store.change_task(1, by=SAM.id, state="working")
+    world.say("good morning", sender=KIM)
+    world.chat.said = [lost]
+    [said] = polled(world)
+    assert "taken up again" in said and world.store.task(1).state == "working" and not world.service.halted(1)
+    assert world.say("stop 1", sender=SAM.id) == ["Task 1 is dropped."]
+
+
+def test_a_stuck_plan_does_not_take_a_task_up_again(world, stuck):
+    """It puts the task back on the list by itself, and the same `stop` can come again after a restart."""
+    [first] = [m for m in world.store.recent(TEAM) if m.text == "stop 1"]
+    long_before = replace(first, created=first.created - 120)
+    assert "taken up" not in world.service._may_not_stop(long_before, 1)
+    world.store.change_task(1, by=SAM.id, state="dropped")
+    world.store.change_task(1, by=BOT.id, state="waiting")  # and so does the bot after another try
+    assert "taken up" not in world.service._may_not_stop(long_before, 1)

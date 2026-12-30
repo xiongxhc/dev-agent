@@ -1,0 +1,194 @@
+"""What makes sure that no message is lost: polls beside the listener, and which messages are not finished."""
+
+import logging
+from collections.abc import Callable, Iterable
+from dataclasses import replace
+from datetime import datetime, tzinfo
+from threading import Lock
+
+from devagent.operate.feishu import FeishuError
+from devagent.operate.records import PLAN_STATES, Message
+from devagent.operate.speak import Decision
+from devagent.operate.store import Store
+
+log = logging.getLogger(__name__)
+
+_DAY = 86400
+_PAGE = 500                                # messages that one `since` gives at most
+_OVERLAP = 60                              # seconds read again, a message can appear in the list after a newer one
+_LATE = 60                                 # seconds after which the listener should have brought a message
+
+
+class Inbox:
+    def __init__(self, store: Store, feishu, clock: Callable[[], float], kept: Callable[[str], bool]):
+        """`kept` says whether the text with this key waits until the chat takes it."""
+        self._store, self._feishu, self._clock, self._kept = store, feishu, clock, kept
+        self._started, self._heard, self._lost = clock(), 0.0, 0.0
+        self.dead = ""                     # why the listener's connection cannot be alive
+        self._refused: dict[str, int] = {}     # chat -> polls in a row that failed
+        # ID -> what was decided, and once the work on it has begun, since when and the last ID of its batch.
+        self._open: dict[str, dict] = store.get("unfinished", {})
+        self._lock = Lock()
+
+    def heard(self, m: Message) -> None:
+        """The listener brought this message, so its connection was alive after everything older."""
+        self._heard = max(self._heard, m.created)
+        if m.created > self._lost:
+            self.dead = ""
+
+    def read(self, chat_id: str, take: Callable[[Message], None], decide: Callable[[Message], Decision]) -> None:
+        """Takes what was said in a chat since the last time, at most a week back.
+
+        A chat that was never read is new. What was said there before is background for the model, and nothing in it is
+        acted on. After a gap the same goes for what is older than a day, except the words of somebody for whom a task
+        waits, and `stop` and `resume`, which count at any age. The mark never moves past a message that `take` could
+        not save.
+        """
+        mark, now, left = self._store.get(f"read:{chat_id}"), self._clock(), 0
+        first = self._store.get(f"first:{chat_id}")
+        if first is None:
+            first = self._started
+            self._store.set(f"first:{chat_id}", first)
+        gap = [self._store.get(f"polled:{chat_id}", mark or first), now]
+        after = now - 7 * _DAY if mark is None else max(mark - _OVERLAP, now - 7 * _DAY)
+        more = True
+        while more:
+            found, last = self._since(chat_id, after), None
+            try:
+                for m in found:
+                    if m.created < first:
+                        self._store.add_message(m, "ignore", "from before the first start")
+                    elif (m.created < now - _DAY and not (decision := decide(m)).tasks
+                          and decision.kind not in ("stop", "resume")):
+                        left += self._leave(m, decision, gap)
+                    else:
+                        self._late(m, take)
+                    last = m.created
+            finally:
+                if last is not None:
+                    self._store.set(f"read:{chat_id}", last)
+            more, after = len(found) >= _PAGE, last
+        if mark is None and last is None:
+            self._store.set(f"read:{chat_id}", first)          # nothing was said yet, but it is not new any more
+        self._store.set(f"polled:{chat_id}", now)
+        if left:
+            log.warning("Chat %s: %s messages from more than a day ago were not acted on", chat_id, left)
+
+    def _since(self, chat_id: str, after: float) -> list[Message]:
+        try:
+            found = self._feishu.since(chat_id, after)
+        except FeishuError as error:       # it holds no key and no answer, but the code that says why
+            self._refused[chat_id] = self._refused.get(chat_id, 0) + 1
+            log.warning("Chat %s cannot be read: %s", chat_id, error)
+            raise
+        self._refused.pop(chat_id, None)
+        return found
+
+    def unread(self, names: dict[str, str]) -> str:
+        """Which chat could not be read five times in a row. One that is not in `names` is the private one."""
+        found = [chat_id for chat_id, times in list(self._refused.items()) if times >= 5]
+        chat = f"The group {names[found[0]]}" if found and found[0] in names else "The private chat"
+        return f"{chat} cannot be read" if found else ""
+
+    def waiting(self, zone: tzinfo) -> str:
+        """What is wrong when a message is not finished an hour after it came."""
+        now = self._clock()
+        since = min((entry.get("noted", now) for entry in list(self._open.values())), default=now)
+        at = datetime.fromtimestamp(since, zone).strftime("%d %b %H:%M")
+        return f"A message has been waiting since {at}" if now - since > 3600 else ""
+
+    def _leave(self, m: Message, decision: Decision, gap: list[float]) -> bool:
+        """Keeps an old message as background. If it was for the bot, `tell_gap` has something to say."""
+        if self._store.message(m.id):
+            return False
+        if decision.kind != "ignore":
+            self._store.set(f"gap:{m.chat_id}", gap)
+        return self._store.add_message(m, "ignore", "more than a day old")
+
+    def tell_gap(self, chat_id: str, post: Callable[..., str | None], zone: tzinfo) -> None:
+        """Says once that messages for the bot were left alone. What does not go out is tried after the next poll."""
+        if gap := self._store.get(f"gap:{chat_id}"):
+            since, until = (datetime.fromtimestamp(time, zone).strftime("%d %b %H:%M") for time in gap)
+            line = (f"I was away from {since} to {until}. What was written more than a day ago I have read, but not "
+                    "acted on. Whoever still needs something from me, please write it again.")
+            if post(chat_id, line, key=f"gap:{chat_id}:{gap[1]}"):
+                self._store.set(f"gap:{chat_id}", None)
+
+    def _late(self, m: Message, take: Callable[[Message], None]) -> None:
+        """A message that a poll found. If the listener never brought it, and nothing after it, its connection is
+        dead: Feishu's library gives up without a word when a reconnect is refused."""
+        known = self._store.message(m.id) is not None
+        take(m)
+        if (not self.dead and not known and not m.from_bot
+                and max(self._started + _LATE, self._heard) < m.created < self._clock() - _LATE):
+            self._lost, self.dead = m.created, f"Message {m.id} never came through the connection to Feishu"
+            log.error("%s, from now on the polls bring what is written", self.dead)
+
+    def give_up(self) -> str:
+        """Why a new process is needed for the connection, empty while that has time. A poll brings every message two
+        minutes late, and when a second listener takes messages away, a new process does not help."""
+        now, (last, times) = self._clock(), self._store.get("deaf", [0, 0])
+        if not self.dead or now < self._started + 3600:
+            return ""
+        self._store.set("deaf", [now, times + 1 if now < last + _DAY else 1])
+        return self.dead
+
+    @property
+    def deaf(self) -> str:
+        """What is wrong when a new process did not help either: it had to end too, or has the same trouble."""
+        last, times = self._store.get("deaf", [0, 0])
+        lasts = times + bool(self.dead) > 1 and self._clock() < last + _DAY
+        return "Messages arrive only by polling, is a second listener running?" if lasts else ""
+
+    # messages that are not finished
+
+    def begin(self, m: Message, decision: Decision) -> None:
+        """Notes a message before it is saved. One that is only noted comes again."""
+        self._change({m.id: {"kind": decision.kind, "reason": decision.reason, "tasks": decision.tasks,
+                             "noted": self._clock()}})
+
+    def at_work(self, messages: list[Message]) -> None:
+        begun = {"since": self._clock(), "last": messages[-1].id}
+        self._change({m.id: self._open[m.id] | begun for m in messages if m.id in self._open})
+
+    def end(self, messages: Iterable[Message]) -> None:
+        self._change({m.id: None for m in messages if m.id in self._open})
+
+    def _change(self, changes: dict[str, dict | None]) -> None:
+        with self._lock:
+            if changes:
+                self._open = {id: entry for id, entry in (self._open | changes).items() if entry}
+                self._store.set("unfinished", self._open)
+
+    def unfinished(self) -> list[tuple[Message, Decision]]:
+        """What the last process left behind, with what was decided about it."""
+        found = []
+        for id, entry in list(self._open.items()):
+            m, decision = self._store.message(id), Decision(entry["kind"], entry["reason"], tuple(entry["tasks"]))
+            if m is None or self._went_out(m, entry) or self._a_plan_goes_on(m, decision):
+                self._change({id: None})
+                continue
+            if any(self._answered(m, task) for task in decision.tasks):
+                decision = replace(decision, kind="ask")   # nobody waits for it any more, but it is no small talk
+            found.append((m, decision))
+        return found
+
+    def _went_out(self, m: Message, entry: dict) -> bool:
+        """Whether the work on it had come to its answer or to a plan. One batch is at work at a time, so a plan for
+        this person from after its start is its own."""
+        key = f"{entry.get('last', m.id)}:answer"
+        if self._store.sent(key) or self._kept(key):
+            return True
+        return "since" in entry and any(plan.asked_by == m.sender and plan.created >= entry["since"]
+                                        for state in PLAN_STATES for plan in self._store.plans(state))
+
+    def _answered(self, m: Message, task: int) -> bool:
+        wait = self._store.wait(task)
+        return wait is not None and wait.answered_by == m.id
+
+    def _a_plan_goes_on(self, m: Message, decision: Decision) -> bool:
+        """Whether this was the answer that a plan had asked for. The plan goes on without the message."""
+        return any(item["args"].get("what") == self._store.wait(task).what
+                   for task in decision.tasks if self._answered(m, task)
+                   for state in PLAN_STATES for plan in self._store.plans(state) if plan.task == task
+                   for item in plan.operations)

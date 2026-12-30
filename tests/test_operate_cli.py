@@ -1,16 +1,23 @@
 """The commands for the task list, always on a real SQLite file."""
 
+import fcntl
 import json
+import os
 import stat
 import subprocess
 import sys
+import time
 from contextlib import closing
+from types import SimpleNamespace
 
 import pytest
 
-from devagent.operate.__main__ import main
+from devagent.operate.__main__ import main, registry
+from devagent.operate.config import Extensions, load
+from devagent.operate.feishu import Chat, FeishuError
 from devagent.operate.store import Store
 from devagent.operate.tasklist import render
+from devagent.operate.worker import WorkerError
 
 
 @pytest.fixture
@@ -216,3 +223,210 @@ def test_the_commands_run_as_a_module(config):
     assert python("task", "add", "语音通话") == (0, "1\n", "")
     assert python("tasks") == (0, "Other\n  1  语音通话                      Sam         planned\n", "")
     assert python("task", "change", "7", "--state", "done") == (1, "", "error: no task 7\n")
+
+
+# serve and check
+
+OPERATION = """
+class Restart:
+    name, about, approval, stage, limit = "{name}", "Restarts a service", "always", 2, 60
+    describe = check = before = run = verify = {undo} = lambda self, *args: None
+
+def build(config, store):
+    return {{"operations": [Restart()], "looks": {{}}, "search_team": None}}
+"""
+
+
+class Outside:
+    """In place of the worker, Feishu and GitHub: what each of them says about its own state."""
+
+    def __init__(self):
+        self.worker, self.feishu, self.tenants, self.stopped, self.listened = [], None, {"oc_team": "tenant_1"}, 0, 0
+        self.closed, self.told, self.off = set(), [], ""
+
+    def __call__(self, *args, **kwargs):
+        return self
+
+    def check(self):
+        return self.worker
+
+    def stop(self):
+        self.stopped += 1
+
+    def verify(self):
+        if self.feishu:
+            raise FeishuError(self.feishu)
+
+    def clock(self):
+        return self.off
+
+    def listen(self, on_message):
+        self.listened += 1
+
+    def since(self, chat_id, after):
+        if chat_id in self.closed:
+            raise FeishuError("Feishu refused it with code 230027", 230027)
+        return []
+
+    def names(self, chat_id):
+        return {}
+
+    def send(self, chat_id, text, *, key, mention=(), reply_to=None):
+        self.told.append((chat_id, text))
+        return f"om_{len(self.told)}"
+
+    def chats(self):
+        return [Chat(chat, "Team", tenant) for chat, tenant in self.tenants.items()]
+
+
+@pytest.fixture
+def outside(monkeypatch):
+    outside = Outside()
+    for name in ("Worker", "Feishu", "GitHub"):
+        monkeypatch.setattr(f"devagent.operate.__main__.{name}", outside)
+    return outside
+
+
+@pytest.fixture
+def installed(config, tmp_path, outside):
+    """The configuration of a service that can start. `installed(key=value)` changes the file."""
+    keys = [tmp_path / name for name in ("app.key", "web.key")]
+    for key in keys:
+        key.write_text("secret\n")
+        key.chmod(0o600)
+
+    def change(**changes):
+        found = json.loads(config.read_text())
+        found["app"]["secret_file"], found["repositories"][0]["token_file"] = map(str, keys)
+        config.write_text(json.dumps(found | changes))
+    change()
+    return change
+
+
+def extension(tmp_path, name="restart", undo="undo"):
+    path = tmp_path / "extensions.py"
+    path.write_text(OPERATION.format(name=name, undo=undo))
+    return str(path)
+
+
+def test_check_says_that_all_is_well(run, installed, tmp_path):
+    installed(extensions=extension(tmp_path))
+    assert run("check") == (0, "Nothing speaks against starting.\n", "")
+
+
+@pytest.mark.parametrize("command", ["check", "serve"])
+@pytest.mark.parametrize("change, said", [
+    (lambda outside, tmp_path: outside.worker.append("The model is not logged in."), "The model is not logged in."),
+    (lambda outside, tmp_path: setattr(outside, "feishu", "This app's bot is not the configured one"),
+     "This app's bot is not the configured one"),
+    (lambda outside, tmp_path: outside.tenants.update(oc_team="tenant_2"), "tenant is not the one of the group Team"),
+    (lambda outside, tmp_path: outside.closed.add("oc_team"),
+     "The group Team cannot be read. Feishu refused it with code 230027"),
+    (lambda outside, tmp_path: (tmp_path / "app.key").chmod(0o640),
+     "app.secret_file can be read by others, its mode must be 600"),
+    (lambda outside, tmp_path: (tmp_path / "app.key").write_text(" \n"), "app.secret_file is empty"),
+    (lambda outside, tmp_path: (tmp_path / "web.key").unlink(), "repositories[0].token_file cannot be read"),
+    (lambda outside, tmp_path: extension(tmp_path, name="merge_pull_request"),
+     "extensions: there are two operations with the name merge_pull_request"),
+    (lambda outside, tmp_path: extension(tmp_path, undo="other"), "extensions: restart has no undo"),
+], ids=["login", "bot", "tenant", "not readable", "mode", "empty", "missing", "same name", "no undo"])
+def test_nothing_starts_with_a_problem(run, installed, outside, tmp_path, command, change, said):
+    installed(extensions=extension(tmp_path))
+    change(outside, tmp_path)
+    assert run(command) == (1, f"{said}\n", "") and outside.listened == 0
+
+
+def test_serve_stops_what_was_left_over_and_ends_when_the_listener_does(run, installed, outside, tmp_path, caplog):
+    assert run("serve")[0] == 1
+    assert (outside.stopped, outside.listened) == (1, 1) and "The listener ended" in caplog.text
+    assert run("check")[0] == 0 and outside.stopped == 1       # it may run beside the service
+
+
+def test_a_wrong_clock_is_named_and_does_not_keep_the_service_away(run, installed, outside, caplog):
+    outside.off = "The clock here is 12 seconds ahead of the one of Feishu"
+    assert run("check") == (1, f"{outside.off}\n", "")
+    run("serve")
+    assert outside.listened == 1 and outside.off in caplog.text and outside.told == []
+
+
+def test_a_refused_start_is_told_once_a_day_in_the_private_chat(run, installed, outside, store, monkeypatch):
+    outside.worker = ["The model is not logged in.", "The key is ghp_" + "a1B2" * 9]
+    run("serve")
+    assert outside.told == []                                  # nobody has written to the bot in private yet
+    store.set("private_chat", "oc_sam")
+    run("check")
+    assert outside.told == []                                  # it says so on the screen
+    run("serve")
+    run("serve")
+    first, second = outside.told
+    assert first == ("oc_sam", "I cannot start. The model is not logged in.")
+    assert "ghp_" not in second[1]
+    outside.worker = []
+    outside.closed.add("oc_team")
+    run("serve")
+    assert outside.told[2][1].startswith("I cannot start. The group Team cannot be read.")
+
+
+def test_an_outage_of_the_chat_is_not_told_in_the_chat(run, installed, outside, store):
+    """It would arrive when the outage is over, and seconds later the service runs."""
+    store.set("private_chat", "oc_sam")
+    outside.feishu = away = "Feishu gave no usable answer to GET /bot/v3/info (ConnectionError)"
+    assert run("serve") == (1, f"{away}\n", "") and outside.told == []
+
+
+def test_a_second_process_on_the_same_data_does_not_start(run, installed, outside, tmp_path):
+    run("tasks")
+    with open(tmp_path / "state/data/serve.lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        assert run("serve") == (1, "Another process already serves this data folder.\n", "")
+    assert (outside.stopped, outside.listened) == (0, 0)       # nor does it end the first one's turn
+
+
+def test_serve_does_not_start_when_the_worker_cannot_be_stopped(run, installed, outside, monkeypatch):
+    monkeypatch.setattr(outside, "stop", lambda: raising(WorkerError("The worker could not be stopped.")))
+    assert run("serve") == (1, "The worker could not be stopped.\n", "") and outside.listened == 0
+
+
+def raising(error):
+    raise error
+
+
+def test_an_error_in_the_extensions_file_keeps_its_traceback(run, installed, tmp_path):
+    (tmp_path / "extensions.py").write_text("def build(config, store):\n    return 1 / 0\n")
+    installed(extensions=str(tmp_path / "extensions.py"))
+    with pytest.raises(ZeroDivisionError):
+        run("check")
+
+
+def test_a_pull_request_waits_for_its_checks_as_long_as_the_limit_says(installed, outside, config, tmp_path):
+    installed(limits={"check_minutes": 2}, other_groups={"Other team": "oc_other"})
+    loaded = load(config)
+    with closing(Store(tmp_path / "operate.db")) as store:
+        found = registry(loaded, store, SimpleNamespace(post=None), [(loaded.repositories[0], outside)],
+                         Extensions([], {}, None))
+    assert list(found) == ["wait_for_answer", "message_group", "open_pull_request", "merge_pull_request"]
+    assert found["open_pull_request"].limit == 120 and "Other team" in found["message_group"].about
+
+
+def test_the_service_does_not_wait_long_for_a_lock_of_the_store(run, installed, monkeypatch):
+    waits = []
+
+    def store(path, **options):
+        waits.append(options["wait"])
+        return Store(path, **options)
+
+    monkeypatch.setattr("devagent.operate.__main__.Store", store)
+    run("tasks")
+    run("check")
+    assert waits == [5, 1]
+
+
+def test_the_service_lives_in_the_time_zone_of_its_configuration(run, installed, monkeypatch):
+    """Whatever the machine is set to: its log, and the words of a program that it starts."""
+    monkeypatch.setenv("TZ", "UTC")
+    time.tzset()
+    installed(timezone="Asia/Tokyo")
+    run("serve")
+    assert (os.environ["TZ"], time.localtime(0).tm_hour) == ("Asia/Tokyo", 9)
+    monkeypatch.undo()
+    time.tzset()

@@ -8,6 +8,7 @@ import sys
 import time
 import traceback
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
@@ -372,6 +373,7 @@ class Server(requests.adapters.BaseAdapter):
     def __init__(self, *answers, login=None):
         super().__init__()
         self.answers, self.login, self.logins, self.requests = list(answers), login, 0, []
+        self.headers = {}
 
     def send(self, request, **options):
         assert options["timeout"], "a request without a timeout can hang for ever"
@@ -386,6 +388,7 @@ class Server(requests.adapters.BaseAdapter):
             raise answer
         response = requests.Response()
         response.status_code, response.url, response.request = 200, request.url, request
+        response.headers.update(self.headers)
         if isinstance(answer, str):
             response.status_code, response.headers["Location"], answer = 307, answer, b""
         response._content = answer if isinstance(answer, bytes) else json.dumps(answer).encode()
@@ -536,6 +539,17 @@ def test_verify_accepts_only_the_configured_bot():
     assert target(server.requests[0]) == ("GET", "/bot/v3/info", {})
     with pytest.raises(FeishuError):
         chat.verify()
+
+
+@pytest.mark.parametrize("ahead, said", [(9, ""), (12, "12 seconds ahead of"), (-12, "12 seconds behind")])
+def test_the_clock_is_compared_with_the_one_of_feishu(monkeypatch, ahead, said):
+    chat, server = connect({"code": 0, "bot": {"open_id": "ou_bot"}})
+    server.headers["Date"] = "Tue, 29 Dec 2026 10:00:00 GMT"
+    now = datetime(2026, 12, 29, 10, tzinfo=timezone.utc).timestamp() + ahead
+    monkeypatch.setattr(feishu.time, "time", lambda: now)
+    assert chat.clock() == ""                               # nothing was asked yet
+    chat.verify()
+    assert chat.clock() == (said and f"The clock here is {said} the one of Feishu")
 
 
 # Errors and the token
@@ -862,3 +876,26 @@ def test_listen_passes_messages_on_and_survives_a_callback_that_raises(monkeypat
 def test_the_sdk_is_loaded_only_to_listen():
     code = "import sys, devagent.operate.feishu; sys.exit('lark_oapi' in sys.modules)"
     assert subprocess.run([sys.executable, "-c", code]).returncode == 0
+
+
+def test_chats_are_read_from_all_pages():
+    team, other = ({"chat_id": f"oc_{name}", "name": name, "tenant_key": "tenant_1", "external": False}
+                   for name in ("team", "other"))
+    chat, server = connect(ok(has_more=True, page_token="p2", items=[team]), ok(has_more=False, items=[other]))
+    assert chat.chats() == [("oc_team", "team", "tenant_1"), ("oc_other", "other", "tenant_1")]
+    assert target(server.requests[0]) == ("GET", "/im/v1/chats", {"page_size": "100"})
+    assert target(server.requests[1])[2] == {"page_size": "100", "page_token": "p2"}
+
+
+def test_a_chat_without_a_name_or_a_tenant_is_in_the_list():
+    chat, _ = connect(ok(items=[{"chat_id": "oc_team"}]))
+    assert chat.chats() == [("oc_team", "", "")]
+
+
+@pytest.mark.parametrize("answer", [refused(99991672), {"code": 0, "data": None}, ok(items=[{"name": "words"}]),
+                                    ok(items=["words"])], ids=["refused", "no data", "no chat_id", "no object"])
+def test_chats_that_cannot_be_read_are_an_error(answer):
+    chat, _ = connect(answer)
+    with pytest.raises(FeishuError) as error:
+        chat.chats()
+    assert "words" not in str(error.value) and error.value.__context__ is None

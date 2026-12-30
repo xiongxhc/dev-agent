@@ -6,6 +6,7 @@ import logging
 import re
 import time
 from collections.abc import Callable, Iterable
+from datetime import datetime
 from threading import Lock
 
 from .config import Person
@@ -65,20 +66,25 @@ class Outbox:
         behind = keep and any(other["chat_id"] == chat_id and other["key"] != key for other in self._unsent())
         result = self._send(entry, None if behind else _PAUSES)
         if isinstance(result, str):
-            self._change_unsent(lambda kept: [other for other in kept if other["key"] != key])
+            self.forget(key)
             return result
         if keep and result and result.code not in _FOR_GOOD:
             log.warning("Message %s waits until chat %s takes it", key, chat_id)
-            self._keep(entry)
+            self._keep(entry | {"code": result.code})
         return None
+
+    def forget(self, key: str) -> None:
+        """Takes back a kept text, or one that went out meanwhile."""
+        self._change_unsent(lambda kept: [other for other in kept if other["key"] != key])
 
     def kept(self, key: str) -> bool:
         """Whether this text waits to be sent."""
         return any(entry["key"] == key for entry in self._unsent())
 
     def waiting(self) -> float | None:
-        """Since when the oldest kept text waits, None when there is none."""
-        return min((entry["since"] for entry in self._unsent()), default=None)
+        """Since when the oldest text waits that got no answer from Feishu at all, None when there is
+        none. One that Feishu refuses with a number holds up no other."""
+        return min((entry["since"] for entry in self._unsent() if entry.get("code") is None), default=None)
 
     def fits(self, text: str) -> bool:
         """Whether one post can hold it."""
@@ -95,18 +101,26 @@ class Outbox:
                 key, chat_id = entry["key"], entry["chat_id"]
                 if chat_id in silent:
                     continue
-                result = self._send(entry, ())
+                result = self._send(self._dated(entry), ())
                 code = result.code if isinstance(result, FeishuError) else 0
                 if code in (None, _TOO_MANY):
                     silent.add(chat_id)
                 if isinstance(result, FeishuError):
                     if code not in _FOR_GOOD and self._clock() - entry["since"] <= _KEPT:
+                        self._change_unsent(lambda kept: [
+                            other | {"code": code} if other["key"] == key else other for other in kept])
                         continue
                     log.error("Message %s is given up, chat %s did not take it", key, chat_id)
                     self._give_up(entry)
-                self._change_unsent(lambda kept: [other for other in kept if other["key"] != key])
+                self.forget(key)
         finally:
             self._sending.release()
+
+    def _dated(self, entry: dict) -> dict:
+        """The text with a line that says when it was written: what it says may be over by now."""
+        then, now = (datetime.fromtimestamp(seconds) for seconds in (entry["since"], self._clock()))
+        shown = f"{then:%H:%M}" if then.date() == now.date() else f"{then:%d %b %H:%M}"
+        return entry | {"text": f"From {shown}, the chat did not take it then.\n\n{entry['text']}"}
 
     def _give_up(self, entry: dict) -> None:
         """Somebody waits for this text, so one line says that it does not come: in its chat, and when

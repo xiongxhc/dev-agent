@@ -239,11 +239,12 @@ services found, 2 bad input (including a repo that cannot be read or a run dir t
 written), a bad mapping setup, or, with egress on, Docker missing or an egress proxy that cannot
 be started or shared.
 
-### Chat service (being built)
+### Chat service
 
-You cannot start a build from a chat today. A chat service is being built in `devagent/operate/`.
-It will read a group, keep a task list and do approved work. Builds from chat return behind it
-later. Design:
+`devagent/operate/` works in a group chat. It answers questions about its repositories, keeps one
+task list, writes changes as pull requests and changes a live server only through operations from a
+fixed list. One person, the approver, agrees to a plan in the chat before it runs. You cannot start a
+build from a chat today, that returns behind this service later. Design:
 [`docs/specs/2026-12-29-dev-agent-operate-design.md`](docs/specs/2026-12-29-dev-agent-operate-design.md).
 
 `channels/feishu.py` is a separate, optional group webhook. It only sends: the scope phase posts
@@ -363,6 +364,43 @@ def build(config: dict, store) -> dict:
 What a function or an operation is asked for comes from the model. Look it up in a fixed list, as
 above, before it becomes part of a command, a path or an address. What either returns can appear in
 the chat, so it must never hold a key.
+
+#### Run the service
+
+```bash
+python -m devagent.operate --config FILE check   # prints what speaks against starting
+python -m devagent.operate --config FILE serve   # runs the service, unless `check` finds something
+```
+
+It needs two users on the machine. The service runs as the one that has the keys. The model runs as
+the other one, which has no key and no network. Only `devagent/operate/launcher.py` starts it there,
+and `worker.command` in the configuration file is how the service calls that launcher.
+
+These messages take effect at once, also while the model works:
+
+| Message | From | What happens |
+|---|---|---|
+| `stop` | the approver, also without a mention | nothing new starts, the model ends, every plan at work is taken back |
+| `resume` | the approver, with a mention | it goes on. On a day without model calls left it gets them again, with `resume 7` task 7 gets them |
+| `stop 7` | the approver or whoever asked for task 7 | the task is dropped and its plan taken back. A plan that is stuck is tried again, and its task stays on the list until that works |
+| `approve 7a`, `reject 7a` | the approver | decides about plan 7a, `approve` as a reply to the plan does too |
+| `tasks` | everyone | the task list. A state or a word after it is a filter |
+| `quiet` | everyone | for the rest of the day it reacts here only to mentions and to answers it waits for |
+
+An approval counts only in plain words of the approver's own, written after the plan was shown or as a
+reply to it. Once somebody else had a turn in a conversation with the model, every operation in it
+needs approval, also one that the approver asks for. `stop` takes effect before it is saved, so it
+works even when nothing can be saved. Whoever's request it cuts off in another chat gets one line that
+says so.
+
+To end the process, send it SIGTERM, for example with `systemctl stop`. That is safe at any moment:
+messages that are not finished, plans at work and awaited answers are in the data folder, and the next
+`serve` goes on from there. It ends by itself with exit code 1 when its connection to Feishu is dead,
+so let a service manager start it again. A second `serve` on the same data folder does not start.
+
+Every 30 seconds it writes `status.json` into the data folder, with the time, its state (`running`,
+`paused` or `stopped`), the reason, and the number of open tasks and of plans that wait for approval.
+Private tasks are not counted.
 
 #### Task list on the command line
 
@@ -544,7 +582,7 @@ sandbox/build.sh recipes    # build external toolchain images from DEVAGENT_RECI
 | M18/M19 | checkpoint/resume for days-long runs; mutable contracts / renegotiation | open |
 | M22 | eval as change-gate: ledger telemetry + corpus replay before prompt/model changes | open |
 | M26 | production-bug capture → GitLab issues → confirm-first fix | design ✅ ([spec](docs/specs/2026-07-16-dev-agent-m26-prod-bug-capture-design.md)) · designed inside the removed Feishu listener, moves to the chat service |
-| chat service | read a group, keep a task list, do approved work, then take build requests again | being built ([spec](docs/specs/2026-12-29-dev-agent-operate-design.md)) |
+| chat service | read a group, keep a task list, do approved work, then take build requests again | service ✅ ([spec](docs/specs/2026-12-29-dev-agent-operate-design.md)) · build requests open |
 
 ## Continuing development
 

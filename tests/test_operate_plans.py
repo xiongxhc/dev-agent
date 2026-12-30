@@ -428,7 +428,7 @@ def test_a_plan_that_nobody_has_seen_cannot_be_approved(world):
     world.chat.failures = 4
     world.propose("publish")
     answer, name = decide(world, "approve 1a")
-    assert name is None and "not been shown" in answer
+    assert name is None and "not been shown yet" in answer
     assert state(world, "1a") == "proposed"
 
 
@@ -444,7 +444,7 @@ def test_an_approval_from_before_the_plan_does_not_count_when_it_is_read_later(w
 def test_an_approval_from_before_the_diff_was_there_does_not_count(world):
     send_file, world.chat.send_file = world.chat.send_file, world.chat._refused
     world.propose("open", files={"a.txt": "x\n" * 58})
-    assert "not been shown" in decide(world, "approve 1a")[0]
+    assert "not been shown yet" in decide(world, "approve 1a")[0]
     world.chat.send_file = send_file
     world.now += 600
     world.plans.look_after()

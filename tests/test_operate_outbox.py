@@ -1,16 +1,18 @@
 """Every text that leaves the service: the real store in a file, a chat that keeps what it was given."""
 
 import logging
+import re
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from datetime import datetime
 from threading import Event
 
 import pytest
 
 from devagent.operate.config import Person
 from devagent.operate.feishu import FeishuError
-from devagent.operate.outbox import Outbox
+from devagent.operate.outbox import LONGEST, Outbox, size
 from devagent.operate.records import Message
 from devagent.operate.store import Store
 
@@ -18,11 +20,15 @@ from devagent.operate.store import Store
 BOT, SAM = Person("ou_bot", "Helper"), Person("ou_sam", "Sam")
 
 
+LATE = re.compile(r"\AFrom [\w: ]+, the chat did not take it then\.\n\n")
+
+
 class Chat:
-    """In place of `Feishu`. The next `failures` posts fail."""
+    """In place of `Feishu`. The next `failures` posts fail. `posts` has the texts without the line that says when a
+    kept one was written, `sent` has them as they came."""
 
     def __init__(self):
-        self.posts, self.failures, self.count = [], 0, 0
+        self.posts, self.sent, self.failures, self.count = [], [], 0, 0
         self.people = {"oc_group": {"ou_alex": "Alex", "ou_sam": "Sam"}, "oc_private": {"ou_sam": "Sam"}}
 
     def _refused(self, *args, **kwargs):
@@ -37,7 +43,8 @@ class Chat:
         return f"om_bot{self.count}"
 
     def send(self, chat_id, text, *, key, mention=(), reply_to=None):
-        return self._post(chat_id, text, key, mention, reply_to)
+        self.sent.append(text)
+        return self._post(chat_id, LATE.sub("", text), key, mention, reply_to)
 
     def send_file(self, chat_id, name, data, *, key):
         return self._post(chat_id, (name, data), key)
@@ -313,6 +320,42 @@ def test_since_when_the_oldest_text_waits(outbox, broken):
     broken.clear()
     outbox.again()
     assert outbox.waiting() is None
+
+
+def test_a_text_that_is_refused_with_a_number_is_no_silence_of_the_chat(outbox, broken):
+    broken["oc_group"] = 230001                             # a wrong parameter, all others go out
+    outbox.post("oc_group", "1", key="1", keep=True)
+    assert outbox.kept("1") and outbox.waiting() is None
+    for code, since in [(NO_ANSWER, 1000.0), (230001, None)]:
+        broken["oc_group"] = code
+        outbox.again()
+        assert outbox.waiting() == since
+
+
+@pytest.mark.parametrize("hours, shown", [(1, "%H:%M"), (24, "%d %b %H:%M")])
+def test_a_kept_text_says_when_it_was_written(outbox, broken, chat, hours, shown):
+    """What it says may be over by now, and it can be the longest that one post holds."""
+    noon = datetime(2027, 1, 15, 12).timestamp()
+    longest = "x" * (LONGEST - size(""))
+    assert outbox.fits(longest) and not outbox.fits(longest + "x")
+    outbox._clock, broken["oc_group"] = lambda: noon, NO_ANSWER
+    outbox.post("oc_group", longest, key="1", keep=True)
+    broken.clear()
+    outbox._clock = lambda: noon + hours * 3600
+    outbox.again()
+    text = chat.sent[-1]
+    assert text == f"From {datetime.fromtimestamp(noon):{shown}}, the chat did not take it then.\n\n{longest}"
+    assert size(text) < 30_000                              # what Feishu takes
+
+
+def test_a_kept_text_can_be_taken_back(outbox, broken, chat):
+    broken["oc_group"] = NO_ANSWER
+    for key in ("1", "2"):
+        outbox.post("oc_group", key, key=key, keep=True)
+    outbox.forget("1")
+    broken.clear()
+    outbox.again()
+    assert [text for _, text, *_ in chat.posts] == ["2"] and not outbox.kept("1")
 
 
 HERE = "An answer could not be posted here."

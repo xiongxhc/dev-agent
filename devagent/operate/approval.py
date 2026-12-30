@@ -60,7 +60,8 @@ def refusal(command: Command, message: Message, plan: Plan | None, *, approver: 
         return f"Plan {plan.name} has expired, it was valid for {hours:g} hours."
     if command.kind == "approve" and not quoted:
         if shown is None:
-            return f"Plan {plan.name} has not been shown yet."
+            return (f"Plan {plan.name} has not been shown yet, so it cannot be approved. If it appears in a "
+                    "moment, send that again.")
         if message.created < shown:
             return f"Plan {plan.name} was shown after you wrote that, send it again."
     if plan.digest != plan_digest(plan.name, plan.operations, plan.files, plan.base):

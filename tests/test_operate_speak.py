@@ -2,6 +2,7 @@
 
 import sys
 import threading
+from dataclasses import replace
 
 import pytest
 
@@ -69,7 +70,7 @@ def decision(text, sender=ALEX, facts={}, is_filter=lambda text: text == "tasks"
     # 6. addressed
     ("is the page up?", ALEX, AT_BOT | QUIET, "ask"),
     ("is the page up?", ALEX, REPLY | WAITED_FOR, "ask"),
-    ("is the page up?", ALEX, REPLY | AT_SAM, "ask"),
+    ("is the page up?", ALEX, REPLY | AT_SAM, "ignore"),               # said to Sam
     # 7. it waits for the sender
     ("it is port 8080", ALEX, WAITED_FOR | ANSWERED, "answer"),
     ("it is port 8080", ALEX, WAITED_FOR | AT_SAM | QUIET, "answer"),
@@ -188,6 +189,34 @@ def test_a_new_message_restarts_the_pause():
     assert pause.due(118.9) == []
     assert texts(pause.due(119)) == [(ALEX, "oc_team", ["is the page up?", "the start page"])]
     assert pause.due(200) == []                            # handed over once
+
+
+@pytest.mark.parametrize("text, mentions, facts, kind", [
+    ("@Alex ask @Helper", {ALEX, BOT}, {}, "ask"),                     # named, and one answer too many does no harm
+    ("@Helper @Alex please restart web", {ALEX, BOT}, REPLY, "ask"),
+    ("@Alex is that right?", {ALEX}, REPLY, "ignore"),                 # a quote points at the message
+    ("@Alex is that right?", {ALEX}, REPLY | {"waiting": {SAM: (2,)}}, "answer"),
+    ("thanks", (), REPLY, "ask"),
+    ("tasks", {ALEX}, REPLY, "tasks")])
+def test_a_quote_with_a_mention_of_somebody_else_is_said_to_them(text, mentions, facts, kind):
+    found = decision(text, SAM, facts | {"mentions": frozenset(mentions)})
+    assert found.kind == kind and found.tasks == ((2,) if kind == "answer" else ())
+
+
+@pytest.mark.parametrize("later, joins", [(10, True), (-10, True), (11, False), (-11, False), (8 * 3600, False)])
+def test_after_a_gap_only_what_was_written_together_joins(later, joins):
+    """A whole day is handed over within a second then."""
+    pause = Pause(seconds=10)
+    pause.add(said("which port?"), ASK, 100)
+    assert pause.add(replace(said("good morning"), created=NOW + later), IGNORE, 100) is joins
+    assert len(pause.due(110)[0].messages) == 1 + joins
+
+
+def test_a_long_message_in_many_parts_stays_together():
+    pause = Pause(seconds=10)
+    pause.add(said("0"), ASK, 100)
+    for part in range(8, 33, 8):
+        assert pause.add(replace(said(str(part)), created=NOW + part), IGNORE, 100 + part)
 
 
 def test_a_message_to_someone_else_stays_out():

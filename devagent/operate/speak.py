@@ -64,7 +64,9 @@ def decide(m: Message, view: View, *, is_filter: Callable[[str], bool],
             return Decision("tasks", addressed)
         if not others and says(_QUIET, m.text):
             return Decision("quiet", addressed)
-        return Decision("ask", addressed, tasks)
+        # A quote is the usual way to point at a message. With a mention of somebody else it is said to them.
+        if not others or addressed != "replies to the bot":
+            return Decision("ask", addressed, tasks)
     if tasks:
         return Decision("answer", "a task waits for the sender", tasks)
     if others:
@@ -100,10 +102,12 @@ class Pause:
         """False when an ignored message has no open batch to join, or is for someone else."""
         key = m.sender, m.chat_id
         with self._lock:
-            # An ignored message never mentions the bot, so any mention is someone else.
-            if decision.kind == "ignore" and (key not in self._open or m.mentions):
-                return False
             _, batch = self._open.get(key) or (now, Batch(*key, decision, []))
+            # After a gap a whole day can arrive at once, so what counts is when it was written. An ignored message
+            # never mentions the bot, so any mention is someone else.
+            near = any(abs(m.created - each.created) <= self.seconds for each in batch.messages)
+            if decision.kind == "ignore" and (not near or m.mentions):
+                return False
             strongest = min(batch.decision, decision, key=lambda d: _ORDER.index(d.kind))
             tasks = dict.fromkeys(batch.decision.tasks + decision.tasks)       # each one once
             batch.decision = replace(strongest, tasks=tuple(tasks))
