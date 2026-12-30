@@ -89,6 +89,8 @@ class Turns:
             with self._typing(last):
                 self._open(work, work.session)
                 self._go_on(work)
+            if (meaning, task) == ("answer", None):
+                self.context.settle(last)
             self.went = self.clock()
         except _Stopped:
             log.info("Message %s: stopped", last.id)
@@ -247,8 +249,8 @@ class Turns:
         sender, chat_id = batch.sender, batch.chat_id
         waiting = [f"Task {task}, asked {self.outbox.name(sender, chat_id)}: {self.store.wait(task, sender).what}"
                    for task in self._waiting(batch)]
-        if asked := self.context.asked(batch.messages[-1]):
-            waiting.append(f"Asked {self.outbox.name(sender, chat_id)}: {asked.text}")
+        asked = self.context.asked(batch.messages[-1])
+        waiting += [f"Asked {self.outbox.name(sender, chat_id)}: {each.text}" for each in asked]
         only = tasks[0] if len(tasks) == 1 else None
         try:
             found = self._aside(meant_prompt(
@@ -262,7 +264,8 @@ class Turns:
         log.info("Message %s is %s", batch.messages[-1].id, found["meaning"])
         meant = "other", None
         if found["meaning"] != "not_for_me":
-            task = found["task"] or (only if found["meaning"] == "answer" else None)   # `other` can be a new request
+            # Without a task `other` can be a new request, and an answer one to another program.
+            task = found["task"] or (only if found["meaning"] == "answer" and not asked else None)
             meant = found["meaning"], task if task in tasks else None
         elif kind != "ask":
             return "not_for_me", None

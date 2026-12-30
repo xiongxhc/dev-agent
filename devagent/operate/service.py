@@ -269,7 +269,7 @@ class Service(Commands):
 
     def _decide(self, m: Message) -> Decision:
         view = View(bot=self.config.bot.id, approver=self.config.approver.id, enabled=m.chat_id in self.config.groups,
-                    parent_is_bot=self._quotes_bot(m), asked=self.turns.context.asked(m) is not None,
+                    parent_is_bot=self._quotes_bot(m), asked=bool(self.turns.context.asked(m)),
                     waiting=self.store.waits(m.chat_id, m.created),
                     answered=self.turns.answered(m.chat_id), quiet_until=self.store.get(f"quiet:{m.chat_id}", 0.0))
         return decide(m, view, is_filter=lambda text: parse_filter(text) is not None,

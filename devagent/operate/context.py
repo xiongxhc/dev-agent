@@ -1,5 +1,6 @@
 """What the model gets to know: who wrote what in the chat, the people, the open tasks, what it can do."""
 
+from collections.abc import Iterable
 from dataclasses import replace
 from itertools import takewhile
 from string import ascii_lowercase
@@ -32,22 +33,26 @@ class Context:
         if work.session.codex:
             return self.said(work.chat_id, work.messages, after=self.store.get(f"seen:{work.session.id}", 0.0))
         task = self.store.task(work.session.task) if work.session.task else None
-        first = self.store.message(task.message_id) if task else work.messages and self.asked(work.messages[-1])
-        return self.said(work.chat_id, work.messages, first=first or None)
+        first = [self.store.message(task.message_id)] if task else self.asked(work.messages[-1]) if work.messages else []
+        return self.said(work.chat_id, work.messages, first=first)
 
-    def asked(self, m: Message) -> Message | None:
-        """What another program asked the sender through the bot's account, until the bot has answered them. For people
-        it is one bot."""
-        answered, _ = self.store.get(f"answered:{m.chat_id}", {}).get(m.sender, (0, None))
+    def asked(self, m: Message) -> list[Message]:
+        """What other programs asked the sender through the bot's account and is not settled. For people it is one bot."""
+        settled = self.store.get(f"settled:{m.chat_id}", {}).get(m.sender, 0)
         return self.store.said_to(m.sender, m.chat_id, (self.config.app_id, self.config.bot.id),
-                                  max(m.created - _ASKED, answered), m.created)
+                                  max(m.created - _ASKED, settled), m.created)
 
-    def said(self, chat_id: str, last: list[Message], first: Message | None = None,
+    def settle(self, m: Message) -> None:
+        """This message was the answer to all that `asked` gives for it."""
+        settled = self.store.get(f"settled:{m.chat_id}", {})
+        settled[m.sender] = max(m.created, settled.get(m.sender, 0))       # a late try can be of an older message
+        self.store.set(f"settled:{m.chat_id}", settled)
+
+    def said(self, chat_id: str, last: list[Message], first: Iterable[Message | None] = (),
              **which) -> list[tuple[str, Message]]:
         """What was said in this chat, each with the sender's name. The messages in `last` come at the end."""
         before, end = self.store.recent(chat_id, **which), [each for one in last for each in self._with_quoted(one)]
-        if first and first not in before:
-            before.insert(0, first)
+        before[:0] = [each for each in first if each and each not in before]
         known, names = {message.id for message in end}, self._names | self.feishu.names(chat_id)
         return [(names.get(message.sender, "someone"), message)
                 for message in [*(_cut(message) for message in before if message.id not in known), *end]]

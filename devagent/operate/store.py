@@ -172,13 +172,13 @@ class Store:
         return [_message(row) for row in reversed(rows)]
 
     def said_to(self, person: str, chat_id: str, senders: tuple[str, str], after: float,
-                before: float) -> Message | None:
-        """The newest message to this person from one of these two bot accounts in that time, unless the service sent it
+                before: float) -> list[Message]:
+        """The last three messages to this person from these two bot accounts in that time, without what the service sent
         itself. That is looked up now: a poll can bring its own post before that is noted."""
-        return self._one(_message, "SELECT * FROM messages WHERE chat_id = ? AND from_bot AND sender IN (?, ?) "
-                         "AND created > ? AND created < ? AND instr(mentions, ?) "
-                         "AND id NOT IN (SELECT message_id FROM sent) ORDER BY created DESC LIMIT 1",
-                         chat_id, *senders, after, before, json.dumps(person))
+        return [_message(row) for row in reversed(self._rows(
+            "SELECT * FROM messages WHERE chat_id = ? AND from_bot AND sender IN (?, ?) AND created > ? AND created < ? "
+            "AND instr(mentions, ?) AND id NOT IN (SELECT message_id FROM sent) ORDER BY created DESC LIMIT 3",
+            chat_id, *senders, after, before, json.dumps(person)))]
 
     def unheard(self, m: Message) -> list[Message]:
         """What the people whom this message mentions wrote after it and nothing was done about."""

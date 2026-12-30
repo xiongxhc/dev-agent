@@ -982,12 +982,40 @@ def test_an_answer_to_what_another_program_asked_through_the_bot_is_heard(world)
         world.say(f"chatter {number}", sender=KIM)
     world.now += 16 * 3600
     assert world.say("lunch?", sender=KIM) == [] and world.say("lunch?", meant("not_for_me", None)) == []
-    assert world.say("done, 8790 is open", meant("other", None), reply("Thanks, I go on.")) == ["Thanks, I go on."]
+    assert world.say("done, 8790 is open", meant("answer", None), reply("Thanks, I go on.")) == ["Thanks, I go on."]
     check, turn = world.model.prompts[-2:]
     assert "| Asked Alex: @Alex can you open port 8790?" in check
     assert '{"name": "Helper", "id": "cli_app"' in turn and "can you open port 8790?" in turn
     world.now += 600
-    assert world.say("lunch?") == []                        # he has his answer, so this is not even checked
+    assert world.say("lunch?") == []                        # he has answered, so this is not even checked
+
+
+def test_a_question_back_does_not_end_what_another_program_asked(world):
+    asked_by_another_program(world)
+    assert world.say("on which host?", meant("other", None), reply("On the test host.")) == ["On the test host."]
+    world.now += 3600
+    assert world.say("done, 8790 is open", meant("answer", None), BROKEN) == [LATER]
+    assert pass_by(world, 8, reply("Thanks, I go on.")) == ["Thanks, I go on."]
+    assert "can you open port 8790?" in world.model.prompts[-1]
+    world.now += 600
+    assert world.say("lunch?") == []
+
+
+def test_the_small_check_knows_the_last_three_questions_of_other_programs(world):
+    world.service.catch_up()
+    for name in ("one", "two", "three", "four"):
+        world.chat.said.append(replace(world.write(f"@Alex {name}? {name * 5000}", mentions=frozenset({ALEX}),
+                                                   from_bot=True), sender="cli_app"))
+    assert polled(world) == [] and world.say("done", meant("answer", None), reply()) == ["Done."]
+    check = world.model.prompts[-2]
+    assert re.findall(r"Asked Alex: @Alex (\w+)\?", check) == ["two", "three", "four"]
+
+
+def test_an_answer_to_another_program_leaves_the_question_of_a_task_open(world):
+    ask_alex(world)
+    asked_by_another_program(world)
+    world.say("done, 8790 is open", meant("answer", None), reply("Thanks."))
+    assert [wait.what for wait in world.store.questions(1)] == ["Can you open port 8080?"]
 
 
 def test_an_answer_that_is_here_before_the_question_of_another_program_is_heard_once(world):
