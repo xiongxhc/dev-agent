@@ -10,6 +10,7 @@ import re
 import threading
 import time
 from collections.abc import Callable, Iterable, Iterator
+from dataclasses import replace
 from email.utils import mktime_tz, parsedate_tz
 from operator import itemgetter
 from typing import NamedTuple
@@ -36,6 +37,8 @@ FORMATTING_LOST = "[formatting lost, a command has to be a plain text message]"
 _EMPHASIS = {"bold", "italic", "underline"}
 # A mention inside Markdown.
 _AT = re.compile(r'<at\s+user_id="([^"]*)"\s*>[^<]*</at>', re.I)
+# How a text comes back that its author has changed: "<p>one line</p><p>the next</p>".
+_PARAGRAPHS = re.compile(r"\A<p>|</p>\s*<p>|</p>\s*\Z")
 # How Feishu writes a link in a text message.
 _LINK = re.compile(r"\[([^\[\]]+)\]\(((?:https?://|mailto:)[^\s()]+)\)")
 # Markdown code up to the same fence again, or to the end when it is never closed.
@@ -121,7 +124,7 @@ def _text(kind: str, content: str | None, names: dict[str, str]) -> str:
     try:
         content = json.loads(content)
         if kind == "text":
-            text = _LINK.sub(lambda link: _link(*link.groups()), content["text"])
+            text = _LINK.sub(lambda link: _link(*link.groups()), _PARAGRAPHS.sub("\n", content["text"]))
             # In one pass, so that a name which looks like a mention stays a name.
             return re.sub(r"@_(?:user_\d+|all)", lambda key: names.get(key[0], key[0]), text).strip()
         if kind == "post":
@@ -263,6 +266,19 @@ class Feishu:
             log.warning("Message %s cannot be read: %s", message_id, error)
             return None
         return self._read(found[0]) if found else None
+
+    def current(self, m: Message) -> Message | None:
+        """A message as it stands in the chat now, None when its author has recalled it. Feishu tells no bot about
+        either. The message as it was when that cannot be found out."""
+        try:
+            found = self._call("GET", f"/im/v1/messages/{_id(m.id)}", lambda answer: [
+                item for item in answer["data"]["items"] if item.get("message_id") == m.id])
+        except FeishuError as error:
+            return None if error.code in _GONE else m
+        if not found or found[0].get("deleted"):
+            return None
+        read = self._read(found[0])
+        return replace(m, text=read.text, edited=True) if read and read.edited else m
 
     def since(self, chat_id: str, after: float) -> list[Message]:
         """What was said in a chat after this time, oldest first, at most 500 messages.

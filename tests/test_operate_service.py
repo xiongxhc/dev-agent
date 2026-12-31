@@ -7,7 +7,7 @@ import sqlite3
 import time
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
@@ -34,10 +34,11 @@ WEB = "services/web/web.service"
 
 
 class Chat:
-    """In place of `Feishu`: keeps what was posted, and `said` is what a poll finds."""
+    """In place of `Feishu`: keeps what was posted, `said` is what a poll finds, and `there` how each message that
+    people wrote stands in the chat now."""
 
     def __init__(self):
-        self.posts, self.said, self.down = [], [], False
+        self.posts, self.said, self.there, self.down = [], [], {}, False
 
     def names(self, chat_id):
         return {ALEX: "Alex", KIM: "Kim", SAM.id: "Sam"}
@@ -56,7 +57,10 @@ class Chat:
         return self.send(chat_id, f"[file: {name}]", key=key)
 
     def message(self, message_id):
-        return next((each for each in self.said if each.id == message_id), None)
+        return next((each for each in self.said if each.id == message_id), self.there.get(message_id))
+
+    def current(self, message):
+        return self.there.get(message.id, message)
 
     def react(self, message_id, emoji="Typing"):
         return "reaction"
@@ -160,8 +164,10 @@ class World:
     def write(self, text, sender=ALEX, chat=TEAM, **fields):
         """A message that is there but not delivered."""
         self.now, self.count = self.now + 1, self.count + 1
-        return Message(f"om_{self.count}", chat, sender, text, **{"created": self.now, "private": chat == PRIVATE,
-                                                                  **fields})
+        message = Message(f"om_{self.count}", chat, sender, text, **{"created": self.now, "private": chat == PRIVATE,
+                                                                     **fields})
+        self.chat.there[message.id] = message
+        return message
 
     def say(self, text, *answers, wait=True, **fields):
         """Someone writes and the listener delivers it. The texts that the bot posted after that."""
@@ -410,7 +416,7 @@ def test_a_yes_to_something_else_never_gets_the_words_for_an_open_plan(world, te
     assert "Plan 1a has expired" in world.say(text, sender=SAM.id, parent=expired)[0]
     asked_by_another_program(world, "@Sam may I merge the change of the docs?", SAM.id)
     quoted = {"sender": SAM.id, "parent": world.chat.said[0].id}
-    assert world.say(text, reply("I pass it on."), **quoted) == ["I pass it on."]
+    assert world.say(text, meant("answer", None), reply("I pass it on."), **quoted) == ["I pass it on."]
     assert "may I merge the change" in world.model.prompts[-1]
     own = world.chat.posts[-1].id
     for where in ({"parent": own}, to_bot(), to_bot(chat=OTHER_TEAM), {"chat": PRIVATE}):
@@ -517,6 +523,23 @@ class Port:
     def undo(self, plan, args, before):
         self.log.append(f"close {args['port']}")
         self.open.discard(args["port"])
+
+
+class Restart(Port):
+    """Free for an order of the approver."""
+    name, about, approval, words = "restart", "Restarts a service. service: its name", "unless_approver", ("restart",)
+
+    def describe(self, plan, args):
+        return f"Restart {args['service']}"
+
+    def run(self, plan, args):
+        self.log.append(f"restart {args['service']}")
+
+    def verify(self, plan, args, before):
+        return "it runs again"
+
+    def undo(self, plan, args, before):
+        raise Failed("a restart cannot be taken back")
 
 
 def propose(port="8080"):
@@ -1007,7 +1030,7 @@ def test_after_a_weekend_an_awaited_answer_counts_and_the_chat_hears_about_the_r
     world.service.catch_up()
     add_task(world)
     wait_for(world, 1, KIM, "Which port?")
-    world.chat.said = [world.write("8080", sender=KIM), world.write("and the call server?", **to_bot()),
+    world.chat.said = [world.write("8080", sender=KIM), world.write("and the web proxy?", **to_bot()),
                        world.write("open it now", sender=SAM.id)]
     world.now += 3 * 86400
     answer, line = sorted(restarted(world, meant(), reply("Port 8080 it is.")), key=len)
@@ -1121,7 +1144,7 @@ def test_an_answer_to_what_another_program_asked_through_the_bot_is_heard(world)
     assert world.say("lunch?", sender=KIM) == [] and world.say("lunch?", meant("not_for_me", None)) == []
     assert world.say("done, 8790 is open", meant("answer", None), reply("Thanks, I go on.")) == ["Thanks, I go on."]
     check, turn = world.model.prompts[-2:]
-    assert "| No task, asked Alex: @Alex can you open port 8790?" in check
+    assert re.search(r"\| No task, asked Alex at 20\S+: @Alex can you open port 8790\?", check)
     assert '{"name": "Helper", "id": "cli_app"' in turn and "can you open port 8790?" in turn
     world.now += 600
     assert world.say("lunch?") == []                        # he has answered, so this is not even checked
@@ -1145,7 +1168,7 @@ def test_the_small_check_knows_the_last_three_questions_of_other_programs(world)
                                                    from_bot=True), sender="cli_app"))
     assert polled(world) == [] and world.say("done", meant("answer", None), reply()) == ["Done."]
     check = world.model.prompts[-2]
-    assert re.findall(r"No task, asked Alex: @Alex (\w+)\?", check) == ["two", "three", "four"]
+    assert re.findall(r"No task, asked Alex at \S+: @Alex (\w+)\?", check) == ["two", "three", "four"]
     assert all(len(line) < 4100 for line in check.splitlines() if "asked Alex" in line)     # as all background
     assert world.model.prompts[-1].count("@Alex three?") == 1
 
@@ -1160,11 +1183,84 @@ def test_an_answer_ends_what_another_program_asked_only_when_it_is_the_only_ques
         world.now += 360
 
 
-def test_an_answer_to_another_program_leaves_the_question_of_a_task_open(world):
+def test_a_reply_to_one_of_several_questions_of_other_programs_ends_that_one(world):
+    world.service.catch_up()
+    for number in (1, 2, 3, 4):
+        world.chat.said.append(replace(world.write(f"@Alex is finding {number} real?", mentions=frozenset({ALEX}),
+                                                   from_bot=True), sender="cli_app"))
+    assert polled(world) == []
+    for number in (2, 3, 4):
+        parent = world.chat.said[number - 1].id
+        assert world.say("yes", meant("answer", None), reply("Noted."), parent=parent) == ["Noted."]
+        world.now += 360
+    assert world.say("the first one too", meant("answer", None), reply("Noted.")) == ["Noted."]
+    assert re.findall(r"No task, asked Alex at \S+: @Alex is finding (\d)", world.model.prompts[-2]) == ["1"]
+    world.now += 360
+    assert world.say("lunch?") == []                        # nothing is open any more
+
+
+@pytest.mark.parametrize("number, says", [
+    (None, 'I took this as the answer to "@Alex can you open port 8790?". Still open for you is task 1: Can you open port '
+           '8080?'),
+    (1, 'I took this as the answer for task 1. Still open for you is "@Alex can you open port 8790?"'),
+    (8790, 'I took this as the answer to "@Alex can you open port 8790?". Still open for you is task 1: Can you open port '
+           '8080?')], ids=["the program", "the task", "a number that nobody gave"])
+def test_whoever_was_asked_by_a_task_and_by_another_program_hears_what_is_still_open(world, number, says):
+    by_a_plan(world)
+    asked_by_another_program(world)
+    said = world.say("both are open", meant("answer", number), *[reply("Thanks.")] * 2)
+    assert says in said and (world.store.plan("1a").state == "done") is (number == 1)
+    assert [wait.what for wait in world.store.questions(1)] == ["Can you open port 8080?"] * (number != 1)
+
+
+def test_an_answer_that_replies_to_another_post_of_the_bot_ends_the_question_all_the_same(world):
+    asked_by_another_program(world)
+    world.say("which port has web?", reply("Port 80."), sender=KIM, **{"mentions": frozenset({BOT.id})})
+    parent = world.chat.posts[-1].id
+    assert world.say("8790 is open now", meant("answer", None), reply("Thanks."), parent=parent) == ["Thanks."]
+    world.now += 600
+    assert world.say("lunch?") == []                        # not even checked
+
+
+def test_what_is_still_open_is_said_at_the_next_try_too(world):
     ask_alex(world)
     asked_by_another_program(world)
-    world.say("done, 8790 is open", meant("answer", None), reply("Thanks."))
-    assert [wait.what for wait in world.store.questions(1)] == ["Can you open port 8080?"]
+    world.chat.said.append(replace(world.write("@Alex is 8791 open?", mentions=frozenset({ALEX}), from_bot=True),
+                                   sender="cli_app"))
+    assert polled(world) == [] and world.say("all are open", meant("answer", None), BROKEN) == [LATER]
+    thanks, open = pass_by(world, 8, reply("Thanks."))
+    assert thanks == "Thanks." and open.startswith("I cannot tell for which task this is the answer. Still open for you is task 1")
+    assert open.count("open port 8790") == open.count("is 8791 open") == 1
+
+
+def test_a_text_that_nobody_can_judge_is_tried_less_often_and_never_forgotten(world):
+    """It would cost a call every five minutes for a day. But it can be the answer."""
+    ask_alex(world)
+    checks = []
+
+    def turn(id, prompt, session=None, schema=ACTION_SCHEMA):
+        checks.append("odd words" in about(prompt))
+        return raising(BROKEN) if checks[-1] else Turn(meant("not_for_me", None), "small", 10)
+
+    world.model.turn = turn
+    world.say("odd words")
+    for number in range(30):
+        world.say(f"line {number}")
+        pass_by(world, 5)
+    assert checks.count(True) == 5                          # at once and after 5, 15, 60 and 60 minutes
+    world.model.turn = lambda id, prompt, session=None, schema=ACTION_SCHEMA: Turn(
+        action_of(reply("Thanks.")) if schema is ACTION_SCHEMA else meant("answer", 1), "small", 10)
+    pass_by(world, 60)
+    assert world.chat.posts[-1].text == "Thanks." and world.store.get("unfinished") == {}
+
+
+def test_the_approver_hears_of_the_limit_although_an_answer_could_not_be_read_before(world):
+    ask_alex(world)
+    assert "I cannot read at the moment" in world.say("done, 8080 is open", BROKEN)[0]
+    for _ in range(59):                                     # the question to Alex was the first one
+        world.service.turns.calls.spend(None)
+    world.say("which port has web?", meant("other", None), **to_bot())
+    assert world.chat.posts[-1].mention == [SAM.id] and "The limit of 60" in world.chat.posts[-1].text
 
 
 @pytest.mark.parametrize("sender, quoted", [(ALEX, False), (ALEX, True), (KIM, True)])
@@ -1177,9 +1273,20 @@ def test_an_answer_that_is_here_before_the_question_of_another_program_is_heard_
     assert world.say("lunch?", sender=KIM) == []
     assert world.say("done, 8790 is open", sender=sender, parent=parent) == []
     world.chat.said = questions                             # only now a poll brings them
-    checks = [] if quoted else [meant("answer", None)]
+    checks = [meant("answer", None)] if sender == ALEX else []         # Kim was not asked
     assert polled(world, *checks, reply("Thanks, I go on.")) == ["Thanks, I go on."]
     assert world.model.prompts[-1].count('done, 8790 is open"') == 1 and polled(world) == []
+
+
+def test_an_answer_that_was_taken_for_small_talk_is_heard_when_its_question_arrives(world):
+    """Alex was just answered, so the words were judged, but nobody knew yet what they answer."""
+    polled(world)
+    world.say("which port?", reply("Port 80."), **to_bot())
+    question = replace(world.write("@Alex can you open port 8790?", mentions=frozenset({ALEX}), from_bot=True),
+                       sender="cli_app")
+    assert world.say("done, it is open", meant("not_for_me", None)) == []
+    world.chat.said = [question]                            # only now a poll brings it
+    assert polled(world, meant("answer", None), reply("Thanks, I go on.")) == ["Thanks, I go on."]
 
 
 def test_an_answer_that_was_heard_already_is_not_worked_on_again_when_its_question_arrives(world):
@@ -1191,13 +1298,13 @@ def test_an_answer_that_was_heard_already_is_not_worked_on_again_when_its_questi
     assert polled(world) == [] and len(world.model.prompts) == 1
 
 
-@pytest.mark.parametrize("text", ["同意", "approve", "不同意", "继续"])
+@pytest.mark.parametrize("text", ["同意", "approve", "不同意", "继续", "停"])
 def test_a_bare_yes_or_no_that_is_here_before_the_question_is_an_answer_too(world, text):
     polled(world)
     world.chat.said = [replace(world.write("@Alex may I restart the test host?", mentions=frozenset({ALEX}),
                                            from_bot=True), sender="cli_app")]
     assert world.say(text, parent=world.chat.said[0].id) == []
-    assert polled(world, reply("I pass it on.")) == ["I pass it on."]
+    assert polled(world, meant("answer", None), reply("I pass it on.")) == ["I pass it on."]
 
 
 def test_what_another_program_said_can_be_quoted_and_is_over_after_three_days(world):
@@ -1220,15 +1327,18 @@ def test_what_another_app_said_is_neither_a_question_nor_quotable(world):
 
 
 @pytest.mark.parametrize("quoted", [True, False], ids=["a quote", "a mention"])
-@pytest.mark.parametrize("text", ["同意", "approve", "不同意", "继续", "同意 2"])
-@pytest.mark.parametrize("person", [ALEX, SAM.id])
+@pytest.mark.parametrize("person, text", [
+    (person, text) for person in (ALEX, SAM.id) for text in ("同意", "approve", "不同意", "继续", "同意 2")] + [
+    (ALEX, "停"), (ALEX, "stop"), (ALEX, "任务 都完成了")])
 def test_a_bare_yes_or_no_to_what_another_program_asked_is_an_answer(world, person, text, quoted):
     open_plans(world, "8080")
     asked_by_another_program(world, "@you may I restart the test host at 5 pm?", person)
     fields = {"parent": world.chat.said[0].id} if quoted else to_bot()
-    assert world.say(text, reply("I pass it on."), sender=person, **fields) == ["I pass it on."]
+    assert world.say(text, meant("answer", None), reply("I pass it on."), sender=person, **fields) == ["I pass it on."]
     assert "may I restart the test host at 5 pm?" in world.model.prompts[-1]
     assert world.store.plan("1a").state == "proposed" and not world.service.halted(None)
+    world.now += 3600
+    assert world.say("lunch?", sender=person) == []         # it is answered, so this is not even checked
 
 
 def test_a_real_command_stays_one_while_another_program_waits_for_an_answer(world):
@@ -1239,7 +1349,565 @@ def test_a_real_command_stays_one_while_another_program_waits_for_an_answer(worl
     assert [world.store.plan(name).state for name in ("1a", "2a")] == ["rejected", "done"]
     world.say("stop", sender=SAM.id)
     assert world.say("继续", **to_bot(sender=SAM.id)) == [GOES_ON]
-    assert world.say("继续", reply("I pass it on."), **to_bot(sender=SAM.id)) == ["I pass it on."]     # nothing to resume
+    assert world.say("继续", meant("answer", None), reply("I pass it on."), **to_bot(sender=SAM.id)) == [
+        "I pass it on."]                                    # nothing to resume
+
+
+# an awaited answer is heard, whoever asked, however it is written and whenever it is read
+
+def by_a_task(world):
+    ask_alex(world)
+    return world.chat.posts[-1].id
+
+
+def by_a_plan(world):
+    waits = {"name": "wait_for_answer", "args": [{"name": "person", "value": ALEX},
+                                                 {"name": "what", "value": "Can you open port 8080?"}]}
+    world.registry |= {"open_port": Port(), "wait_for_answer": WaitForAnswer(world.store, 7, clock=lambda: world.now)}
+    world.say("publish port 8080", propose() | {"operations": [waits, *propose()["operations"]]}, **to_bot(sender=KIM))
+    world.say("approve 1a", sender=SAM.id)
+    return world.chat.posts[-1].id
+
+
+def by_a_program(world):
+    asked_by_another_program(world, "@Alex Can you open port 8080?")
+    return world.chat.said[0].id
+
+
+def understands(world):
+    """A model that knows an answer about port 8080 when it has to judge one, and takes what follows into account."""
+    def turn(id, prompt, session=None, schema=ACTION_SCHEMA):
+        world.model.prompts.append(prompt)
+        if schema is not MEANT_SCHEMA:
+            return Turn(action_of(reply("I go on.")), session or f"codex{len(world.model.prompts)}", 100)
+        words, _, later = prompt.partition("This was written after that")
+        waits, _, people = words.partition("`meaning` is one of these")
+        answers = "Can you open port 8080?" in waits and "8080 is open" in people.rstrip().splitlines()[-1]
+        task = re.search(r"Task (\d+)", waits)
+        found = "not_for_me" if not answers else "other" if "closed it again" in later else "answer"
+        return Turn(meant(found, int(task[1]) if answers and task else None), "small", 10)
+
+    world.model.turn = turn
+
+
+def away(world, seconds):
+    """No process runs for a while, then the first polls find what was said."""
+    world.now += seconds
+    world.restart(polled=False)
+    world.registry["wait_for_answer"] = WaitForAnswer(world.store, 7, clock=lambda: world.now)
+    world.service.start()
+    polled(world)
+
+
+WAYS = {
+    "plainly": lambda question, kims: {}, "to a colleague": lambda question, kims: {"mentions": frozenset({KIM})},
+    "as a reply": lambda question, kims: {"parent": question},
+    "as a reply for a colleague": lambda question, kims: {"parent": question, "mentions": frozenset({KIM})},
+    "as a reply to a colleague": lambda question, kims: {"parent": kims},
+    "to the bot": lambda question, kims: to_bot(),
+    "to the bot and a colleague": lambda question, kims: {"mentions": frozenset({BOT.id, KIM})}}
+HOUR = 3600
+
+
+@pytest.mark.parametrize("read", ["at once", "16 hours later", "in quiet time", "by a poll", "after a day",
+                                  "after six days", "after a day, with other talk", "after a check that failed"])
+@pytest.mark.parametrize("written", WAYS)
+@pytest.mark.parametrize("asked", [by_a_task, by_a_plan, by_a_program])
+def test_an_awaited_answer_is_heard(world, monkeypatch, asked, written, read):
+    world.service.catch_up()
+    question = asked(world)
+    world.say("8080 is still closed for me", sender=KIM)
+    how, before = WAYS[written](question, f"om_{world.count}"), len(world.chat.posts)
+    understands(world)
+    if read == "16 hours later":
+        world.now += 16 * HOUR
+    if read == "in quiet time":                             # and right after an answer to Alex
+        world.store.set(f"quiet:{TEAM}", world.now + 8 * HOUR)
+        world.store.set(f"answered:{TEAM}", {ALEX: [world.now, 1]})
+    if read in ("at once", "16 hours later", "in quiet time"):
+        world.say("done, 8080 is open", **how)
+    elif read == "after a check that failed":
+        with monkeypatch.context() as patch:
+            patch.setattr(world.model, "turn", lambda *args: raising(BROKEN))
+            world.say("done, 8080 is open", **how)
+        before = len(world.chat.posts)                      # who wrote to the bot was told that it is tried again
+        pass_by(world, 6)
+    else:
+        world.chat.said.append(world.write("done, 8080 is open", **how))
+        if read.endswith("other talk"):
+            world.now += 2 * HOUR
+            world.chat.said.append(world.write("anyone for lunch?"))
+        away(world, {"by a poll": 0, "after six days": 6 * 24 * HOUR}.get(read, 25 * HOUR))
+    assert [post.text for post in world.chat.posts[before:]] == ["I go on."]
+    if asked is not by_a_program:
+        assert world.store.questions(1) == [] and [
+            world.store.message(id).text for id in world.store.get(f"answer:1:{ALEX}")] == ["done, 8080 is open"]
+    assert world.store.get("unfinished") == {} and (asked is not by_a_plan or world.store.plan("1a").state == "done")
+    checks = len(world.model.prompts)
+    world.now += HOUR
+    assert world.say("anyone for a walk?") == [] and len(world.model.prompts) == checks       # nothing is open any more
+
+
+@pytest.mark.parametrize("asked", [by_a_task, by_a_plan, by_a_program])
+def test_who_was_asked_hears_that_an_answer_was_lost(world, asked):
+    """A stop, or a day without the model: nothing comes back by itself then. It is said once, most of it is small talk."""
+    world.service.catch_up()
+    asked(world)
+    before = len(world.chat.posts)
+    world.say("stop", sender=SAM.id)
+    for text in ("done, 8080 is open", "lunch?"):
+        world.say(text)
+        world.now += 60
+    # A plan was taken back by the stop, so nobody waits for its answer any more.
+    stopped = [post.text for post in world.chat.posts[before:] if post.text.startswith("I am stopped.")]
+    assert len(stopped) == (asked is not by_a_plan)
+    if asked is not by_a_plan:
+        world.say("resume", **to_bot(sender=SAM.id))
+        for text in ("done, 8080 is open", "lunch?"):
+            world.say(text, wait=False)
+            world.now += 60
+        world.model.turn = lambda *args: raising(BROKEN)
+        away(world, 25 * HOUR)
+        assert [post.text for post in world.chat.posts].count(NOT_READ) == 1 and world.store.get("unfinished") == {}
+
+
+@pytest.mark.parametrize("others", [0, 60])
+@pytest.mark.parametrize("asked", [by_a_task, by_a_plan, by_a_program])
+def test_an_answer_that_was_taken_back_before_anybody_read_it_starts_nothing(world, asked, others):
+    world.service.catch_up()
+    asked(world)
+    understands(world)
+    world.chat.said.append(world.write("done, 8080 is open"))
+    world.now += 60
+    world.chat.said.append(world.write("sorry, I closed it again, there is a problem"))
+    world.chat.said += [world.write(f"chatter {number}", sender=KIM) for number in range(others)]
+    away(world, 25 * HOUR)
+    assert all("closed it again" in prompt.partition("This was written after that")[2]
+               for prompt in world.model.prompts if prompt.rstrip().endswith("done, 8080 is open"))
+    if asked is not by_a_program:
+        assert [wait.what for wait in world.store.questions(1)] == ["Can you open port 8080?"]
+    assert world.registry.get("open_port", Port()).log == []
+
+
+@pytest.mark.parametrize("now", [None, "8080 is not open yet"], ids=["recalled", "changed"])
+@pytest.mark.parametrize("asked", [by_a_task, by_a_plan, by_a_program])
+def test_a_message_counts_as_it_stands_when_the_bot_reads_it(world, asked, now):
+    """Feishu tells no bot that somebody has recalled or changed one."""
+    asked(world)
+    message = world.write("done, 8080 is open")
+    world.service.handle(message)
+    world.chat.there[message.id] = now and replace(message, text=now, edited=True)
+    said = []
+    world.model.turn = lambda id, prompt, *more: said.append(about(prompt)) or raising(BROKEN)
+    world.now += 10
+    world.service.tick()
+    world.lanes.run()
+    assert said == ([now] if now else []) and world.registry.get("open_port", Port()).log == []
+    assert (world.store.get("unfinished") == {}) is (now is None)
+    kept = [each.text for each in world.store.recent(TEAM)]             # what every later prompt is made of
+    assert "done, 8080 is open" not in kept and (now is None or now in kept)
+
+
+def reads(world, *messages, **now):
+    """These arrive, then their author changes or recalls some of them, and only then the bot reads them."""
+    for message in messages:
+        world.service.handle(message)
+    world.chat.there |= {id: text and replace(world.chat.there[id], text=text, edited=True) for id, text in now.items()}
+    before = len(world.chat.posts)
+    world.now += 10
+    world.service.tick()
+    world.lanes.run()
+    return [post.text for post in world.chat.posts[before:]]
+
+
+@pytest.mark.parametrize("first, then, done", [
+    ("not yet", "done, 8080 is open", True), ("done, 8080 is open", "sorry, 8080 is closed", False)])
+@pytest.mark.parametrize("dies", [False, True], ids=["a call that fails", "a restart"])
+def test_what_was_judged_already_is_judged_again_when_it_was_changed(world, dies, first, then, done):
+    by_a_plan(world)
+    message = world.write(first)
+    world.service.handle(message)
+    with pytest.MonkeyPatch.context() as patch:              # judged, and it ends before anything is made of that
+        patch.setattr(world.service.turns, "_continues", lambda *args: raising(Killed() if dies else BROKEN))
+        patch.setattr(world.service.turns, "_session", lambda *args: raising(Killed() if dies else BROKEN))
+        world.model.answers = [meant("answer" if "is open" in first else "other", 1)]
+        world.now += 10
+        with pytest.raises(Killed) if dies else nullcontext():
+            world.service.tick()
+            world.lanes.run()
+    assert world.store.get("unfinished")[message.id]["meant"]
+    world.chat.there[message.id] = replace(message, text=then, edited=True)
+    if dies:                                                 # once more, right after the new words were taken over
+        world.restart(polled=False)
+        world.model.answers = [lambda: raising(Killed())]
+        world.service.start()
+        with pytest.raises(Killed):
+            polled(world, *world.model.answers)
+        assert world.store.message(message.id).text == then
+    if dies:
+        world.restart(polled=False)
+        world.registry["wait_for_answer"] = WaitForAnswer(world.store, 7, clock=lambda: world.now)
+        world.service.start()
+    understands(world)
+    polled(world) if dies else pass_by(world, 8)
+    assert (world.store.plan("1a").state == "done") is done and world.store.get("unfinished") == {}
+    assert [wait.what for wait in world.store.questions(1)] == ["Can you open port 8080?"] * (not done)
+
+
+def test_words_that_were_recalled_are_not_judged_with_the_next_ones(world):
+    by_a_plan(world)
+    said = []
+    world.model.turn = lambda id, prompt, *more: said.append(prompt) or raising(BROKEN)
+    recalled = world.write("done, 8080 is open")
+    reads(world, recalled, world.write("have fun"), **{recalled.id: None})
+    assert "have fun" in said[0] and "8080 is open" not in said[0]
+
+
+@pytest.mark.parametrize("later, now, opens", [
+    ("sorry, I closed it again", None, True), ("hm", "sorry, I closed it again", False)], ids=["recalled", "changed"])
+def test_a_taking_back_counts_as_it_stands_too(world, later, now, opens):
+    by_a_plan(world)
+    understands(world)
+    answer = world.write("done, 8080 is open")
+    world.now += 60                                         # further apart than the pause, so they are read one by one
+    more = world.write(later)
+    reads(world, answer, more, **{more.id: now})
+    assert (world.registry["open_port"].log == ["open 8080"]) is opens
+    assert (world.store.questions(1) == []) is opens
+
+
+def test_what_is_left_of_a_recalled_request_is_only_what_it_was_by_itself(world):
+    request, more = world.write("which port has web?", **to_bot()), world.write("sorry, wrong group")
+    world.model.answers = [meant("not_for_me", None)]
+    assert reads(world, request, more, **{request.id: None}) == [] and world.model.answers == []
+    request, more = world.write("which port has web?", **to_bot()), world.write("sorry, wrong group")
+    world.model.answers = [BROKEN]                          # and at every later try
+    assert reads(world, request, more, **{request.id: None}) == [] and [*world.store.get("unfinished")] == [more.id]
+    assert pass_by(world, 10, meant("not_for_me", None)) == [] and world.model.answers == []
+    world.store.set(f"quiet:{TEAM}", world.now + 60)
+    request, more = world.write("which port has web?", **to_bot()), world.write("sorry, wrong group")
+    world.store.set(f"wrote:{TEAM}", {})
+    world.service.handle(request)
+    world.store.set(f"wrote:{TEAM}", {})                    # nobody listens to what follows
+    assert reads(world, more, **{request.id: None}) == [] and world.store.get("unfinished") == {}
+    world.store.set(f"quiet:{TEAM}", 0)
+    request, more = world.write("which port has web?", **to_bot()), world.write("and hurry up")
+    assert reads(world, request, more, **{request.id: None, more.id: None}) == [] and world.store.get("unfinished") == {}
+    request, more = world.write("which port has web?", **to_bot()), world.write("and hurry up")
+    world.model.answers = [reply("Port 80.")]
+    assert reads(world, request, more, **{more.id: None}) == ["Port 80."] and "hurry up" not in world.model.prompts[-1]
+    assert world.store.get("unfinished") == {}
+
+
+def test_a_request_that_was_changed_into_a_stop_stops_everything(world):
+    request = world.write("restart web", **to_bot(sender=SAM.id))
+    assert reads(world, request, **{request.id: "please stop"}) == [STOPPED]
+    assert world.model.prompts == [] and world.store.get("unfinished") == {}
+    assert world.say("resume", **to_bot(sender=SAM.id)) != [] and world.service.halted(None) is False
+    world.service.handle(world.chat.there[request.id])      # a poll can find it once more
+    world.lanes.run()
+    assert world.service.halted(None) is False and world.store.message(request.id).text == "stop"
+
+
+def test_a_text_that_only_reads_in_another_way_was_not_changed(world):
+    """An event and a list can give the same message in two ways."""
+    request = world.write("which **port** has web?", **to_bot())
+    world.chat.said = [replace(request, text="which port has web?")]
+    world.model.answers = [reply("Port 80.")]
+    assert reads(world, request) == ["Port 80."] and world.store.message(request.id) == request
+
+
+def test_an_answer_that_came_before_its_question_and_was_changed_is_heard(world):
+    world.service.catch_up()
+    question = replace(world.write("@Alex can you open port 8790?", mentions=frozenset({ALEX}), from_bot=True), sender="cli_app")
+    world.now += 60
+    answer = world.write("one moment")
+    assert reads(world, answer) == [] and world.store.kind(answer.id) == "ignore"
+    world.chat.there[answer.id] = replace(answer, text="done, 8790 is open", edited=True)
+    world.chat.said = [question]                            # only now a poll brings it
+    assert polled(world, meant("answer", None), reply("Thanks.")) == ["Thanks."]
+    assert about(world.model.prompts[-2]) == "done, 8790 is open"
+
+
+def test_small_talk_that_nobody_could_judge_is_no_part_of_a_request_that_failed(world):
+    world.say("which port has web?", reply("Port 80."), **to_bot())
+    world.say("Kim, lunch?", BROKEN)
+    world.now += 30
+    assert world.say("and which services run?", BROKEN, **to_bot()) == [LATER]
+    asked = []
+    world.model.turn = lambda id, prompt, *more: asked.append((id, about(prompt))) or raising(BROKEN)
+    pass_by(world, 6)
+    assert asked == [(0, "Kim, lunch?")]
+
+
+def test_a_message_counts_as_it_stands_although_the_chat_cannot_be_read(world, monkeypatch):
+    monkeypatch.setattr(world.chat, "since", lambda *args: raising(FeishuError("no answer")))
+    assert world.say("which port has web?", reply("Port 80."), **to_bot()) == ["Port 80."]
+    request = world.write("which port has mail?", **to_bot())
+    assert reads(world, request, **{request.id: None}) == [] and world.store.get("unfinished") == {}
+
+
+def test_a_message_that_was_changed_behind_the_try_of_another_one_is_judged_again(world):
+    by_a_plan(world)
+    world.say("which port has web?", meant("other", None), BROKEN, **to_bot())
+    world.now += 60
+    answer = world.write("not yet")
+    world.model.answers = [meant("other", 1), BROKEN]
+    reads(world, answer)
+    world.chat.there[answer.id] = replace(answer, text="done, 8080 is open", edited=True)
+    understands(world)
+    pass_by(world, 20)
+    assert world.registry["open_port"].log == ["open 8080"] and world.store.get("unfinished") == {}
+
+
+def test_words_that_wait_for_the_lane_count_as_they_stand_in_every_part(world):
+    by_a_plan(world)
+    understands(world)
+    world.lanes.held = {"turn"}
+    parts = []
+    for text, apart in (("lunch?", 60), ("so", 2), ("done, 8080 is open", 11)):
+        parts.append(world.write(text))
+        world.service.handle(parts[-1])
+        world.now += apart
+        world.service.tick()
+    world.chat.there[parts[-1].id] = replace(parts[-1], text="sorry, 8080 is closed", edited=True)
+    world.lanes.held = set()
+    world.lanes.run()
+    assert world.registry["open_port"].log == [] and [each.what for each in world.store.questions(1)]
+
+
+@pytest.mark.parametrize("now", ["done, 8080 is open", None], ids=["a typo", "recalled"])
+def test_an_answer_that_was_noted_stays_one_unless_it_is_recalled(world, now):
+    ask_alex(world)
+    assert world.say("done, 8080 is opne", meant("answer", 1), BROKEN) == [LATER]
+    world.chat.there[f"om_{world.count}"] = now and replace(
+        world.chat.there[f"om_{world.count}"], text=now, edited=True)
+    said = pass_by(world, 8, *[reply("Thanks, I go on.")] * bool(now))
+    assert said == ["Thanks, I go on."] * bool(now) and world.model.answers == [] and world.store.get("unfinished") == {}
+    assert [wait.what for wait in world.store.questions(1)] == ["Can you open port 8080?"] * (not now)
+    if not now:
+        assert world.store.task(1).state == "waiting"
+        assert world.say("now it is open", meant("answer", 1), reply("Thanks.")) == ["Thanks."]
+
+
+@pytest.mark.parametrize("fields", [{}, to_bot()], ids=["plainly", "to the bot"])
+@pytest.mark.parametrize("minutes", [0, 3, 10])
+def test_an_answer_that_was_recalled_and_sent_again_counts(world, fields, minutes):
+    """The first one was noted already, and the work on it failed."""
+    ask_alex(world)
+    assert world.say("done, 8080 is opne", meant("answer", 1), BROKEN) == [LATER]
+    world.chat.there[f"om_{world.count}"] = None
+    understands(world)
+    for _ in range(2 * minutes):                            # what waits for its next try can come first
+        world.now += 30
+        world.service.handle(world.write("lunch?", sender=KIM))
+    said = [*world.say("done, 8080 is open", **fields), *pass_by(world, 20)]
+    assert "I go on." in said and world.store.questions(1) == [] and world.store.get("unfinished") == {}
+    assert world.store.message(world.store.wait(1, ALEX).answered_by).text == "done, 8080 is open"
+
+
+@pytest.mark.parametrize("fields", [{}, to_bot()], ids=["plainly", "to the bot"])
+@pytest.mark.parametrize("how", ["its check fails", "the process ends in its check", "the first one is on the lane"])
+def test_an_answer_that_was_sent_again_counts_although_it_is_not_judged_at_once(world, fields, how):
+    """When it came the question was still closed, and whatever happens then has to find out that it is not any more."""
+    ask_alex(world)
+    world.say("done, 8080 is opne", meant("answer", 1), BROKEN)
+    world.chat.there[f"om_{world.count}"] = None
+    if how == "the first one is on the lane":
+        world.lanes.held = {"turn"}
+        pass_by(world, 7)
+        world.say("done, 8080 is open", **fields)
+        world.lanes.held = set()
+    elif how == "its check fails":
+        world.say("done, 8080 is open", BROKEN, **fields)
+    else:
+        with pytest.raises(Killed):
+            world.say("done, 8080 is open", lambda: raising(Killed()), **fields)
+        world.restart(polled=False)
+        world.service.start()
+    understands(world)
+    pass_by(world, 20)
+    assert world.store.questions(1) == [] and world.store.get("unfinished") == {}
+    assert world.chat.posts[-1].text == "I go on."
+
+
+@pytest.mark.parametrize("recalled", ["before", "after"])
+def test_an_answer_that_was_sent_again_counts_also_beside_work_at_its_limit(world, recalled):
+    """The new one is no part of what failed then, so only the recall shows that a question is open again."""
+    ask_alex(world)
+    for _ in range(20):
+        world.service.turns.calls.spend(1)
+    first = f"om_{world.count + 1}"
+    assert "The limit of 20" in world.say("done, 8080 is opne", meant("answer", 1))[0]
+    world.now += 400                                        # too late for the conversation of the task
+    if recalled == "after":                                 # and the new one was judged already, without a question
+        assert world.say("done, 8080 is open", BROKEN, **to_bot()) == [LATER]
+    world.chat.there[first] = None
+    understands(world)
+    pass_by(world, 7) if recalled == "after" else world.say("done, 8080 is open", **to_bot())
+    assert world.store.questions(1) == [] and len(world.store.get("unfinished")) == 1
+
+
+def test_a_question_that_was_asked_after_a_request_has_nothing_to_do_with_it(world):
+    add_task(world)
+    request = world.write("which port has web?", **to_bot())
+    world.service.handle(request)
+    world.now += 5
+    world.store.add_wait(1, ALEX, TEAM, "Can you open port 8080?", float("inf"))
+    world.model.answers = [reply("Port 80.")]               # no check comes before it
+    assert reads(world) == ["Port 80."]
+
+
+def test_a_part_of_the_words_that_were_sent_again_is_read_once(world):
+    ask_alex(world)
+    world.say("done, 8080 is opne", meant("answer", 1), BROKEN)
+    world.chat.there[f"om_{world.count}"] = None
+    world.now += 60
+    world.store.set(f"quiet:{TEAM}", world.now + HOUR)      # so what comes without a mention is only a part
+    said = []
+    understands(world)
+    turn = world.model.turn
+    world.model.turn = lambda id, prompt, *more: said.append(about(prompt)) or turn(id, prompt, *more)
+    reads(world, world.write("done, 8080 is open", **to_bot()), world.write("have fun"))
+    pass_by(world, 10)
+    assert said == ["have fun"] * 2                         # the check of both and the work
+
+
+@pytest.mark.parametrize("gone, answered", [(0, False), (1, True)], ids=["the answer", "the rest"])
+@pytest.mark.parametrize("other", [False, True], ids=["at its own try", "at the try of another message"])
+def test_of_a_noted_answer_in_two_messages_what_is_left_counts(world, gone, answered, other):
+    ask_alex(world)
+    if other:
+        world.say("which port has web?", meant("other", None), BROKEN, **to_bot())
+        world.now += 60
+    parts = [world.write("done, 8080 is open"), world.write("have fun")]
+    world.model.answers = [meant("answer", 1), BROKEN]
+    assert reads(world, *parts) == [LATER]
+    world.chat.there[parts[gone].id] = None
+    understands(world)
+    said = pass_by(world, 20)
+    assert (world.store.questions(1) == []) is answered and world.store.get("unfinished") == {}
+    assert said.count("I go on.") == answered + other
+
+
+def test_small_talk_that_was_changed_into_a_taking_back_counts_for_an_answer_that_waits(world):
+    by_a_plan(world)
+    world.say("done, 8080 is open", BROKEN)
+    world.now += 60
+    assert world.say("hm", meant("not_for_me", None)) == []
+    later = world.chat.there[f"om_{world.count}"]
+    world.chat.there[later.id] = replace(later, text="sorry, I closed it again", edited=True)
+    understands(world)
+    pass_by(world, 20)
+    assert world.registry["open_port"].log == [] and world.store.questions(1) != []
+
+
+def test_a_noted_answer_stays_one_when_the_try_of_another_message_finds_its_new_words(world):
+    ask_alex(world)
+    world.say("which port has web?", meant("other", None), BROKEN, **to_bot())
+    world.now += 60
+    world.say("done, 8080 is opne", meant("answer", 1), BROKEN)
+    answer = world.chat.there[f"om_{world.count}"]
+    world.chat.there[answer.id] = replace(answer, text="done, 8080 is open", edited=True)
+    said = pass_by(world, 20, reply("Port 80."), reply("Thanks, I go on."))
+    assert said == ["Port 80.", "Thanks, I go on."] and world.store.get("unfinished") == {}
+
+
+def test_a_recalled_answer_does_not_open_the_question_of_a_plan_that_went_on(world):
+    by_a_plan(world)
+    world.say("done, 8080 is open, and which services run?", meant("answer_and_more", 1), BROKEN, reply("Port 8080 is open."))
+    world.chat.there[f"om_{world.count}"] = None
+    pass_by(world, 8)
+    assert world.store.plan("1a").state == "done" and world.store.questions(1) == [] and world.store.get("unfinished") == {}
+
+
+def test_a_recalled_answer_that_waits_for_its_next_try_is_not_judged_with_the_next_words(world):
+    by_a_plan(world)
+    world.say("done, 8080 is open", BROKEN)
+    world.chat.there[f"om_{world.count}"] = None
+    world.now += 60
+    assert world.say("sorry, wrong group", meant("not_for_me", None)) == []
+    assert "8080 is open" not in world.model.prompts[-1] and world.store.get("unfinished") == {}
+
+
+def test_a_process_that_ends_while_it_takes_over_a_recall_finds_it_again(world, monkeypatch):
+    by_a_plan(world)
+    recalled, more = world.write("done, 8080 is open"), world.write("have fun")
+    monkeypatch.setattr(world.service.inbox, "end", lambda messages: raising(Killed()))
+    with pytest.raises(Killed):
+        reads(world, recalled, more, **{recalled.id: None})
+    world.restart(polled=False)
+    world.registry["wait_for_answer"] = WaitForAnswer(world.store, 7, clock=lambda: world.now)
+    world.service.start()
+    assert polled(world, meant("not_for_me", None)) == [] and "8080 is open" not in world.model.prompts[-1]
+    assert world.store.get("unfinished") == {}
+
+
+def test_a_reply_that_came_before_the_post_it_quotes_and_was_changed_is_answered(world):
+    world.service.catch_up()
+    notice = replace(world.write("Backup of web failed", from_bot=True), sender="cli_app")
+    world.now += 60
+    question = world.write("why?", sender=KIM, parent=notice.id)
+    assert reads(world, question) == []
+    world.chat.there[question.id] = replace(question, text="why did it fail?", edited=True)
+    world.chat.said = [notice]                              # only now a poll brings it
+    assert polled(world, reply("The disk is full.")) == ["The disk is full."]
+    assert about(world.model.prompts[-1]).endswith("why did it fail?")
+
+
+@pytest.mark.parametrize("dies", [False, True], ids=["a call that fails", "a restart"])
+def test_another_wish_beside_the_answer_to_a_plan_is_not_lost(world, dies):
+    by_a_plan(world)
+    words, more = "done, 8080 is open, and which services run?", meant("answer_and_more", 1)
+    if dies:
+        with pytest.raises(Killed):
+            world.say(words, more, lambda: raising(Killed()))
+        world.restart(polled=False)
+        world.registry["wait_for_answer"] = WaitForAnswer(world.store, 7, clock=lambda: world.now)
+        world.model.answers = [reply("web and mail"), reply("Port 8080 is open.")]
+        world.service.start()
+        polled(world, *world.model.answers)
+    else:
+        world.say(words, more, BROKEN, reply("Port 8080 is open."))
+        pass_by(world, 10, reply("web and mail"))
+    assert {"web and mail", "Port 8080 is open."} <= {post.text for post in world.chat.posts}
+    assert world.store.plan("1a").state == "done" and world.store.get("unfinished") == {}
+
+
+def test_the_turn_for_an_answer_to_another_program_has_the_question(world):
+    """Alex had just talked to the bot, so its conversation goes on, and that began before the question."""
+    polled(world)
+    question = replace(world.write("@Alex can you open port 8790?", mentions=frozenset({ALEX}), from_bot=True),
+                       sender="cli_app")
+    world.say("which port has web?", reply("Port 80."), **to_bot())
+    world.chat.said = [question]
+    assert polled(world) == []
+    assert world.say("done, it is open", meant("answer", None), reply("Thanks, I go on.")) == ["Thanks, I go on."]
+    assert world.model.prompts[-1].count("can you open port 8790?") == 1
+
+
+def test_a_second_reply_to_one_question_does_not_end_the_other(world):
+    world.service.catch_up()
+    for port in (8790, 8791):
+        world.chat.said.append(replace(world.write(f"@Alex is {port} open?", mentions=frozenset({ALEX}), from_bot=True),
+                                       sender="cli_app"))
+    assert polled(world) == []
+    for text in ("yes", "it is on the test host"):
+        world.say(text, meant("answer", None), reply("Noted."), parent=world.chat.said[0].id)
+        world.now += 360
+    assert world.say("8791 is open now", meant("answer", None), reply("Thanks.")) == ["Thanks."]
+
+
+def test_an_answer_counts_when_the_polls_bring_its_question_a_day_late(world, monkeypatch):
+    """The listener worked all the time, only the list of messages could not be read."""
+    world.service.catch_up()
+    question = replace(world.write("@Alex Can you open port 8080?", mentions=frozenset({ALEX}), from_bot=True),
+                       sender="cli_app")
+    assert world.say("done, 8080 is open") == []
+    world.now += 30 * HOUR
+    understands(world)
+    world.chat.said = [question]
+    assert polled(world) == ["I go on."]
 
 
 def test_whom_the_service_itself_mentions_is_not_asked_by_another_program(world):
@@ -1308,7 +1976,7 @@ def test_a_request_shows_that_it_was_heard_before_its_turn(world, monkeypatch):
     world.say("and mail?", **to_bot(sender=KIM))
     assert signs == ["om_1", "om_2"] and world.model.prompts == []
     world.lanes.held, world.model.answers = {"say"}, [reply(), reply()]
-    world.say("and the call server?", reply(), **to_bot(sender=SAM.id, chat=OTHER_TEAM))
+    world.say("and the web proxy?", reply(), **to_bot(sender=SAM.id, chat=OTHER_TEAM))
     assert signs == [] and len(world.model.prompts) == 3
     world.lanes.held = set()
     assert polled(world) == [] and signs == []              # the sign came too late, so it does not come at all
@@ -1342,6 +2010,12 @@ def test_an_answer_counts_also_after_two_weeks(world):
 BROKEN = WorkerError("The model did not finish this turn.")
 LATER = ("I cannot go on at the moment. The model did not finish this turn. I try again by myself, nobody has to write "
          "again.")
+
+
+def about(prompt):
+    """The last message of those that a prompt is about. What was written later has its own place behind them."""
+    before = prompt.partition("This was written after that.")[0]
+    return json.loads([line for line in before.splitlines() if line.startswith("{")][-1])["text"]
 
 
 def pass_by(world, minutes, *answers):
@@ -1399,9 +2073,12 @@ def two_questions(world):
         world.say(f"publish port {port}", question(ALEX, f"Can you open port {port}?"), **to_bot(sender=person))
 
 
+ONE_IS_OPEN = "I took this as the answer for task 1. Still open for you is task 2: Can you open port 8081?"
+
+
 def test_the_next_try_keeps_to_the_first_judgement_and_closes_no_other_question(world):
     two_questions(world)
-    assert world.say("done", meant(), BROKEN) == [LATER]
+    assert world.say("done", meant(), BROKEN) == [ONE_IS_OPEN, LATER]
     assert pass_by(world, 8, reply("I publish it.")) == ["I publish it."]        # one call, without a second check
     assert world.store.wait(2, ALEX).answered_by is None
     assert world.say("8081 is open too", meant("answer", 2), reply("Thanks.")) == ["Thanks."]
@@ -1415,15 +2092,14 @@ def test_what_was_promised_is_not_taken_for_small_talk_at_the_next_try(world):
 
 def test_an_answer_to_another_question_is_heard_beside_the_work_that_failed(world, monkeypatch):
     two_questions(world)
-    assert world.say("done", meant(), BROKEN) == [LATER]
+    assert world.say("done", meant(), BROKEN) == [ONE_IS_OPEN, LATER]
     assert world.say("8081 is open too", meant("answer", 2), BROKEN) == [LATER]
     assert "Judge only what the sender of the last message wrote" in world.model.prompts[-2]
     tries = []
     with monkeypatch.context() as patch:
         patch.setattr(world.model, "turn", lambda id, prompt, *more: tries.append(prompt) or raising(BROKEN))
         assert pass_by(world, 60) == []
-    assert [json.loads(re.findall(r'"text": (".*?")', prompt)[-1]) for prompt in tries] == [
-        "done", "8081 is open too"] * 2                              # one call for each try, in turn
+    assert [about(prompt) for prompt in tries] == ["done", "8081 is open too"] * 2     # one call for each try, in turn
     first, second = pass_by(world, 70, propose(), propose("8081"))
     assert first.startswith("Plan 1a") and second.startswith("Plan 2a")
 
@@ -1455,7 +2131,8 @@ def in_order(world, *texts):
 
 def test_a_new_message_takes_along_what_failed_before(world):
     assert world.say("publish port 8080", BROKEN, **to_bot()) == [LATER]
-    assert world.say("lunch?") == [] and world.say("which port?", BROKEN, sender=KIM, **to_bot()) == [LATER]
+    assert world.say("lunch, Kim?", mentions=frozenset({KIM})) == []
+    assert world.say("which port?", BROKEN, sender=KIM, **to_bot()) == [LATER]
     assert world.say("on the test host, please", reply("I do that."), **to_bot()) == ["I do that."]
     assert in_order(world, "publish port 8080", "on the test host, please")
     assert pass_by(world, 10, reply("Port 80.")) == ["Port 80."]         # only what Kim wrote is left
@@ -1499,11 +2176,49 @@ def test_who_adds_something_in_parts_while_the_model_is_away_is_not_told_so_agai
 
 
 def test_an_answer_that_could_not_be_checked_is_not_lost_behind_the_next_words(world):
+    """Each is judged by itself: the answer is noted, not what came after it."""
     ask_alex(world)
     assert "whether this answers my question for task 1" in world.say("done, 8080 is open", BROKEN)[0]
-    assert world.say("lunch?", meant(), reply("Thanks.")) == ["Thanks."]
-    assert "Judge only the last 2 messages" in world.model.prompts[-2]
-    assert in_order(world, "done, 8080 is open", "lunch?")
+    assert world.say("lunch?", meant("not_for_me", None)) == []
+    assert pass_by(world, 6, meant(), reply("Thanks.")) == ["Thanks."]
+    assert world.store.message(world.store.wait(1, ALEX).answered_by).text == "done, 8080 is open"
+
+
+@pytest.mark.parametrize("asked", ["a task", "a program"])
+@pytest.mark.parametrize("fields", [{}, to_bot()], ids=["plainly", "to the bot"])
+def test_in_an_outage_each_line_of_whoever_was_asked_costs_one_call(world, monkeypatch, asked, fields):
+    """Each one waits for its own next try. If it took the ones before it along, 20 lines would cost 210 calls."""
+    world.service.catch_up()
+    (by_a_task if asked == "a task" else by_a_program)(world)
+    calls = []
+    with monkeypatch.context() as patch:
+        patch.setattr(world.model, "turn", lambda *args: calls.append(args) or raising(BROKEN))
+        for number in range(19):
+            world.say(f"line {number}", **fields)
+            world.now += 90
+        world.say("done, 8080 is open", **fields)
+    assert len(calls) <= 20 + 5                             # and the tries of the first ones in half an hour
+    understands(world)
+    world.now += 3600
+    heard = [post.text for post in world.chat.posts]
+    pass_by(world, 10)
+    assert "I go on." in [post.text for post in world.chat.posts[len(heard):]] and world.store.questions(1) == []
+
+
+@pytest.mark.parametrize("ask, question", [(by_a_task, "my question for task 1"), (by_a_program, "my question")])
+def test_who_was_asked_hears_only_once_that_nobody_can_read_an_answer(world, monkeypatch, ask, question):
+    """Most of what they write is small talk, and each of these waits for its own next try."""
+    ask(world)
+    before = len(world.chat.posts)
+    with monkeypatch.context() as patch:
+        patch.setattr(world.model, "turn", lambda *args: raising(BROKEN))
+        for text in ("done, 8080 is open", "lunch?", "who took my chair?"):
+            world.say(text)
+            world.now += 600
+    [line] = [post.text for post in world.chat.posts[before:]]
+    assert line.startswith(f"I cannot read at the moment whether this answers {question}. ")
+    assert pass_by(world, 70, meant(), reply("Thanks.")) == ["Thanks."]     # after that nobody waits for the rest
+    assert world.store.get("unfinished") == {}
 
 
 def test_what_one_person_wrote_during_the_work_that_failed_comes_back_together(world):
@@ -1528,8 +2243,7 @@ def test_an_outage_costs_one_call_for_each_try_and_then_everybody_gets_an_answer
     with monkeypatch.context() as patch:
         patch.setattr(world.model, "turn", lambda id, prompt, *more: tries.append(prompt) or raising(BROKEN))
         assert pass_by(world, 6 * 60) == []
-    assert [re.search(r"asks (\w+)", prompt.splitlines()[-1])[1] for prompt in tries] == [
-        *(ALEX, KIM, SAM.id) * 3, ALEX]
+    assert [re.search(r"asks (\w+)", about(prompt))[1] for prompt in tries] == [*(ALEX, KIM, SAM.id) * 3, ALEX]
     assert pass_by(world, 65, reply("Port 80."), reply("Port 81."), reply("Port 82.")) == [
         "Port 80.", "Port 81.", "Port 82."]
     assert sorted(post.reply_to for post in world.chat.posts[-3:]) == ["om_1", "om_2", "om_3"]
@@ -1553,7 +2267,7 @@ def test_a_request_that_always_fails_holds_up_nobody_after_an_outage(world, monk
         assert world.say(f"which port, asks {person}?", BROKEN, **to_bot(sender=person)) == [LATER]
 
     def turn(id, prompt, session=None, schema=ACTION_SCHEMA):
-        world.model.answers = [BROKEN if "asks ou_alex" in prompt.splitlines()[-1] else reply("Port 80.")]
+        world.model.answers = [BROKEN if "asks ou_alex" in about(prompt) else reply("Port 80.")]
         return Model.turn(world.model, id, prompt, session, schema)
 
     monkeypatch.setattr(world.model, "turn", turn)
@@ -1592,11 +2306,15 @@ def test_a_first_failure_long_after_the_request_is_said_too(world, hours, said):
     assert hours < 24 or world.store.get("unfinished") == {}
 
 
+NOT_READ = ("I could not read whether this is the answer to my question. The model did not finish this turn. If it is, "
+            "mention me and write it again.")
+
+
 def test_an_awaited_answer_that_nobody_could_check_for_a_day_gets_a_word(world):
     ask_alex(world)
     world.say("done, 8080 is open", wait=False)             # and the process is down for more than a day
     world.now += 25 * 3600
-    assert restarted(world, BROKEN) == [GIVEN_UP] and world.chat.posts[-1].reply_to == f"om_{world.count}"
+    assert restarted(world, BROKEN) == [NOT_READ] and world.chat.posts[-1].reply_to == f"om_{world.count}"
     assert world.store.get("unfinished") == {}
 
 
@@ -1743,6 +2461,256 @@ def polled(world, *answers):
         world.service.tick()
         world.lanes.run()
     return [post.text for post in world.chat.posts[before:]]
+
+
+def test_what_one_person_wrote_hours_apart_are_two_requests_after_a_gap(world):
+    world.service.catch_up()
+    world.chat.said = [world.write("which port has web?", **to_bot())]
+    world.now += 2 * HOUR
+    world.chat.said.append(world.write("and which services run?", **to_bot()))
+    assert restarted(world, reply("Port 80."), reply("web and mail")) == ["Port 80.", "web and mail"]
+    first, second = world.model.prompts
+    assert (about(first), about(second)) == ("which port has web?", "and which services run?")
+    assert "and which services run?" in first.partition("This was written after that.")[2]
+
+
+def order(service="web"):
+    return {"action": "propose_plan", "text": f"Restart {service}", "updates": [],
+            "operations": [{"name": "restart", "args": [{"name": "service", "value": service}]}]}
+
+
+@pytest.mark.parametrize("how", ["it was recalled", "it was changed", "changed at once", "another one behind 60 lines",
+                                 "to somebody else in between", "a reply to somebody else", "without a mention"])
+def test_only_an_order_to_the_bot_that_still_stands_starts_at_once(world, how):
+    world.registry["restart"], by_sam = Restart(), to_bot(sender=SAM.id)
+    world.say("how is web?", reply("It hangs."), **by_sam)
+    world.say("Sam, what do I do about web?", sender=KIM)
+    if how == "a reply to somebody else":
+        by_sam |= {"parent": f"om_{world.count}", "mentions": frozenset()}
+    if how == "without a mention":                          # it is heard for some minutes, and a model says for whom it is
+        by_sam["mentions"] = frozenset()
+    message = world.write("restart web", **by_sam)
+    world.service.handle(message)
+    if how == "to somebody else in between":
+        world.service.handle(world.write("tell me first when your call is over", sender=SAM.id, mentions=frozenset({KIM})))
+        world.service.handle(world.write("please", **by_sam))
+
+    def slow():
+        if how == "it was recalled":
+            world.chat.there[message.id] = None
+        if how == "it was changed":
+            world.chat.there[message.id] = replace(message, text="restart web tonight", edited=True)
+        if how == "changed at once":                        # Feishu does not mark that
+            world.chat.there[message.id] = replace(message, text="restart web tonight")
+        if how == "another one behind 60 lines":
+            for text, sender in [("wait, not yet", SAM.id), *((f"line {number}", KIM) for number in range(60))]:
+                world.service.handle(world.write(text, sender=sender, mentions=frozenset({ALEX})))
+        return order()
+
+    world.model.answers = [meant("other", None)] * ("mentions" in by_sam and not by_sam["mentions"]) + [slow]
+    world.now += 10
+    world.service.tick()
+    world.lanes.run()
+    assert "approve 1a" in world.chat.posts[-1].text and world.registry["restart"].log == []
+
+
+@pytest.mark.parametrize("comes", ["only the chat has it", "while the chat is asked"])
+def test_later_words_count_although_nobody_has_brought_them(world, monkeypatch, comes):
+    world.registry["restart"] = Restart()
+    ask, more = world.chat.message, []
+
+    def slow(message_id):
+        if not more:
+            more.append(world.write("wait, not yet", sender=SAM.id, mentions=frozenset({ALEX})))
+            world.service.handle(more[0])
+        return ask(message_id)
+
+    def answer():
+        if comes == "only the chat has it":
+            world.chat.said = [world.write("wait, not yet", sender=SAM.id, mentions=frozenset({ALEX}))]
+        else:
+            monkeypatch.setattr(world.chat, "message", slow)
+        return order()
+
+    assert "approve 1a" in world.say("restart web", answer, **to_bot(sender=SAM.id))[-1]
+    assert world.registry["restart"].log == []
+
+
+def test_later_words_count_behind_more_than_one_list_can_hold(world):
+    """A list has the oldest 500 messages."""
+    world.registry["restart"] = Restart()
+    world.chat.said = [world.write(f"line {number}", sender=KIM) for number in range(520)]
+
+    def answer():
+        world.chat.said.append(world.write("wait, not yet", sender=SAM.id, mentions=frozenset({ALEX})))
+        return order()
+
+    assert "approve 1a" in world.say("restart web", answer, **to_bot(sender=SAM.id))[-1]
+    assert world.registry["restart"].log == []
+
+
+@pytest.mark.parametrize("then", ["wait, not yet", None, "recalled"])
+@pytest.mark.parametrize("dies", [False, True], ids=["a busy lane", "a restart"])
+def test_an_order_is_looked_at_again_before_its_plan_begins(world, dies, then):
+    world.registry["restart"] = Restart()
+    world.lanes.held = {"plan"}
+    assert world.say("restart web", order(), **to_bot(sender=SAM.id)) == []
+    assert world.store.plan("1a").state == "approved"
+    if then == "recalled":
+        world.chat.there[f"om_{world.count}"] = None
+    elif then:
+        world.say(then, sender=SAM.id, mentions=frozenset({ALEX}))
+    if dies:
+        world.restart(polled=False)
+        world.service.start()
+    world.lanes.held = set()
+    said = " ".join(polled(world, *[reply("It runs again.")] * (not then)))
+    assert world.registry["restart"].log == ["restart web"] * (not then)
+    assert (world.store.plan("1a").state, "Plan 1a was not started, because after the order" in said) == (
+        ("undone", True) if then else ("done", False))
+
+
+@pytest.mark.parametrize("fails", ["at the proposal", "before the begin"])
+def test_while_the_chat_cannot_be_read_no_order_starts_anything(world, monkeypatch, fails):
+    world.registry["restart"], read = Restart(), world.chat.since
+    refuse = lambda *args: raising(FeishuError("no answer"))
+    if fails == "at the proposal":
+        monkeypatch.setattr(world.chat, "since", refuse)
+        assert "approve 1a" in world.say("restart web", order(), **to_bot(sender=SAM.id))[0]
+        return
+    world.lanes.held = {"plan"}
+    world.say("restart web", order(), **to_bot(sender=SAM.id))
+    world.lanes.held = set()
+    monkeypatch.setattr(world.chat, "since", refuse)
+    assert polled(world) == [] and world.registry["restart"].log == []
+    monkeypatch.setattr(world.chat, "since", read)
+    assert "It runs again." in polled(world, reply("It runs again."))[0] and world.registry["restart"].log == ["restart web"]
+
+
+def test_later_words_hold_up_nothing_that_has_begun(world):
+    world.registry["restart"] = Restart()
+    world.registry["restart"].verify = lambda *args: raising(Waiting("web does not answer yet"))
+    world.say("restart web", order(), **to_bot(sender=SAM.id))
+    world.say("thanks", sender=SAM.id, mentions=frozenset({ALEX}))
+    del world.registry["restart"].verify
+    assert polled(world, reply("It runs again.")) == ["Plan 1a, asked by Sam, ran without approval: Restart web.\n\nIt runs again."]
+
+
+def test_later_words_hold_up_nothing_that_needs_no_order(world):
+    """A pull request, for example, is free for the approver whatever the words are."""
+    world.registry["open_port"] = Port()
+    world.registry["open_port"].approval = "unless_approver"
+    world.lanes.held = {"plan"}
+    assert world.say("web needs port 8080", propose(), **to_bot(sender=SAM.id)) == []
+    world.say("thanks", sender=SAM.id, mentions=frozenset({ALEX}))
+    world.lanes.held = set()
+    polled(world, reply("Port 8080 is open."))
+    assert world.registry["open_port"].log == ["open 8080"]
+
+
+def test_the_posts_of_the_service_itself_hold_up_no_order(world):
+    world.registry["restart"] = Restart()
+    world.say("how is web?", reply("It hangs."), **to_bot(sender=SAM.id))
+    world.chat.said = [Message(world.chat.posts[-1].id, TEAM, "cli_app", "It hangs.", world.now, frozenset({SAM.id}), from_bot=True)]
+    world.say("restart web", order(), reply("It runs again."), **to_bot(sender=SAM.id))
+    assert world.registry["restart"].log == ["restart web"]
+
+
+def test_an_order_of_which_a_part_is_gone_is_none(world):
+    world.registry["restart"] = Restart()
+    world.say("restart web", order(), reply("It runs again."), **to_bot(sender=SAM.id))
+    order_of = world.service.turns.context.order
+    assert order_of([f"om_{world.count}"]) == "restart web"
+    assert order_of([f"om_{world.count}", "om_gone"]) == order_of(["om_gone"]) == order_of([]) == ""
+
+
+@pytest.mark.parametrize("quotes", ["a colleague", "another program", "the bot"])
+def test_an_order_that_quotes_words_of_others_needs_approval(world, quotes):
+    """They can hold a condition, and another program acts on its answer by itself."""
+    world.registry["restart"] = Restart()
+    asked_by_another_program(world, "@Sam What shall I do, restart web or leave it?", person=SAM.id)
+    world.say("can somebody restart web at 8, not before?", sender=KIM)
+    parent = {"a colleague": f"om_{world.count}", "another program": world.chat.said[0].id}.get(quotes)
+    if quotes == "the bot":
+        world.say("how is web?", meant("other", None), reply("It hangs."), **to_bot(sender=SAM.id))
+        parent = world.chat.posts[-1].id
+    answers = [meant("other", None), order(), reply("It runs again.")]
+    said = world.say("restart web", *answers[:2 + (quotes == "the bot")], parent=parent, **to_bot(sender=SAM.id))
+    assert (world.registry["restart"].log == ["restart web"]) is (quotes == "the bot")
+    assert ("approve 1a" in said[-1]) is (quotes != "the bot")
+
+
+@pytest.mark.parametrize("meaning, minutes, starts", [("answer", 90, False), ("other", 2, False), ("other", 90, True)])
+def test_an_order_that_can_be_for_another_program_needs_approval(world, meaning, minutes, starts):
+    """That program restarts web by itself. A notice of another program holds up an order for an hour at most."""
+    world.registry["restart"] = Restart()
+    asked_by_another_program(world, "@Sam What shall I do, restart web or leave it?", person=SAM.id)
+    world.now += minutes * 60
+    world.say("restart web", meant(meaning, None), order(), *[reply("It runs again.")] * starts, **to_bot(sender=SAM.id))
+    assert world.registry["restart"].log == ["restart web"] * starts
+    assert ("approve 1a" in world.chat.posts[-1].text) is not starts
+
+
+@pytest.mark.parametrize("asked, account, person, chat", [
+    (True, "cli_app", None, PRIVATE), (False, "cli_other", None, PRIVATE), (True, "cli_app", SAM.id, TEAM),
+    (False, "cli_app", KIM, TEAM)])
+def test_an_order_right_after_the_post_of_another_program_needs_approval(world, asked, account, person, chat):
+    """No poll has brought it yet. In private it is for the approver without a mention too."""
+    world.registry["restart"] = Restart()
+    world.say("tasks", sender=SAM.id, chat=chat, **{"mentions": frozenset({BOT.id})})
+    world.chat.said = [replace(world.write("restart web, or leave it?", chat=chat, from_bot=True,
+                                           mentions=frozenset({person} - {None})), sender=account)]
+    world.say("restart web", order(), *[reply("It runs again.")] * (not asked), chat=chat, **to_bot(sender=SAM.id))
+    assert world.registry["restart"].log == ["restart web"] * (not asked)
+
+
+def test_an_order_that_was_taken_back_before_anybody_read_it_needs_approval(world):
+    """Two requests, so the first one alone reads like an order that still stands."""
+    world.registry["restart"] = Restart()
+    world.service.catch_up()
+    world.chat.said = [world.write("restart web", **to_bot(sender=SAM.id))]
+    world.now += 600
+    world.chat.said.append(world.write("no, leave it", **to_bot(sender=SAM.id)))
+    plan, answer = restarted(world, order(), reply("I leave it."))
+    assert "approve 1a" in plan and answer == "I leave it." and world.registry["restart"].log == []
+    world.store.change_plan("1a", state="rejected")
+    assert world.say("restart web", order(), reply("It runs again."), **to_bot(sender=SAM.id))[-1].endswith("It runs again.")
+    assert world.registry["restart"].log == ["restart web"]
+
+
+@pytest.mark.parametrize("asked", [None, by_a_task, by_a_program], ids=["a request", "an answer", "to a program"])
+@pytest.mark.parametrize("apart, heard", [(200, True), (400, False)])
+def test_what_was_added_within_minutes_is_heard_also_after_a_gap(world, asked, apart, heard):
+    """As if the bot had been there: five minutes long nobody needs a mention."""
+    world.service.catch_up()
+    if asked:
+        asked(world)
+    fields, before = {} if asked else to_bot(), len(world.chat.posts)
+    world.chat.said += [world.write("8080 is open", **fields)]
+    world.now += apart
+    world.chat.said += [world.write("on the test host, please")]
+    world.now += 3 * HOUR
+    answers = [meant("answer", 1 if asked is by_a_task else None)] * bool(asked) + [reply("I go on.")]
+    more = [meant("other", None), reply("On the test host then.")]
+    assert restarted(world, *answers, *more * heard) == ["I go on."] + ["On the test host then."] * heard
+    assert world.model.answers == [] and before + 1 + heard == len(world.chat.posts)
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_who_waits_for_an_answer_can_add_something_without_a_mention(world, fails):
+    def slow():
+        world.service.handle(world.write("on the test host, please"))
+        world.now += 60
+        return BROKEN if fails else reply("I do that.")
+
+    said = world.say("publish port 8080", slow, **to_bot())
+    assert said == ([LATER] if fails else ["I do that."])
+    if fails:                                               # both come back as one request
+        assert pass_by(world, 1, meant("other", None), BROKEN) == [LATER]
+        assert pass_by(world, 10, reply("I do that there.")) == ["I do that there."]
+    else:
+        assert pass_by(world, 1, meant("other", None), reply("I do that there.")) == ["I do that there."]
+    assert in_order(world, *["publish port 8080"] * fails, "on the test host, please")
 
 
 def test_what_was_said_before_the_first_start_is_background(tmp_path):
@@ -2158,11 +3126,13 @@ def test_a_call_that_fails_loses_nothing_wherever_the_process_dies(tmp_path, sch
         return state, said, world.steps
 
     state, said, steps = outcome(None)
-    assert (state, said) == ("done", ["om_1:answer", "later:om_2", "1a", "om_3:answer", "1a:report"]) and steps > 80
+    assert said.pop(1).startswith("later:om_2" if schema is ACTION_SCHEMA else f"later:{TEAM}:{ALEX}:")
+    assert (state, said) == ("done", ["om_1:answer", "1a", "om_3:answer", "1a:report"]) and steps > 80
     for number in range(1, steps + 1):
         state, keys, _ = outcome(number)
         # When it dies before it said that it tries again, the next try can be faster.
-        assert [key for key in keys if key != "later:om_2"] == ["om_1:answer", "1a", "om_3:answer", "1a:report"], number
+        keys = [key for key in keys if not key.startswith("later:")]
+        assert keys == ["om_1:answer", "1a", "om_3:answer", "1a:report"], number
         assert state in ("done", "undone")
 
 
@@ -2256,7 +3226,7 @@ def test_only_what_leads_to_something_is_kept_for_a_restart(world):
 
 def test_a_message_from_the_listener_and_a_poll_at_once_is_taken_once(world):
     taken, both = [], Barrier(2)
-    world.service._dispatch = lambda m, decision: taken.append(m.id)
+    world.service._dispatch = lambda m, decision, new: taken.append(m.id)
     messages = [world.write("which port?", **to_bot()) for _ in range(30)]
 
     def bring(_):

@@ -46,9 +46,8 @@ class Inbox:
         """Takes what was said in a chat since the last time, at most a week back.
 
         A chat that was never read is new. What was said there before is background for the model, and nothing in it is
-        acted on. After a gap the same goes for what is older than a day, except the words of somebody for whom a task
-        waits, and `stop` and `resume`, which count at any age. The mark never moves past a message that `take` could
-        not save.
+        acted on. After a gap the same goes for what is older than a day, except what can answer an open question, and
+        `stop` and `resume`, which count at any age. The mark never moves past a message that `take` could not save.
         """
         mark, now, left = self._store.get(f"read:{chat_id}"), self._clock(), 0
         first = self._store.get(f"first:{chat_id}")
@@ -64,7 +63,7 @@ class Inbox:
                 for m in found:
                     if m.created < first:
                         self._store.add_message(m, "ignore", "from before the first start")
-                    elif (m.created < now - _DAY and not (decision := decide(m)).tasks
+                    elif (m.created < now - _DAY and not m.from_bot and not (decision := decide(m)).awaited
                           and decision.kind not in ("stop", "resume")):
                         left += self._leave(m, decision, gap)
                     else:
@@ -159,7 +158,7 @@ class Inbox:
     def begin(self, m: Message, decision: Decision) -> None:
         """Notes a message before it is saved. One that is only noted comes again."""
         self._change({m.id: {"kind": decision.kind, "reason": decision.reason, "tasks": decision.tasks,
-                             "noted": self._clock(), "from": [m.sender, m.chat_id]}})
+                             "asked": decision.asked, "noted": self._clock(), "from": [m.sender, m.chat_id]}})
 
     def at_work(self, messages: list[Message]) -> None:
         """Notes the begin of the work. A part without a mention gets its entry only now, that of the request."""
@@ -170,17 +169,33 @@ class Inbox:
     def judged(self, messages: list[Message], meant: tuple) -> None:
         """Notes how these were judged, and every later try keeps to it. A second look could find something else, and
         whoever heard that it is tried again would wait in vain."""
-        self._change({m.id: self._open[m.id] | {"meant": [*meant]} for m in messages if m.id in self._open})
+        # The checks that failed before do not count for the work.
+        self._change({m.id: self._open[m.id] | {"meant": [*meant], "alone": 0} for m in messages if m.id in self._open})
+
+    def judge_again(self, ids: Iterable[str]) -> None:
+        """The words of these are others now. What was noted as an answer stays one, its question is closed."""
+        self._change({id: entry | {"meant": []} for id in ids if (entry := self._open.get(id))
+                      and not self._store.answered_with(self.last(id))})
+
+    def last(self, id: str) -> str:
+        """The last message of the batch that this one was in at its last try. An answer is noted under that."""
+        return self._open.get(id, {}).get("last", id)
+
+    def of(self, m: Message) -> list[Message]:
+        """What is not finished of the person who wrote this, in the same chat."""
+        ids = [id for id, entry in list(self._open.items()) if entry["from"] == [m.sender, m.chat_id]]
+        return [message for message in map(self._store.message, ids) if message]
 
     def later(self, messages: list[Message], went: float, limit: list[int | str | None], task: int | None,
               meant: tuple = ()) -> bool:
         """Notes that the work on these failed, and gives whether it is tried again: for a day, unless it fails `alone`
-        while other work goes through. `went` is when that was the case last."""
+        while other work goes through. `went` is when that was the case last. What nobody could judge is tried for the
+        whole day, it can be an answer."""
         def most(name: str) -> float:
             return max((self._open[m.id].get(name, 0) for m in messages if m.id in self._open), default=0)
 
         now, alone = self._clock(), most("alone") + (not limit and 0 < most("failed") < went)
-        if alone == _ALONE or now - most("noted") > _DAY:
+        if alone >= _ALONE and meant or now - most("noted") > _DAY:
             return False
         # It came to no plan, so a later one of this person is not its own.
         failed = {"since": 0, "failed": now, "tries": most("tries") + 1, "alone": alone, "waits": True, "limit": limit,
@@ -188,40 +203,49 @@ class Inbox:
         self._change({m.id: self._open[m.id] | failed for m in messages if m.id in self._open})
         return True
 
-    def due(self, went: float, missing: Callable[[int | str | None], str],
-            halted: Callable[[int | None], bool]) -> list[tuple[Message, Decision]]:
+    def due(self, went: float, missing: Callable[[int | str | None], str], halted: Callable[[int | None], bool],
+            checked: float = 0.0) -> list[tuple[Message, Decision]]:
         """What is tried again now, in the way of `unfinished`. While nothing `went` through since the last failure,
         that is only the one whose last try is longest ago: an outage costs one call for each try, and what always
-        fails holds up nobody. After that nobody waits an hour. What came to a limit goes on when no call is `missing`
-        any more. What is `halted` comes at once, and ends."""
+        fails holds up nobody. After that nobody waits an hour. For what could not be judged it is enough that another
+        message was `checked`: an answer can stand behind twenty lines of small talk. It waits longer each time that it
+        fails alone. What came to a limit goes on when no call is `missing` any more. What is `halted` comes at once,
+        and ends."""
+        def together(entry: dict) -> tuple:
+            """What was judged comes back with all of the same meaning, the rest in the batches that it had."""
+            return entry["from"], entry["meant"] or entry.get("last")
+
         now = self._clock()
         failed = sorted((entry for entry in self._open.values() if entry.get("tries") and not entry["limit"]),
                         key=lambda entry: entry["failed"])
+        unread = [entry["failed"] for entry in failed if not entry["meant"]]
         works = not failed or went > failed[-1]["failed"]
+        reads = works or bool(unread) and checked > max(unread)
 
         def comes(entry: dict) -> bool:
             if halted(entry["task"]):
                 return True
             if entry["limit"]:
                 return not missing(*entry["limit"]) or now - entry["noted"] > _DAY
-            if works:
-                return entry["failed"] + _AGAIN[0] <= now
+            if works or reads and not entry["meant"]:
+                return entry["failed"] + _AGAIN[0 if entry["meant"] else min(entry["alone"], len(_AGAIN) - 1)] <= now
             pause = _AGAIN[min(entry["tries"], len(_AGAIN)) - 1]
-            return ((entry["from"], entry["meant"]) == (failed[0]["from"], failed[0]["meant"])
-                    and failed[-1]["failed"] + pause <= now)
+            return together(entry) == together(failed[0]) and failed[-1]["failed"] + pause <= now
         return self._take_up(comes)
 
     def joined(self, m: Message, decision: Decision) -> list[tuple[Message, Decision]]:
-        """This message after what it takes along: what failed of the same person in the same chat, but not to a task at
-        its limit, what they want now can be something else. A message that can answer an open question has to be
-        judged first, every other one goes with what failed last."""
+        """A new message after what it takes along: the work of the same person in the same chat that failed last, but
+        not one at the limit of a task, what they want now can be something else. A message that can answer an open
+        question has to be judged first, so it goes alone. What nobody could judge yet waits for its own next try: in an
+        outage each new line would try all lines before it again."""
         def comes(entry: dict) -> bool:
-            return (entry.get("waits", False) and entry["from"] == [m.sender, m.chat_id]
+            return (entry.get("waits", False) and entry["from"] == [m.sender, m.chat_id] and bool(entry["meant"])
                     and not any(isinstance(task, int) for task in entry["limit"]))
 
         failed = [entry for entry in list(self._open.values()) if comes(entry)]
-        if failed and not (decision.tasks or decision.meant):
-            decision = replace(decision, meant=tuple(max(failed, key=lambda entry: entry["failed"])["meant"]))
+        if not failed or decision.awaited:
+            return [(m, decision)]
+        decision = replace(decision, meant=tuple(max(failed, key=lambda entry: entry["failed"])["meant"]))
         return [*self._take_up(lambda entry: comes(entry) and entry["meant"] == [*decision.meant]), (m, decision)]
 
     def task_of(self, messages: list[Message]) -> int | None:
@@ -256,7 +280,7 @@ class Inbox:
                 self._change({id: None})
                 continue
             kind = "ask" if meant else entry["kind"]       # it was judged to be for the bot, so it is no small talk
-            found.append((m, Decision(kind, entry["reason"], tuple(entry["tasks"]), meant)))
+            found.append((m, Decision(kind, entry["reason"], tuple(entry["tasks"]), meant, entry.get("asked", False))))
         return found
 
     def _went_out(self, m: Message, entry: dict) -> bool:
@@ -269,8 +293,10 @@ class Inbox:
                                                 for state in PLAN_STATES for plan in self._store.plans(state))
 
     def _a_plan_goes_on(self, m: Message, entry: dict) -> bool:
-        """Whether its batch was the answer that a plan had asked for. The plan goes on without the messages. Only the
-        question of a plan has an end, the model can ask in the same words."""
+        """Whether its batch was the answer that a plan had asked for and nothing else. The plan goes on without the
+        messages. Only the question of a plan has an end, the model can ask in the same words."""
+        if entry.get("meant", ["answer"])[:1] not in ([], ["answer"]):
+            return False                   # another wish beside it is left
         last, waits = entry.get("last", m.id), [self._store.wait(task, m.sender) for task in entry["tasks"]]
         return any(item["args"].get("what") == wait.what
                    for wait in waits if wait and wait.until < inf and wait.answered_by == last

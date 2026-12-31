@@ -3,13 +3,14 @@
 import logging
 import re
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from contextlib import suppress
 from functools import partial
 from itertools import takewhile
 from string import ascii_lowercase
 
 from .approval import Command, looks_like_a_plan, refusal
+from .feishu import FeishuError
 from .operations import OVER, Operation, Outcome, WaitForAnswer, carry_out, check_plan, needs_approval, step_line
 from .outbox import key_in
 from .plantext import asked_by, describe, numbered, plain, plain_lines, proposal
@@ -28,8 +29,11 @@ _LATER = 600                               # seconds to the next try of what cou
 
 class Plans:
     def __init__(self, store, outbox, registry: dict[str, Operation], *, approver: str, hours: float,
-                 halted: Callable[[int | None], bool], report: Callable, clock: Callable[[], float] = time.time):
-        self._store, self._outbox, self.registry = store, outbox, registry
+                 halted: Callable[[int | None], bool], report: Callable, clock: Callable[[], float] = time.time,
+                 ordered: Callable[[list[str]], bool] = lambda ids: True):
+        """`ordered` says whether these messages are still an order of the approver. It raises FeishuError when the chat
+        cannot be read."""
+        self._store, self._outbox, self.registry, self._ordered = store, outbox, registry, ordered
         self._approver, self._hours = approver, hours
         self._halted, self._report, self._clock = halted, report, clock
         self._later: dict[str, float] = {}         # key of a message -> when it is tried again
@@ -39,12 +43,17 @@ class Plans:
 
     def propose(self, task: Task, *, asked_by: str, chat_id: str, operations, files: dict[str, str],
                 before: dict[str, bytes], base: str, session: int | None,
-                second_look: Callable[[str, str], list[str]], said: str = "", mixed: bool = False) -> Plan:
+                second_look: Callable[[str, str], list[str]], said: str = "", mixed: bool = False,
+                after: str = "", order: Iterable[str] = ()) -> Plan:
         """Stores the task's next plan. If it needs approval it is posted, otherwise it comes back as
         `approved` and the caller runs it. Raises Rejected before anything is stored.
 
-        `said` is what this person wrote to get it, in their own words: what an operation needs to be free for
-        the approver has to stand in there. The rest of the chat can hold what somebody else wanted.
+        `after` is the open plan of the task that the model knew. When that was rejected since, also during the
+        second look, this one can still hold what nobody wants any more.
+
+        `said` is what this person wrote to get it, in their own words: an operation that is free only for an order
+        of the approver has to stand in there. The rest of the chat can hold what somebody else wanted. `order`
+        holds the IDs of these messages: they are looked at again before such an operation starts.
         `mixed` says that somebody other than the approver had a turn in this session. The approver's
         word frees nothing there: the plan can come from what the other one wanted, and the files can
         hold their changes."""
@@ -79,9 +88,14 @@ class Plans:
         self._store.set(f"message:{plan.name}", {
             "chat_id": (self._store.get("private_chat") or task.chat_id) if task.private else chat_id,
             "text": text, "file": file, "session": session, "needs_approval": needed,
-            "replaces": old, "stuck": [other.name for other in stuck]})
-        return self._offer(self._store.add_plan(task.number, asked_by=asked_by, operations=plan.operations,
-                                                files=files, base=base))
+            "replaces": old, "stuck": [other.name for other in stuck], "order": [*order] if not needed and any(
+                self.registry[item["name"]].words for item in plan.operations) else []})
+        try:
+            plan = self._store.add_plan(task.number, asked_by=asked_by, operations=plan.operations, files=files,
+                                        base=base, after=after)
+        except ValueError as error:
+            raise Rejected(f"{error}. Look at what is still wanted and propose that") from None
+        return self._offer(plan)
 
     def _takes_back(self, task: Task, asked_by: str) -> list[str]:
         """The approved plans whose place a new one takes. Raises Rejected when this person may not stop
@@ -195,6 +209,12 @@ class Plans:
             elif plan.state in _GOING and self._too_late(plan):
                 self._change_task(plan, "planned", f"plan {name} did not begin in time")
                 plan = self._end(plan, "undone", "", f"did not begin in time, so nothing was done. Ask again {_NEEDED}")
+            elif plan.state in _GOING and (taken_back := self._taken_back(plan)) is None:
+                return                     # nobody can tell now, the next look comes soon
+            elif plan.state in _GOING and taken_back:
+                self._change_task(plan, "planned", f"plan {name} was not started")
+                plan = self._end(plan, "undone", "", "was not started, because after the order something else was written "
+                                 f"or the order was changed. Ask again {_NEEDED}")
             elif plan.state in _GOING:
                 plan = self._go_on(plan)
         if plan:
@@ -203,8 +223,21 @@ class Plans:
     def _too_late(self, plan: Plan) -> bool:
         """Whether a plan that nobody approved has not begun soon after it was wanted: the process had ended, or
         nobody could tell whether it can run. Hours later a restart can hit people in a call."""
-        return (not self._shown(plan)["needs_approval"] and self._clock() - plan.created > _BEGINS
-                and not self._store.steps(plan.name) and self._store.get(f"undo {plan.name}") is None)
+        return self._is_free(plan) and self._clock() - plan.created > _BEGINS
+
+    def _taken_back(self, plan: Plan) -> bool | None:
+        """Whether the order for a plan that nobody approved does not stand any more: "wait, not yet" can come while the
+        lane is busy or no process runs. None when the chat cannot be read."""
+        order = self._shown(plan).get("order")
+        try:
+            return bool(order) and self._is_free(plan) and not self._ordered(order)
+        except FeishuError:
+            return None
+
+    def _is_free(self, plan: Plan) -> bool:
+        """Whether nobody approved it and nothing of it has begun."""
+        return (not self._shown(plan)["needs_approval"] and not self._store.steps(plan.name)
+                and self._store.get(f"undo {plan.name}") is None)
 
     def withdraw(self, name: str) -> None:
         """Notes that a plan at work has to be taken back, whatever is resumed before its next `run`. A

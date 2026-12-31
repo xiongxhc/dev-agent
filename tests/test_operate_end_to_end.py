@@ -132,6 +132,9 @@ class Town:
     def message(self, message_id):
         return None
 
+    def current(self, message):
+        return message
+
     def react(self, message_id):
         return None
 

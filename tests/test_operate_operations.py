@@ -182,14 +182,62 @@ def test_who_needs_approval(store, log, approval, asked, needed):
     assert needs_approval(make_plan(store, "wait", "web"), known, asked=asked) is needed
 
 
-@pytest.mark.parametrize("asked, needed", [
-    ("restart web", False), ("Please RESTART it now", False), ("would restarting web help?", False),
-    ("把 web 重启一下", False), ("how is web doing?", True), ("", True), (None, True)])
-def test_an_operation_with_words_is_free_only_when_the_approver_used_one(store, log, asked, needed):
-    """Whether the approver wanted it is otherwise only what the model makes of the whole chat."""
-    known = registry(Fake("open", log, stage=1, approval="unless_approver"),
-                     Fake("web", log, approval="unless_approver", words=["Restart", "\u91cd\u542f"]))
-    assert needs_approval(make_plan(store, "open", "web"), known, asked=asked) is needed
+def restart(*services):
+    return [{"name": "restart", "args": {"service": service}} for service in services]
+
+
+@pytest.mark.parametrize("asked", [
+    "restart web-proxy", "Please RESTART the Web Proxy now!", "just restart web_proxy again, thanks",
+    "restart the web-proxy service", "reboot web-proxy.", "restart `web-proxy`", "重启 web-proxy",
+    ", restart web-proxy", "：重启 web-proxy", "restart web-proxy,", "restart web-proxy !", "can you restart web-proxy", "pls restart web-proxy asap",
+    "restart web-proxy right now", "立刻重启 web-proxy", "重启下 web-proxy", "请你重启 web-proxy",
+    "请重启web-proxy吧", "把 web-proxy 重启一下", "麻烦重启一下 web-proxy", "web-proxy 重启", "\uff32estart web-proxy"])
+def test_an_order_for_exactly_this_plan_is_free(store, log, asked):
+    known = registry(Fake("restart", log, approval="unless_approver", words=["Restart", "reboot", "重启"]))
+    assert not needs_approval(make_plan(store, *restart("web-proxy")), known, asked=asked)
+
+
+@pytest.mark.parametrize("beside, approval", [("wait", "never"), ("open", "unless_approver")])
+def test_an_order_is_for_nothing_else_in_the_plan(store, log, beside, approval):
+    """A question first can put the restart off for days, until people are in a call."""
+    known = registry(Fake("restart", log, approval="unless_approver", words=["restart"]), Fake(beside, log, approval=approval))
+    assert needs_approval(make_plan(store, beside, *restart("web")), known, asked="restart web")
+    assert not needs_approval(make_plan(store, beside), known, asked="restart web")
+
+
+def test_an_order_says_what_belongs_to_what(store, log):
+    known = registry(Fake("restart", log, approval="unless_approver", words=["restart"]),
+                     Fake("stop", log, approval="unless_approver", words=["stop"]),
+                     Fake("move", log, approval="unless_approver", words=["move"]))
+    swapped = make_plan(store, {"name": "restart", "args": {"service": "mail"}}, {"name": "stop", "args": {"service": "web"}})
+    assert needs_approval(swapped, known, asked="restart web and stop mail")
+    moved = make_plan(store, {"name": "move", "args": {"service": "mail", "to": "web"}})
+    assert all(needs_approval(moved, known, asked=asked) for asked in ("move web to mail", "move mail web", "move web and mail"))
+    assert needs_approval(swapped, known, asked="restart web and mail")
+
+
+@pytest.mark.parametrize("asked", [
+    "Do not restart web-proxy", "never restart web-proxy", "不要重启 web-proxy", "先别 重启 web-proxy",       # no
+    "restart mail only", "restart it", "restart", "web-proxy", "restart all", "restart web-proxy-2",     # what
+    "restart web-proxy and mail", "restart web-proxy, not mail",
+    "restart web-proxy tonight", "restart web-proxy at 5", "晚上重启 web-proxy", "restart web-proxy later",     # when
+    "if it hangs, restart web-proxy", "how is web-proxy after the restart", "web-proxy restarts",         # talk
+    "restart web-proxy?", "I restarted web-proxy", "it hangs, restart web-proxy", "the web-proxy restart",
+    "restart web-proxy `tomorrow at 8`", "`don't` restart web-proxy", "~~do not~~ restart web-proxy",     # hidden
+    "restart web-proxy\n> not before 6 pm", "`restart web-proxy`", "> restart web-proxy", "restart\u200b web-proxy",
+    "then restart web-proxy", "and restart web-proxy", "再重启 web-proxy", "", None])                         # goes on
+def test_every_other_text_about_it_needs_approval(store, log, asked):
+    """A model reads them, and nothing but these words shows that it was wrong."""
+    known = registry(Fake("restart", log, approval="unless_approver", words=["restart", "重启"]))
+    assert needs_approval(make_plan(store, *restart("web-proxy")), known, asked=asked)
+
+
+@pytest.mark.parametrize("ordered, planned, needed", [
+    (["web", "mail"], ["mail", "web"], False), (["web", "mail"], ["web"], True), (["web"], ["web", "mail"], True),
+    (["web-mail"], ["web", "mail"], True)])
+def test_an_order_and_its_plan_name_the_same_things(store, log, ordered, planned, needed):
+    known = registry(Fake("restart", log, approval="unless_approver", words=["restart"]))
+    assert needs_approval(make_plan(store, *restart(*planned)), known, asked=f"restart {' and '.join(ordered)}") is needed
 
 
 # carrying out

@@ -8,6 +8,7 @@ import subprocess
 import sys
 import time
 from contextlib import closing
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -327,6 +328,13 @@ def extension(tmp_path, name="restart", undo="undo", words='["restart"]'):
     return str(path)
 
 
+def twice(tmp_path):
+    """Two operations that the same order would start."""
+    path = Path(extension(tmp_path))
+    text = path.read_text().replace("[Restart()]", "[Restart(), Other()]")
+    path.write_text(text + '\n\nclass Other(Restart):\n    name, words = "restart_host", ["Restart", "boot"]\n')
+
+
 GROUP, APPROVER = "Group oc_team is 'Team', named 'Team' in the settings.", "The approver ou_sam is 'Sam' there."
 PRIVATE = ("The approver has not written to the bot in private yet. Please do that once, for example `tasks`: problems "
            "are told there.")
@@ -403,7 +411,8 @@ def test_check_says_nothing_about_groups_while_feishu_does_not_answer(run, insta
      "extensions: there are two operations with the name merge_pull_request"),
     (lambda outside, tmp_path: extension(tmp_path, undo="other"), "extensions: restart has no undo"),
     (lambda outside, tmp_path: extension(tmp_path, words='("restart")'), "extensions: restart.words must be a list"),
-], ids=["login", "bot", "tenant", "not readable", "mode", "empty", "missing", "same name", "no undo", "no list"])
+    (lambda outside, tmp_path: twice(tmp_path), "extensions: restart and restart_host both have the word restart"),
+], ids=["login", "bot", "tenant", "not readable", "mode", "empty", "missing", "same name", "no undo", "no list", "same word"])
 def test_nothing_starts_with_a_problem(run, installed, outside, tmp_path, command, change, said):
     installed(extensions=extension(tmp_path))
     change(outside, tmp_path)

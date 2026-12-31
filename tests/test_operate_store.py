@@ -768,3 +768,15 @@ def test_a_change_waits_only_as_long_as_it_may_for_another_process(tmp_path):
         assert time.monotonic() - begun < 2
         other._db.execute("ROLLBACK")
         store.set("quiet", 1)
+
+
+def test_a_message_is_kept_as_it_stands_in_the_chat_now(store):
+    """A command had its effect at once, and Feishu can deliver a message twice, so neither of them is forgotten."""
+    for number, kind in enumerate(("ask", "ignore", "approval", "answer")):
+        store.add_message(message(f"om_{number}", created=900.0 + number, text=f"words {number}"), kind)
+    store.take_over({"om_0": message("om_0", text="other words"), "om_1": None, "om_2": None})
+    kept = ["other words", "words 2", "words 3"]
+    assert [each.text for each in store.recent("oc_group")] == kept and store.message("om_0").edited
+    assert [each.text for each in store.added(message("om_x", created=800.0))] == kept
+    assert store.message("om_1").text == "[recalled]" and not store.add_message(message("om_1"))
+    assert [store.kind(f"om_{number}") for number in range(5)] == ["ask", "recalled", "approval", "answer", ""]

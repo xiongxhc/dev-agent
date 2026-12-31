@@ -18,6 +18,7 @@ AT_BOT_AND_ALEX = {"mentions": frozenset({BOT, ALEX})}
 REPLY = {"parent_is_bot": True}
 PRIVATE = {"private": True}
 WAITED_FOR = {"waiting": {ALEX: (7, 9)}}
+ASKED = {"asked": True}                                    # by another program, through the bot's account
 ANSWERED = {"answered": {ALEX: NOW - 60}}
 QUIET = {"quiet_until": NOW + 1}
 
@@ -67,6 +68,10 @@ def decision(text, sender=ALEX, facts={}, is_filter=lambda text: text == "tasks"
     ("不用回复", ALEX, AT_BOT, "quiet"),
     ("quiet", ALEX, {}, "ignore"),
     ("is it quiet?", ALEX, AT_BOT, "ask"),
+    # as a reply of somebody who was asked, both can be the answer: "is the move done?", "shall I write to them?"
+    *[(text, ALEX, REPLY | question, "ask") for text in ("tasks", "不用回复") for question in (WAITED_FOR, ASKED)],
+    *[(text, SAM, PRIVATE | REPLY | {"waiting": {SAM: (7,)}}, "ask") for text in ("tasks", "不用回复")],
+    *[(text, ALEX, REPLY | AT_BOT | WAITED_FOR, kind) for text, kind in (("tasks", "tasks"), ("不用回复", "quiet"))],
     # 6. addressed
     ("is the page up?", ALEX, AT_BOT | QUIET, "ask"),
     ("is the page up?", ALEX, REPLY | WAITED_FOR, "ask"),
@@ -75,6 +80,11 @@ def decision(text, sender=ALEX, facts={}, is_filter=lambda text: text == "tasks"
     ("it is port 8080", ALEX, WAITED_FOR | ANSWERED, "answer"),
     ("it is port 8080", ALEX, WAITED_FOR | AT_SAM | QUIET, "answer"),
     ("it is port 8080", ALEX, {"waiting": {SAM: (7,), ALEX: ()}}, "ignore"),
+    *[("it is port 8080", ALEX, ASKED | more, "answer") for more in (
+        {}, ANSWERED, QUIET | ANSWERED, AT_SAM, REPLY | AT_SAM)],
+    ("it is port 8080", ALEX, ASKED | REPLY, "ask"),
+    ("it is port 8080", ALEX, ASKED | {"from_bot": True}, "ignore"),
+    ("stop", ALEX, ASKED, "answer"),                                   # and as a reply it is for the service to decide
     # 8. for someone else
     ("can you look?", ALEX, AT_SAM | ANSWERED, "ignore"),
     # 9. just answered
@@ -97,12 +107,23 @@ def test_first_rule_that_fits(text, sender, facts, kind):
     ("it is port 8080", WAITED_FOR, "answer", (7, 9)),
     ("同意", REPLY | {"waiting": {ALEX: (7,)}}, "approval", (7,)),             # yes to its question
     ("继续", REPLY | {"waiting": {ALEX: (7,)}}, "resume", (7,)),
-    ("tasks", AT_BOT | WAITED_FOR, "tasks", ()),
-    ("stop", AT_BOT | WAITED_FOR, "stop", ()),
+    ("tasks", AT_BOT | WAITED_FOR, "tasks", (7, 9)),
+    ("stop", AT_BOT | WAITED_FOR, "stop", (7, 9)),
+    ("quiet", AT_BOT | WAITED_FOR, "quiet", ()),
 ])
 def test_names_the_tasks_that_wait_for_the_sender(text, facts, kind, tasks):
     found = decision(text, ALEX, facts)
     assert (found.kind, found.tasks) == (kind, tasks)
+
+
+@pytest.mark.parametrize("text", ["it is port 8080", "同意", "继续", "停", "tasks"])
+@pytest.mark.parametrize("facts", [{}, REPLY, AT_BOT])
+def test_whatever_can_be_an_answer_says_so(text, facts):
+    """What says so is never left out, however old it is, and is judged before anything is made of it."""
+    assert not decision(text, ALEX, facts).awaited
+    for question in (ASKED, WAITED_FOR, ASKED | WAITED_FOR):
+        found = decision(text, ALEX, facts | question)
+        assert found.awaited and (found.asked, found.tasks) == ("asked" in question, (7, 9) * ("waiting" in question))
 
 
 def test_the_time_for_a_follow_up_can_be_set():
@@ -162,8 +183,8 @@ ASK, FOLLOWUP, IGNORE = (Decision(kind, f"why {kind}") for kind in ("ask", "foll
 ANSWER = Decision("answer", "why answer", (7,))
 
 
-def said(text, sender=ALEX, chat="oc_team", mentions=()):
-    return Message(f"om_{text}", chat, sender, text, NOW, frozenset(mentions))
+def said(text, sender=ALEX, chat="oc_team", mentions=(), after=0):
+    return Message(f"om_{text}", chat, sender, text, NOW + after, frozenset(mentions))
 
 
 def texts(batches):
@@ -219,12 +240,37 @@ def test_what_was_judged_before_stays_apart_from_all_that_means_something_else()
 
 
 @pytest.mark.parametrize("later, joins", [(10, True), (-10, True), (11, False), (-11, False), (8 * 3600, False)])
-def test_after_a_gap_only_what_was_written_together_joins(later, joins):
+@pytest.mark.parametrize("next", [IGNORE, ASK, ANSWER, FOLLOWUP])
+def test_after_a_gap_only_what_was_written_together_joins(later, joins, next):
     """A whole day is handed over within a second then."""
     pause = Pause(seconds=10)
-    pause.add(said("which port?"), ASK, 100)
-    assert pause.add(replace(said("good morning"), created=NOW + later), IGNORE, 100) is joins
-    assert len(pause.due(110)[0].messages) == 1 + joins
+    pause.add(said("which port?"), ANSWER, 100)
+    assert pause.add(said("good morning", after=later), next, 100) is (joins or next is not IGNORE)
+    batches = pause.due(110)
+    assert [len(batch.messages) for batch in batches] == ([2] if joins else [1] * (1 + (next is not IGNORE)))
+    assert batches == sorted(batches, key=lambda batch: batch.messages[0].created)
+
+
+def test_a_part_of_an_answer_joins_the_words_that_it_was_written_with():
+    """Two answers of one person arrive at once, with a remark after the second one."""
+    pause = Pause(seconds=10)
+    for text, after, one in (("8080 is open", 0, ANSWER), ("8081 is open", 7200, ANSWER), ("on the test host", 7205, IGNORE),
+                             ("lunch?", 9000, IGNORE)):
+        pause.add(said(text, after=after), one, 100)
+    assert texts(pause.due(110)) == [(ALEX, "oc_team", ["8080 is open"]),
+                                     (ALEX, "oc_team", ["8081 is open", "on the test host"])]
+
+
+def test_what_was_judged_alike_comes_back_together_however_far_apart_it_was_written():
+    pause, judged = Pause(seconds=10), replace(ASK, meant=("other", None))
+    pause.add(said("publish port 8080"), judged, 100)
+    pause.add(said("which services run?", after=60, sender=SAM), judged, 100)
+    pause.add(said("on the test host", after=600), judged, 100)
+    pause.add(said("call it web2", after=900), ASK, 101)    # it can answer nothing, so it is about the same
+    pause.add(said("8081 is open", after=901), replace(ANSWER, tasks=(), asked=True), 101)
+    assert texts(pause.due(111)) == [
+        (ALEX, "oc_team", ["publish port 8080", "on the test host", "call it web2"]),
+        (SAM, "oc_team", ["which services run?"]), (ALEX, "oc_team", ["8081 is open"])]
 
 
 def test_a_long_message_in_many_parts_stays_together():
@@ -256,6 +302,7 @@ def test_an_ignored_message_opens_nothing():
     ((FOLLOWUP, ANSWER), ANSWER),
     ((ANSWER, FOLLOWUP, IGNORE), ANSWER),
     ((FOLLOWUP, IGNORE), FOLLOWUP),
+    ((replace(ANSWER, asked=True), ASK), Decision("ask", "why ask", (7,), asked=True)),
 ])
 def test_a_batch_keeps_the_strongest_decision_and_all_tasks(given, kept):
     pause = Pause()

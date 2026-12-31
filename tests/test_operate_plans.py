@@ -153,8 +153,9 @@ def test_what_waits_for_approval_in_one_plan_is_not_free_in_another(world):
 def test_the_approver_has_to_name_what_runs_without_approval(world):
     world.registry["restart"].words = ("restart",)
     for number, (said, fields, state) in enumerate([
-            ("how is web doing?", {}, "proposed"), ("restart web", {}, "approved"),
-            ("restart web", {"asked_by": "ou_alex"}, "proposed"), ("restart web", {"mixed": True}, "proposed")]):
+            ("how is web0 doing?", {}, "proposed"), ("restart web1", {}, "approved"),
+            ("restart web2", {"asked_by": "ou_alex"}, "proposed"), ("restart web3", {"mixed": True}, "proposed"),
+            ("do not restart web4", {}, "proposed"), ("restart web4", {}, "proposed")]):
         plan = world.propose(said=said, **{"asked_by": "ou_sam"} | fields, operations=[
             {"name": "restart", "args": {"service": f"web{number}"}}])
         assert plan.state == state

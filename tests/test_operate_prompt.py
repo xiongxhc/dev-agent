@@ -115,7 +115,7 @@ def test_every_field_is_required_on_every_level(schema):
 
 def test_the_small_formats():
     assert list(MEANT_SCHEMA["properties"]) == ["meaning", "task", "why"]
-    assert MEANT_SCHEMA["properties"]["meaning"]["enum"] == ["not_for_me", "answer", "other"]
+    assert MEANT_SCHEMA["properties"]["meaning"]["enum"] == ["not_for_me", "answer", "answer_and_more", "other"]
     assert list(NOTES_SCHEMA["properties"]) == ["notes"]
     prompt = meant_prompt(bot="Dev Agent", messages=MESSAGES, waiting=["task 7 waits for Alex: which port?"])
     assert all(f"`{meaning}`" in prompt for meaning in MEANT_SCHEMA["properties"]["meaning"]["enum"])
@@ -181,6 +181,17 @@ def test_the_model_asks_for_words_when_it_gets_something_that_it_cannot_open():
     assert f"{marks}If somebody sends only that, say so and ask for words." in " ".join(first_prompt(**GIVEN).split())
     small = " ".join(meant_prompt(bot="Dev Agent", messages=MESSAGES, waiting=["task 7 waits for Alex"]).split())
     assert f"{marks}If the person you wait for sends only that, it is `other`." in small
+
+
+@pytest.mark.parametrize("made", [
+    lambda **more: first_prompt(**GIVEN, **more), lambda **more: next_prompt(now=NOW, messages=MESSAGES, **more),
+    lambda **more: meant_prompt(bot="Dev Agent", messages=MESSAGES, waiting=[], **more)])
+def test_what_was_written_later_comes_after_the_messages_and_only_when_there_is_something(made):
+    later = [("Alex", Message("m3", "c1", "ou_alex", "no, wait", 1_800_000_120))]
+    prompt, plain = made(later=later), made()
+    assert [row["text"] for row in rows(prompt, "name", "id", "time", "text")] == [NASTY, "\u4f60\u597d", "no, wait"]
+    assert "takes back" in prompt.partition("This was written after that.")[2] and "written after that" not in plain
+    assert made(later=[]) == plain
 
 
 def test_what_was_written_in_pieces_is_judged_together():

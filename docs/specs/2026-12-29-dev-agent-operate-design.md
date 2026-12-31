@@ -24,8 +24,8 @@ One person is the approver. The configuration names this person by account ID.
 - Anyone in an enabled group can ask the bot for work or a status.
 - It continues a task when the message it was waiting for arrives, with or without an @mention.
 - It writes code and offers it as a pull request.
-- It changes nothing live until the approver approves the exact plan in the chat, or asks for a restart in
-  their own words.
+- It changes nothing live until the approver approves the exact plan in the chat, or orders exactly that
+  restart.
 - It keeps one overall task list for everything that comes up in the chats, whoever does it.
 - It keeps its place across restarts, days and different message threads.
 - The approver's own coding session can see what it did and what it is waiting for.
@@ -124,7 +124,7 @@ anything else, the bot can only choose from a fixed list:
 |---|---|
 | Check a listed service, port or address | Not needed |
 | Open a pull request with the shown changes | Needed, unless the approver made the request |
-| Restart a listed service that is already running | Needed, unless the approver asked for it in their own words |
+| Restart a listed service that is already running | Needed, unless the approver's message says nothing but that |
 | Merge that pull request | Always |
 | Publish one port of a listed service to a fixed target | Always |
 | Take down a port the bot published | Always |
@@ -230,7 +230,8 @@ Sam:  @Bot approve 7a
 - A plan can contain a wait. The named person's answer then continues the approved plan. If the
   answer changes any operation, a new plan is needed.
 - A plan takes its changes with it. When it is rejected, has ended or was stopped, the next work
-  starts from fresh files, so a rejected change cannot get into a later pull request.
+  starts from fresh files, so a rejected change cannot get into a later pull request. When that happens
+  while the model works on the next plan, that one is not shown. The model hears why and makes it again.
 - Nothing that was approved is taken back before the approver agrees. While a newer plan of the same
   task waits for approval, the approved one stays where it is. If the newer one is approved, the older
   one is taken back first, and only when that worked does the newer one start. If it is rejected or
@@ -238,11 +239,24 @@ Sam:  @Bot approve 7a
 - Every model turn works for one person, the sender of the messages that started it, and that
   person's rights decide what needs approval. What others wrote is background. If Alex asks for a
   restart while Sam asks for the status, these are two turns, and Alex's restart needs approval.
-- An operation that is free for the approver can name words, for a restart `restart` or `reboot`. One of
-  them has to be in what the approver wrote, otherwise it needs approval too. A new conversation has the
-  words of all the others in its prompt, and what the model makes of them decides nothing. A quote, code
-  and crossed-out words do not count, and neither does a message that is more than 30 minutes old. While
-  the same operation waits for approval in another plan, it needs approval here too.
+- An operation that is free for the approver can name words, for a restart `restart` or `reboot`. Then it
+  is free only for an exact order: the message has the form "please restart web and mail now", with one of the
+  words, the names of exactly what the plan does it to, and around them nothing but words like "please" and
+  "now". The plan holds nothing else either, because a question in front could put the restart off for days. A
+  new conversation has the words of all the others in its prompt, and what the model makes of a text decides
+  nothing. Looking only for the word would let "do not restart web" and "restart mail" start a restart of web.
+- An order does not count when it is more than 30 minutes old, was edited or recalled, was partly said to
+  somebody else, or is not the last thing that the approver wrote in that chat. It does not count either as a reply
+  to anything but a message of the bot itself, or as the answer to another program: what it quotes can hold a
+  condition, and another program acts on its answer by itself. For an hour after another program has written to
+  the approver through the same app, no order without such a reply counts: it can be for that program. While the same
+  operation waits for approval in another plan, it needs approval here too.
+- All this is looked at once more before the plan begins, because the order can wait behind other work or a
+  restart of the process. If it does not stand any more, the plan ends and the bot says so. While the chat
+  cannot be read, nothing begins, and after 30 minutes the plan ends.
+- Two limits stay. What the approver wrote earlier in a message of its own, such as "not before Alex says so", does
+  not hold up a later "restart web". And the first reply in a topic does not say what it
+  replies to, so the message that began the topic is not looked at either.
 - The report of a plan that needed no approval begins with a line that does not come from the model:
   "Plan 7a, asked by Sam, ran without approval: Restart web."
 - Once someone else had a turn in a conversation with the model, every operation in it needs approval,
@@ -305,21 +319,39 @@ dropped before they are stored. A message makes it call the model only when:
 
 - someone @mentions it or replies to it;
 - a person it is waiting for writes in that group;
-- the person it just answered writes again within 5 minutes, without an @mention;
 - another program asked its sender something through the same app in the last three days, and the answer
-  is not there yet.
+  is not there yet;
+- someone writes again within 5 minutes after their request or after its answer, without an @mention.
 
 In all but the first case a small check first asks whether the message is meant for it. If not, it
-stays silent.
+stays silent. The check also comes first when the sender was asked something and mentions the bot or
+replies to it, otherwise the question would stay open.
 
-- Messages one person sends in quick succession are read together, after a 10-second pause. Messages
-  from different people are never combined.
+The bot's own questions and those of other programs follow the same rules, because for people it is one
+bot. An answer is heard at any age up to a week, in quiet time, and when it mentions somebody else.
+
+- Messages one person sends in quick succession are read together, after a 10-second pause. What was
+  written further apart is read one by one, also when it arrives at once after the process was away, so a
+  later remark is never taken for the answer. Messages from different people are never combined.
+- What was written after a message, before the bot reads it, has a place of its own in the prompt. An
+  answer or a wish that was taken back by then is not acted on.
+- When its turn comes, a message is looked at in the chat once more, and so is what the same person wrote after
+  it and what of theirs is not finished. What was recalled by then is left out, and what was changed counts as it
+  stands then, in every later prompt too. Feishu tells a bot about neither. When an answer is recalled before the
+  work on it is done, its question is open again. A request that was changed into `stop` stops everything, any
+  other command has to be a new message.
+- One message is the answer for one task. When more is open for the same person, the bot says what, unless only
+  other programs have asked them. When it cannot tell which task was meant, it notes none and says so.
+- A reply to the bot by somebody who was asked something is `tasks` or `quiet` only with a mention of the bot.
+  "任务 完成" and "不用回复" can be the answer.
+- Nobody can tell a notice of another program from a question without the model. So one that mentions
+  somebody costs a small check for each of their messages, for three days at most.
 - `stop`, approvals and `tasks` are handled at once, without the pause and also while a turn is
   running.
 - A message that @mentions someone else and not the bot is not for it, unless it is the answer it waits
   for.
-- If someone tells it to be quiet, it reacts only to @mentions and to answers it waits for in that
-  group for the rest of the day.
+- If someone tells it to be quiet, it reacts only to @mentions, to replies to it and to
+  answers it waits for in that group for the rest of the day.
 - It records why it spoke or stayed silent, so a wrong decision can be explained and corrected.
 - It replies in the language of the message, starts with the content, and adds no line that says for
   whom it writes.
@@ -330,9 +362,13 @@ stays silent.
   repeated blindly.
 - A message that cannot be saved is not confirmed, so Feishu sends it again.
 - Requests that are more than a day old when it reads them are not acted on, and it says so once.
+  Answers to open questions are. Only the model can tell the two apart, so it reads all that somebody wrote
+  who still has to answer. What they ask for beside the answer needs approval at that age.
 - If the model, its login or GitHub fails, the bot says once that it cannot go on and why. It tries
   again by itself, after 5, 15 and 60 minutes and then every hour, and gives up after a day or after three
-  more failures while other work goes through. It does not switch models.
+  more failures while other work goes through. What it could not even judge can be an answer, so that is tried for
+  the whole day. Each message has its own next try, and only one is tried at a
+  time, so an outage costs one call for each try and one for each new message. It does not switch models.
 - A task gets 20 model turns and a day 60. At the limit the bot says so. It goes on by itself the next
   day, and with the task after `resume 7`.
 

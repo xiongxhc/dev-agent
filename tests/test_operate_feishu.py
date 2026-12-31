@@ -8,6 +8,7 @@ import sys
 import time
 import traceback
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from datetime import datetime, timezone
 from urllib.parse import parse_qs, urlsplit
 
@@ -771,6 +772,31 @@ def test_an_id_that_would_lead_to_another_path_is_refused(value):
         with pytest.raises(FeishuError):
             chat.send("oc_group", "hi", key="k", reply_to=value)
     assert server.requests == []
+
+
+def test_a_changed_text_comes_without_its_paragraphs():
+    """Only a text that was changed has them."""
+    def text(content):
+        return parse_item(item({"text": content}, updated=True, update_time="1609073160000"), bot="ou_bot", tenant="ours").text
+    assert text("<p>stop</p>") == "stop" and text("<p>one line</p><p>the next</p>") == "one line\nthe next"
+    assert text("a <p> in the middle") == "a <p> in the middle"
+
+
+READ = parse_item(item({"text": "8080 is open"}), bot="ou_bot", tenant="ours")
+CHANGED = {"updated": True, "update_time": "1609073160000"}
+
+
+@pytest.mark.parametrize("answer, now", [
+    (ok(items=[item({"text": "8080 is open"})]), READ),
+    (ok(items=[item({"text": "<p>not yet</p>"}, **CHANGED)]), replace(READ, text="not yet", edited=True)),
+    (ok(items=[item({"text": "8080 is open"}, deleted=True)]), None), (ok(items=[]), None),
+    *[(refused(code), None) for code in (230011, 230019, 230050, 230110, 230111)],
+    (refused(230002), READ), (refused(99991400), READ), (requests.ReadTimeout("slow"), READ), (ok(items=None), READ)],
+    ids=lambda value: None)
+def test_a_message_as_it_stands_now(answer, now):
+    """Only a clear answer that it is gone counts as one. An outage takes back nothing."""
+    chat, _ = connect(answer)
+    assert chat.current(READ) == now
 
 
 def test_since_without_messages_and_since_that_is_refused():

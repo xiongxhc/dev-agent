@@ -7,6 +7,7 @@ in through the registry.
 import re
 import time
 import traceback
+import unicodedata
 from collections.abc import Callable, Iterable
 from pathlib import Path
 from threading import Lock
@@ -18,6 +19,12 @@ from devagent.operate.store import Store
 
 # Two threads that go on with the same plan would check and undo each other's half-done steps.
 _ONE_AT_A_TIME = Lock()
+
+# What can stand around an order, and between the names in it. Any other word can turn it around, put it off or be about
+# something else: "not", "tonight", "if", "the log of".
+_BEFORE = r"(?:(?:please|pls|just|now|can you|could you|请你?|帮我|麻烦|现在|马上|立即|立刻)[, ]*)*"
+_AFTER = (r"(?:[, ]*(?:please|pls|right now|now|immediately|asap|again|thanks|thank you|谢谢|现在|马上|立即|立刻|一下|下|吧))*")
+_AND = r" ?(?:, ?and |,|、|和| and | & ) ?"
 
 
 class Failed(Exception):
@@ -33,8 +40,9 @@ class Operation(Protocol):
     about: str                             # goes into the model's instructions: what it does, and
                                            # every argument with its possible values
     approval: str                          # "never", "unless_approver", "always"
-    words: Iterable[str]                   # with "unless_approver": one of them has to be in what the approver
-                                           # wrote, or it needs approval too. Empty when any words will do
+    words: Iterable[str]                   # with "unless_approver": it is free only when the approver wrote an order
+                                           # and nothing else, one of these words and what its one argument says,
+                                           # such as "restart web". Empty when any words will do
     stage: int                             # 0 anywhere, 1 pull request, 2 live change, 3 merge,
                                            # 4 message
     limit: float                           # seconds it may wait, after that it has failed
@@ -88,12 +96,42 @@ def check_plan(plan: Plan, registry: dict[str, Operation]) -> None:
 
 def needs_approval(plan: Plan, registry: dict[str, Operation], *, asked: str | None) -> bool:
     """`asked` holds the approver's own words when the plan comes from them, and is None for everybody else."""
-    def free(operation: Operation) -> bool:
-        if operation.approval != "unless_approver" or asked is None:
-            return operation.approval == "never"
-        return not operation.words or any(word.casefold() in asked.casefold() for word in operation.words)
+    found = _operations(plan, registry)
+    limited = [operation for operation, _ in found if operation.approval != "never"]
+    if asked is None or any(operation.approval != "unless_approver" for operation in limited):
+        return bool(limited)
+    # With another operation beside it the plan is not what was ordered: a question first can put it off for days.
+    return any(operation.words for operation in limited) and not (
+        all(operation.words for operation, _ in found) and _is_order(asked, found))
 
-    return not all(free(operation) for operation, _ in _operations(plan, registry))
+
+def _is_order(text: str, wanted: list[tuple[Operation, dict]]) -> bool:
+    """Whether this is an order for all of these and nothing else, such as "please restart web and mail now".
+
+    It has to have this form. Looking for words that turn it around would miss the next one: a model reads what people
+    mean, so its mistake or a text that it was given could turn "do not restart web" into a restart of web."""
+    words, args = wanted[0][0].words, [args for _, args in wanted]
+    if any(operation is not wanted[0][0] for operation, _ in wanted) or any(len(each) != 1 for each in args):
+        return False                       # nothing says which word or which value belongs to what
+    names = sorted({value for each in args for value in each.values()}, key=len, reverse=True)
+    name = "|".join(rf"`{_term(each)}`|{_term(each)}" for each in names)
+    kind = "|".join(["服务", *(f"{re.escape(key)}s?" for key in args[0])])
+    all = rf"(?:the )?(?:{name})(?:{_AND}(?:the )?(?:{name}))*(?: ?(?:{kind}))?"
+    english, chinese = ("|".join(_term(word) for word in words if word.isascii() is english) or "(?!)"
+                        for english in (True, False))
+    order = rf"(?:{english}) {all}|(?:{chinese})(?: ?一?下)? ?{all}|(?:把 ?)?{all} ?(?:{chinese})"
+    # The sign after a mention is left when the mention is gone: "@bot, restart web".
+    text = re.sub(r"\s+", " ", unicodedata.normalize("NFKC", text).casefold()).strip(" ,:")
+    said = [re.sub("[-_ `]", "", each) for each in re.findall(name, text)]
+    return bool(re.fullmatch(rf"{_BEFORE}(?:{order}){_AFTER} ?[.。!]*", text)) and sorted(said) == sorted(
+        re.sub("[-_ ]", "", each.casefold()) for each in names)
+
+
+def _term(text: str) -> str:
+    """A pattern for a name as people write it, "web-proxy" also as "web proxy", and not inside of another word."""
+    parts = re.split(r"[-_\s]+", unicodedata.normalize("NFKC", text).casefold())
+    return r"(?<![a-z0-9])" * parts[0][:1].isascii() + r"[-_ ]?".join(map(re.escape, parts)) + (
+        r"(?![a-z0-9])" * parts[-1][-1:].isascii())
 
 
 def _operations(plan: Plan, registry: dict[str, Operation]) -> list[tuple[Operation, dict]]:

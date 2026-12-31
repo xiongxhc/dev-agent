@@ -1,7 +1,7 @@
 """What the bot does with a message, and the pause before it reads what one person wrote."""
 
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, replace
 
 from .approval import parse_command, says
@@ -12,6 +12,11 @@ _QUIET = "quiet|be quiet|安静|别说话|不用回复"
 _STOPS = (r"(?:please[\s,]+)?stop(?:[\s,]+(?:now|everything|all|(?:task |plan )?([0-9]{1,6}[a-z]?)))?"
           r"(?:[\s,]+(?:please|now))*|请?先?(?:停一下|停下|停止|停|暂停)")
 _ORDER = ("ask", "answer", "followup", "ignore")       # in a batch, the one further left wins
+
+
+def strongest(kinds: Iterable[str]) -> str:
+    """What several messages of one person are together."""
+    return min((kind for kind in kinds if kind in _ORDER), key=_ORDER.index, default="ignore")
 
 
 @dataclass(frozen=True)
@@ -31,8 +36,14 @@ class View:
 class Decision:
     kind: str                              # one of _ORDER, or approval, stop, resume, tasks, quiet
     reason: str                            # for the log, never text from the chat
-    tasks: tuple[int, ...] = ()            # that wait for the sender, if this may be the answer
+    tasks: tuple[int, ...] = ()            # that wait for the sender
     meant: tuple = ()                      # what it means and for which task, once that was judged
+    asked: bool = False                    # another program asked the sender something
+
+    @property
+    def awaited(self) -> bool:
+        """Whether this may be the answer to an open question, whoever asked it. Such a message is never left out."""
+        return self.asked or bool(self.tasks)
 
 
 def decide(m: Message, view: View, *, is_filter: Callable[[str], bool],
@@ -52,36 +63,41 @@ def decide(m: Message, view: View, *, is_filter: Callable[[str], bool],
                  "replies to the bot" if view.parent_is_bot else "")
     others = m.mentions - {view.bot}
     tasks = view.waiting.get(m.sender, ())
+
+    def may_answer(kind: str, reason: str) -> Decision:
+        return Decision(kind, reason, tasks, asked=view.asked)
+
     # Who mentions someone else speaks to them and gives no command.
     command = None if others else parse_command(m.text)
     if command:
         reason = addressed or "from the approver"
         if command.kind == "stop" and (addressed or by_approver):
-            return Decision("stop", reason)
+            return may_answer("stop", reason)
         # 同意 2 picks an option in a discussion, only 同意 2a can be a plan
         names_plan = command.name is not None and not command.name.isdigit()
         if command.kind in ("approve", "reject") and (addressed or by_approver and names_plan):
-            return Decision("approval", reason, tasks)
+            return may_answer("approval", reason)
         if command.kind == "resume" and addressed:
-            return Decision("resume", reason, tasks)
+            return may_answer("resume", reason)
     if addressed:
-        if is_filter(m.text):
-            return Decision("tasks", addressed)
-        if not others and says(_QUIET, m.text):
-            return Decision("quiet", addressed)
+        # As a reply of somebody who was asked, "任务 完成" and "不用回复" are answers. With a mention they are not.
+        if view.bot in m.mentions or not (view.parent_is_bot and (tasks or view.asked)):
+            if is_filter(m.text):
+                return may_answer("tasks", addressed)
+            if not others and says(_QUIET, m.text):
+                return Decision("quiet", addressed)
         # A quote is the usual way to point at a message. With a mention of somebody else it is said to them.
         if not others or addressed != "replies to the bot":
-            return Decision("ask", addressed, tasks)
-    if tasks:
-        return Decision("answer", "a task waits for the sender", tasks)
+            return may_answer("ask", addressed)
+    if tasks or view.asked:
+        return may_answer("answer", "a task waits for the sender" if tasks else
+                          "another program asked the sender through the bot")
     if others:
         return Decision("ignore", "mentions someone else")
     if m.created - view.answered.get(m.sender, float("-inf")) <= followup_seconds:
         if m.created < view.quiet_until:
             return Decision("ignore", "follow-up in quiet time")
         return Decision("followup", "the bot just answered the sender")
-    if view.asked:
-        return Decision("followup", "another program asked the sender through the bot")
     return Decision("ignore", "not for the bot")
 
 
@@ -98,44 +114,56 @@ class Batch:
     chat_id: str
     decision: Decision
     messages: list[Message]
+    last: float = 0.0                      # when the last of them came
 
 
 class Pause:
-    """Keeps what one person writes in one chat together until they pause. What was judged at an earlier try stays apart
-    from all that was judged differently or can answer another question.
+    """Keeps what one person writes in one chat together until they pause. After a gap a whole day can arrive at once, so
+    what counts is when it was written.
+
+    What was judged at an earlier try comes back together, however far apart it was written. It takes along what can
+    answer no question, and stays apart from all else.
 
     The listener adds and the service takes what is due, each on its own thread.
     """
 
     def __init__(self, seconds: float = 10):
         self.seconds = seconds
-        self._open: dict[tuple[str, str, tuple], tuple[float, Batch]] = {}
+        self._open: list[Batch] = []
         self._lock = threading.Lock()
 
     def add(self, m: Message, decision: Decision, now: float) -> bool:
         """False when an ignored message has no open batch to join, or is for someone else."""
-        key = m.sender, m.chat_id, decision.meant
         with self._lock:
-            if not (decision.tasks or decision.meant):     # it can answer no question, so it goes with what is there
-                key = next((other for other in self._open if other[:2] == key[:2]), key)
-            _, batch = self._open.get(key) or (now, Batch(m.sender, m.chat_id, decision, []))
-            # After a gap a whole day can arrive at once, so what counts is when it was written. An ignored message
-            # never mentions the bot, so any mention is someone else.
-            near = any(abs(m.created - each.created) <= self.seconds for each in batch.messages)
-            if decision.kind == "ignore" and (not near or m.mentions):
-                return False
+            batch = next((each for each in self._open if self._belongs(m, decision, each)), None)
+            if batch is None:
+                if decision.kind == "ignore":
+                    return False
+                batch = Batch(m.sender, m.chat_id, decision, [])
+                self._open.append(batch)
             strongest = min(batch.decision, decision, key=lambda d: _ORDER.index(d.kind))
             tasks = dict.fromkeys(batch.decision.tasks + decision.tasks)       # each one once
-            batch.decision = replace(strongest, tasks=tuple(tasks))
+            batch.decision = replace(strongest, tasks=tuple(tasks), asked=batch.decision.asked or decision.asked)
             if m not in batch.messages:
                 batch.messages.append(m)
-            self._open[key] = now, batch
+            batch.last = now
             return True
 
+    def _belongs(self, m: Message, decision: Decision, batch: Batch) -> bool:
+        if (m.sender, m.chat_id) != (batch.sender, batch.chat_id):
+            return False
+        near = any(abs(m.created - each.created) <= self.seconds for each in batch.messages)
+        if decision.kind == "ignore":      # it never mentions the bot, so any mention is someone else
+            return near and not m.mentions
+        if decision.meant or batch.decision.meant:
+            return decision.meant == batch.decision.meant or not (decision.meant or decision.awaited)
+        return near
+
     def due(self, now: float) -> list[Batch]:
+        """The batches whose writers have paused, the oldest words first."""
         with self._lock:
-            keys = [key for key, (last, _) in self._open.items() if now - last >= self.seconds]
-            found = [self._open.pop(key)[1] for key in keys]
+            found = [batch for batch in self._open if now - batch.last >= self.seconds]
+            self._open = [batch for batch in self._open if now - batch.last < self.seconds]
         for batch in found:                # what failed before joins at the end
             batch.messages.sort(key=lambda m: m.created)
-        return found
+        return sorted(found, key=lambda batch: batch.messages[0].created)

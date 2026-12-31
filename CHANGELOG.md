@@ -373,9 +373,14 @@ designs live in [`docs/specs/`](docs/specs/). ✅ shipped · ◐ partial · ⬜ 
 - **Chat service** *(2026-12-30)*. `devagent/operate/` lets a Feishu bot carry out agreed work on the
   machine it runs on. It reads the enabled groups, keeps one task list, writes code and opens pull
   requests. It changes something live only after one person, the approver, approved exactly that plan
-  or asked for a restart in their own words.
+  or ordered exactly that restart.
   - How it is kept in: the service has the keys and no model. The model runs as a second Linux user, in
     Codex's sandbox, without these keys and without a network for its commands. What it can change
     outside comes from a fixed list, and each of these operations has a check and an undo.
+  - An outside review before the first start found six faults, corrected on 2026-12-31. A restart was free
+    when the word stood anywhere in what the approver wrote, now only for an exact order. Answers to
+    questions of other programs could be missed after a day away or with a mention of somebody else, and
+    messages written hours apart were read as one. Every awaited answer now follows one set of rules, and a
+    test tries them in 147 combinations.
   - Tested with the real model and in a Linux container. The first trial with people is still ahead.
   - How to set it up: [README](README.md#chat-service).

@@ -28,10 +28,12 @@ class Work:
     key: str                               # of the message that ends it
     session: Session
     read: bool = False                     # the model has got the messages
+    for_other: bool = False                # they answer another program, which acts on that by itself
     looks: int = 0
     rejections: int = 0
     switched: bool = False
     added: Task | None = None              # the first one that the last answer put on the list for the bot
+    plan: str = ""                         # the open plan of the task when the model was asked last
     refused: list[str] = field(default_factory=list)      # changes that do not count, for the people
 
 

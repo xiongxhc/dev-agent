@@ -19,16 +19,17 @@ from devagent.operate.calls import CHECK, Calls, Paused
 from devagent.operate.config import Config, Extensions, Repository
 from devagent.operate.context import Context
 from devagent.operate.entries import CLOSED, Entries, Work
-from devagent.operate.feishu import FORMATTING_LOST, Feishu
+from devagent.operate.feishu import Feishu, FeishuError
 from devagent.operate.folders import Folders, session_of
 from devagent.operate.github import GitHub
 from devagent.operate.operations import Failed, Outcome, Waiting
 from devagent.operate.outbox import Outbox
 from devagent.operate.plans import Plans
-from devagent.operate.prompt import MEANT_SCHEMA, NOTES_SCHEMA, meant_prompt, next_prompt, review_prompt
+from devagent.operate.prompt import (ANSWERS, MEANT_SCHEMA, NOTES_SCHEMA, meant_prompt, next_prompt, review_prompt,
+                                     shown_time)
 from devagent.operate.records import Message, Plan, Rejected, Session, Task
 from devagent.operate.speak import Batch
-from devagent.operate.store import Store
+from devagent.operate.store import OPEN_PLAN_STATES, Store
 from devagent.operate.worker import ACTION_SCHEMA, SessionLost, Turn, Worker, WorkerError, secret_like
 
 log = logging.getLogger(__name__)
@@ -36,9 +37,7 @@ log = logging.getLogger(__name__)
 _LOOKS, _REJECTIONS = 6, 3                 # for what one person wrote
 _RESULT = 8000                             # characters of what a look finds
 _OLD = 30 * 60                             # seconds after which the approver's word starts nothing by itself
-# A block of code, a quote up to the next empty line as Markdown shows it, code in a line, crossed out words.
-_NOT_OWN = re.compile(r"^ *(`{3,}|~{3,}).*?(?:^ *\1|\Z)|^ *>.*?(?:\n\s*\n|\Z)|(?<!`)(`+)(?!`).+?(?<!`)\2(?!`)|~~.+?~~",
-                      re.M | re.S)
+_SHORT = 120                               # characters of a question that is only named
 
 
 class _Stopped(Exception):
@@ -63,6 +62,7 @@ class Turns:
         self.context = Context(config, store, feishu, plans, extensions, self.folders.editable)
         self.running: int | None = None    # the task that the model works for at this moment
         self.went = 0.0                    # when the work on a message last came to its end
+        self.checked = 0.0                 # and when a small check did
         self._signs: dict[str, str | None] = {}    # message -> the reaction on it, None before it is there
         self._signing = Lock()
         self._batches = 0
@@ -84,18 +84,35 @@ class Turns:
     def batch(self, batch: Batch) -> bool:
         """Works on what one person wrote. The messages are in the store already. True when it is tried again."""
         last, work, self._batches = batch.messages[-1], None, self._batches + 1
+        first = not batch.decision.meant
         try:
             meaning, task = self._meaning(batch)
-            if meaning == "not_for_me" or meaning == "answer" and self._continues(batch, task):
+            if meaning == "not_for_me":
+                self.store.leave_out(batch.messages)       # the question that it answers can still come with a poll
+                return False
+            self.wrote(last)
+            answers = meaning in ANSWERS
+            if answers and task is None and not self.context.asked(last) and self._say_open(batch):
+                if meaning == "answer":
+                    return False           # it counts when they say which one they mean
+                answers = False
+            plan = self._continues(batch, task) if answers else ""
+            if plan and meaning == "answer":
+                self._hears(batch.sender, batch.chat_id, self.store.session_for_task(task))
                 return False
             private = last.private or batch.chat_id == self.store.get("private_chat")
             work = Work(batch.sender, batch.chat_id, private, batch.messages, f"{last.id}:answer",
-                        self._session(batch, task))
+                        self._session(batch, task), for_other=answers and task is None)
+            if first:                      # what they add while this is at work, too, but not at every later try
+                self._hears(work.person, work.chat_id, work.session)
+            if plan:
+                self.folders.note(work.session, f"Plan {plan} had asked for this answer and goes on by itself. Do only "
+                                  "what is wanted besides.")
             with self._typing(last):
                 self._open(work, work.session)
                 self._go_on(work)
-            if (meaning, task) == ("answer", None):
-                self.context.settle(last)
+            if answers and task is None:
+                self._say_open(batch, over=self.context.settle(batch.messages))
             self.went = self.clock()
         except _Stopped:
             log.info("Message %s: stopped", last.id)
@@ -110,37 +127,58 @@ class Turns:
 
     def _say_later(self, batch: Batch, work: Work | None, error: Exception) -> None:
         """One message for each batch that says why it does not go on now. Without `work` the small check failed: then
-        only somebody hears it whom a task waits for, everybody else may as well talk to other people."""
+        whoever wrote to the bot hears it, and somebody who was asked something, once for each question. Everybody else
+        may as well talk to other people."""
         limit, reason, waiting = isinstance(error, Paused), str(error), self._waiting(batch)
         tomorrow = ", at the latest tomorrow" if limit and not isinstance(error.task, int) else ""
+        to_bot = work or batch.decision.kind == "ask"
         if work:
             self._stands(work, "working", f"paused: {error}")
+        if to_bot:
             begin, end = "I cannot go on at the moment.", "I try again by myself, nobody has to write again."
             if limit:
                 begin, end = "", f"I go on by myself as soon as I have calls again{tomorrow}."
-        elif waiting:
-            begin = f"I cannot read at the moment whether this answers my question for task {waiting[0]}."
+        elif waiting or self.context.asked(batch.messages[-1]):
+            task = f" for task {waiting[0]}" if waiting else ""
+            begin = f"I cannot read at the moment whether this answers my question{task}."
             end, reason = f"I look at it again as soon as I can{tomorrow}.", reason * limit
         else:
             return
-        mention = [] if work else [batch.sender]
-        if limit and not self.promised(batch) and self.calls.first_time(error.task):
+        mention, key = [] if to_bot else [batch.sender], _later(batch) if to_bot else self._unread(batch)
+        if limit and not self._is_said(key) and self.calls.first_time(error.task):
             mention.append(self.config.approver.id)        # only they can lift it
-        self._say_why(batch, begin, reason, end, key=_later(batch), mention=dict.fromkeys(mention),
+        self._say_why(batch, begin, reason, end, key=key, mention=dict.fromkeys(mention),
                       session=work and work.session.id)
 
     def _say_over(self, batch: Batch, work: Work | None, error: Exception) -> None:
-        """Says that this is not tried again, to whoever heard that it would be or had written to the bot: with `work`
-        that is certain."""
+        """Says that this is not tried again, to whoever had written to the bot. Of other words nobody knows whether
+        they were for it, so whoever was asked something hears it once for each question."""
         if work:
             self._stands(work, "planned", f"not finished: {error}")
-        if work or self.promised(batch) or self._waiting(batch):
+        if work or batch.decision.kind == "ask":
             self._say_why(batch, "I could not finish this.", str(error), "Mention me and ask again.",
                           key=f"{batch.messages[-1].id}:answer")
+        elif self.promised(batch) or self._waiting(batch) or self.context.asked(batch.messages[-1]):
+            self._say_why(batch, "I could not read whether this is the answer to my question.", str(error),
+                          "If it is, mention me and write it again.", key=f"{self._unread(batch)}:over")
 
     def promised(self, batch: Batch) -> bool:
         """Whether somebody was told that this is tried again."""
-        return bool(self.store.sent(_later(batch))) or self.outbox.kept(_later(batch))
+        return self._is_said(_later(batch)) or self._is_said(self._unread(batch))
+
+    def _is_said(self, key: str) -> bool:
+        return bool(self.store.sent(key)) or self.outbox.kept(key)
+
+    def questions(self, batch: Batch) -> str:
+        """Names the questions that these messages may answer. Most of what people write after a question is small talk,
+        so some texts are said once for each question and not under every message."""
+        tasks = dict.fromkeys([*batch.decision.tasks, *self._waiting(batch)])
+        return " ".join([*(str(self.store.wait(task, batch.sender).asked) for task in tasks),
+                         *(each.id for each in self.context.asked(batch.messages[-1]))])
+
+    def _unread(self, batch: Batch) -> str:
+        """The key of the message that nobody can read these at the moment."""
+        return f"later:{batch.chat_id}:{batch.sender}:{self.questions(batch)}"
 
     def _stands(self, work: Work, state: str, next: str) -> None:
         """Puts on the list how the bot's own task stands. With a plan or an open question it says that already."""
@@ -249,57 +287,94 @@ class Turns:
     # is it meant for the bot
 
     def _meaning(self, batch: Batch) -> tuple[str, int | None]:
-        """not_for_me, answer or other, and the task that waits for the sender if it is about one. What was
-        addressed to the bot is never not_for_me. It is judged once, every later try keeps to that."""
-        kind, tasks = batch.decision.kind, batch.decision.tasks
-        if kind == "ask" and not tasks and not batch.decision.meant:
+        """How it is meant, and the task that waits for the sender if it is about one. What was addressed to the bot is
+        never not_for_me. It is judged once, every later try keeps to that."""
+        kind, last, sender, chat_id = batch.decision.kind, batch.messages[-1], batch.sender, batch.chat_id
+        tasks, asked = self._waiting(batch), self.context.asked(last)
+        if kind == "ask" and not (batch.decision.tasks and tasks or asked or batch.decision.meant):
             batch.decision = replace(batch.decision, meant=("other", None))
         if batch.decision.meant:
             return batch.decision.meant
-        sender, chat_id = batch.sender, batch.chat_id
-        waiting = [f"Task {task}, asked {self.outbox.name(sender, chat_id)}: {self.store.wait(task, sender).what}"
-                   for task in self._waiting(batch)]
-        asked = self.context.asked(batch.messages[-1])
+        if kind == "answer" and not (tasks or asked or self._adds(batch)):
+            return "not_for_me", None      # only the question made it worth a look, and that is answered by now
+        name, waits = self.outbox.name(sender, chat_id), [self.store.wait(task, sender) for task in tasks]
+        waiting = [f"Task {wait.task}, asked {name} at {shown_time(wait.asked)}: {wait.what}" for wait in waits]
         # Without "No task" the model makes up a number for them, and that can be the one of a task.
-        waiting += [f"No task, asked {self.outbox.name(sender, chat_id)}: {each.text}" for each in asked]
+        waiting += [f"No task, asked {name} at {shown_time(each.created)}: {each.text}" for each in asked]
         only = tasks[0] if len(tasks) == 1 else None
         try:
             found = self._aside(meant_prompt(
                 bot=self.config.bot.name, waiting=waiting, together=len(batch.messages),
-                messages=self.context.said(chat_id, batch.messages, limit=10)), MEANT_SCHEMA)
-        except (Paused, WorkerError) as error:
-            log.warning("Message %s could not be checked: %s", batch.messages[-1].id, error)
-            if kind == "ask":
-                return "other", only       # the turn finds out itself what is wrong, and says it
+                messages=self.context.said(chat_id, batch.messages, limit=10, until=last.created),
+                later=self.context.later(last, people=True)), MEANT_SCHEMA)
+        except (Paused, WorkerError) as error:         # tried again: a turn without it could not note the answer
+            log.warning("Message %s could not be checked: %s", last.id, error)
             raise
-        log.info("Message %s is %s", batch.messages[-1].id, found["meaning"])
+        self.checked = self.clock()
+        log.info("Message %s is %s", last.id, found["meaning"])
         meant = "other", None
         if found["meaning"] != "not_for_me":
             # Without a task `other` can be a new request, and an answer one to another program.
-            task = found["task"] or (only if found["meaning"] == "answer" and not asked else None)
-            meant = found["meaning"], task if task in tasks else None
+            task = found["task"] if found["task"] in tasks else None
+            meant = found["meaning"], task or (only if found["meaning"] in ANSWERS and not asked else None)
         elif kind != "ask":
             return "not_for_me", None
         batch.decision = replace(batch.decision, meant=meant)
         self.judged(batch)
         return meant
 
+    def _adds(self, batch: Batch) -> bool:
+        """Whether these were written within some minutes after other words of this person that were for the bot."""
+        wrote = self.store.get(f"wrote:{batch.chat_id}", {}).get(batch.sender, -inf)
+        return batch.messages[0].created - wrote <= self.config.limits.follow_up_minutes * 60
+
     def _waiting(self, batch: Batch) -> tuple[int, ...]:
         return self.store.waits(batch.chat_id, batch.messages[-1].created).get(batch.sender, ())
 
-    def _continues(self, batch: Batch, task: int | None) -> bool:
-        """Notes the awaited answer. True when a plan asked for it and goes on, so nothing is left to say."""
-        if (task not in self._waiting(batch)
-                or not self.store.answer_wait(task, batch.sender, batch.messages[-1].id)):
-            return False                   # answered by an earlier message
+    def _continues(self, batch: Batch, task: int | None) -> str:
+        """Notes the awaited answer, and gives the plan that had asked for it and goes on now."""
+        last, wait = batch.messages[-1].id, self.store.wait(task, batch.sender) if task else None
+        if not wait or wait.answered_by != last:           # it is, when the process died right after that
+            if task not in self._waiting(batch):
+                return ""
+            self.store.set(f"answer:{task}:{batch.sender}", [message.id for message in batch.messages])
+            if not self.store.answer_wait(task, batch.sender, last):
+                return ""                  # answered by an earlier message
         batch.decision = replace(batch.decision, meant=("other", task))        # it answers no newer question as well
+        self._say_open(batch, task)
         question = self.store.wait(task, batch.sender).what
         for plan in self.store.plans("waiting"):
             if plan.task == task and any(item["args"].get("what") == question for item in plan.operations):
                 self.run_plan(plan.name)
-                return True
+                return plan.name
         self._waits_or(task, "working", "")
-        return False
+        return ""
+
+    def ask_again(self, message_id: str) -> int | None:
+        """This answer was recalled before anything came of it: opens its question again, and gives the task. The question
+        of a plan is over, the plan went on."""
+        wait = self.store.answered_with(message_id)
+        if not wait or wait.until < inf or self.store.task(wait.task).state in CLOSED:
+            return None
+        self.store.open_again(message_id)
+        self._waits_or(wait.task, "waiting", "")
+        return wait.task
+
+    def _say_open(self, batch: Batch, task: int | None = None, over: Iterable[Message] = ()) -> bool:
+        """Says what is still open for this person, if that is not only what other programs asked. An answer counts for
+        one `task`, for the questions of other programs that are `over`, or for none when nobody can tell which one it is
+        for. Whoever meant it for another one would wait in vain."""
+        last, tasks, asked = batch.messages[-1], self._waiting(batch), self.context.asked(batch.messages[-1])
+        if not tasks and not (asked and task):
+            return False
+        open = [f"task {each}: {self.store.wait(each, batch.sender).what}" for each in tasks]
+        begin = (f"I took this as the answer for task {task}." if task
+                 else f"I took this as the answer to {' and '.join(map(_quoted, over))}." if over
+                 else "I cannot tell for which task this is the answer.")
+        # Another program's can be a notice that needs no answer, so for those alone it is said once.
+        key = f"{last.id}:open" if tasks else f"open:{batch.sender}:{' '.join(each.id for each in asked)}"
+        return self._say(batch.chat_id, f"{begin} Still open for you is {'; '.join([*open, *map(_quoted, asked)])}", key=key,
+                         reply_to=last.id)
 
     def _waits_or(self, number: int, state: str, next: str) -> None:
         """Puts on the list for whom a task still waits, or this state when no question is open. While it has a plan,
@@ -316,14 +391,22 @@ class Turns:
     # sessions
 
     def answered(self, chat_id: str) -> dict[str, float]:
-        """Person -> when the bot last answered them in this chat."""
-        return {person: when for person, (when, _) in self._answers(chat_id).items()}
+        """Person -> when they last had to do with the bot in this chat: with its answer, with the begin of its work or
+        with the words that it is for."""
+        answers, wrote = self._answers(chat_id), self.store.get(f"wrote:{chat_id}", {})
+        return {person: max(answers.get(person, [0])[0], wrote.get(person, 0)) for person in answers | wrote}
+
+    def wrote(self, m: Message) -> None:
+        """Notes when words for the bot were written. After a gap that is long before the bot begins to work on them,
+        and what the same person added needs no mention then either."""
+        before = self.store.get(f"wrote:{m.chat_id}", {})
+        self.store.set(f"wrote:{m.chat_id}", before | {m.sender: max(m.created, before.get(m.sender, 0))})
 
     def _answers(self, chat_id: str) -> dict[str, list]:
         return self.store.get(f"answered:{chat_id}", {})
 
     def _session(self, batch: Batch, task: int | None) -> Session:
-        """The session of a quoted message, else of the task, else of the last try, else of the last answer to this
+        """The session of a quoted message, else of the task, else of the last try, else of the last work for this
         person, else a new one. One of another chat never counts: what was said there would come up here."""
         found = [self.store.session_of_sent(message.parent) for message in reversed(batch.messages) if message.parent]
         if task and (session := self.store.session_for_task(task)):
@@ -374,14 +457,16 @@ class Turns:
         that as information, so an `order` stands outside of it."""
         session, note = work.session, f"note:{work.session.id}"
         messages = [] if work.read and session.codex else self.context.messages(work)
+        later = self.context.later(work.messages[-1]) if messages and work.messages else []
         plan = self.context.plan_state(session.task) if messages and session.codex else None
         waits = self._questions(session.task) if messages and session.task else []
         asked = f"Questions of this task that are still open: {'; '.join(waits)}" if waits else None
-        told = "\n\n".join(filter(None, (self.store.get(note), result, plan and f"Plan {plan}", asked))) or None
+        told = "\n\n".join(filter(None, (self.store.get(note), result, self._ended(work), plan and f"Plan {plan}",
+                                         asked))) or None
         if session.codex:
-            prompt = next_prompt(now=self.clock(), messages=messages, result=told)
+            prompt = next_prompt(now=self.clock(), messages=messages, result=told, later=later)
         else:
-            prompt = self.context.first_prompt(work, messages, self.clock())
+            prompt = self.context.first_prompt(work, messages, later, self.clock())
             prompt += f"\n{next_prompt(result=told)}" if told else ""
         if work.person != self.config.approver.id:
             self.folders.remember(session, mixed=True)     # before the turn, one that fails can change files too
@@ -398,10 +483,17 @@ class Turns:
         work.read = True
         self.store.set(note, "")
         if messages:
-            self.store.set(f"seen:{session.id}", max(message.created for _, message in messages))
+            self.store.set(f"seen:{session.id}", max(message.created for _, message in messages + later))
         if isinstance(turn, Rejected):
             raise turn
         return turn.action
+
+    def _ended(self, work: Work) -> str:
+        """What became of the open plan of this task since the model was asked last, when it is not open any more."""
+        last, now = work.plan, self.entries.open_plan(work.session.task) if work.session.task else None
+        work.plan = now.name if now else ""
+        plan = self.store.plan(last) if last and last != work.plan else None
+        return f"Plan {last} is {plan.state} now." if plan and plan.state not in OPEN_PLAN_STATES else ""
 
     def _call(self, folder: int, prompt: str, codex: str | None, schema: dict, task: int | None) -> Turn:
         """Every call of the model goes through here and is counted first."""
@@ -473,14 +565,14 @@ class Turns:
         task = self.entries.task_of(work, action["text"])
         if separate := self.entries.separate(work, task):
             work.session, files = self.folders.split(work.session, separate.number, files)
-            task = self.entries.begin(separate)
+            task, work.plan = self.entries.begin(separate), ""
         # Neither a word that is old by now nor one after a turn of somebody else frees anything.
-        old = self.clock() - work.messages[0].created > _OLD
+        old, ids = self.clock() - work.messages[0].created > _OLD, [message.id for message in work.messages]
         try:
             plan = self.plans.propose(
                 task, asked_by=work.person, chat_id=work.chat_id, operations=action["operations"], files=files,
-                before=before, base=work.session.base, session=work.session.id, said=_own_words(work.messages),
-                mixed=old or self.folders.mixed(work.session),
+                before=before, base=work.session.base, session=work.session.id, after=work.plan, order=ids,
+                said="" if work.for_other else self._order(ids), mixed=old or self.folders.mixed(work.session),
                 second_look=lambda text, diff: self._aside(
                     review_prompt(plan_text=text, diff=diff), NOTES_SCHEMA, task.number)["notes"])
         except Rejected as error:
@@ -497,6 +589,11 @@ class Turns:
             self.run_plan(plan.name)
         else:
             self._has_answered(work)       # with the plan
+
+    def _order(self, ids: list[str]) -> str:
+        with suppress(FeishuError):
+            return self.context.order(ids)
+        return ""                          # nobody can tell whether it still stands, so it needs approval
 
     def _wait(self, work: Work, action: dict) -> None:
         person, question, people = action["person"], action["text"], self.context.people(work.chat_id)
@@ -582,19 +679,21 @@ class Turns:
         return bool(self.outbox.post(chat_id, text, key=key, keep=True, **how)) or self.outbox.kept(key)
 
     def _has_answered(self, work: Work) -> None:
-        answers = self._answers(work.chat_id) | {work.person: [self.clock(), work.session.id]}
-        self.store.set(f"answered:{work.chat_id}", answers)
+        self._hears(work.person, work.chat_id, work.session)
+
+    def _hears(self, person: str, chat_id: str, session: Session | None) -> None:
+        """For some minutes from now on this person needs no mention, and goes on in this session."""
+        self.store.set(f"answered:{chat_id}", self._answers(chat_id) | {person: [self.clock(), session and session.id]})
+
+
+def _quoted(message: Message) -> str:
+    text = " ".join(message.text.split())
+    return f'"{text if len(text) <= _SHORT else f"{text[:_SHORT]} ..."}"'
 
 
 def _later(batch: Batch) -> str:
     """The key of the message that says that this is tried again. What joins the batch comes after its first message."""
     return f"later:{batch.messages[0].id}"
-
-
-def _own_words(messages: list[Message]) -> str:
-    """What these messages say themselves: no quotes, no pasted code, nothing crossed out. One that lost its formatting
-    can hold such a part unseen."""
-    return "\n\n".join(_NOT_OWN.sub("", message.text) for message in messages if FORMATTING_LOST not in message.text)
 
 
 def _for_people(reason: str) -> str:

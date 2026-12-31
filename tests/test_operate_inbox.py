@@ -22,7 +22,7 @@ class Bench:
 
     def __init__(self, path):
         self.path, self.now, self.said, self.taken, self.asked = path, 100 * DAY, [], [], []
-        self.refused, self.waiting, self.kept, self.posts, self.offline = set(), set(), set(), [], False
+        self.refused, self.kept, self.posts, self.offline = set(), set(), [], False
         self.start()
 
     def start(self):
@@ -56,8 +56,6 @@ class Bench:
         return list(self.taken)
 
     def decide(self, message):
-        if message.sender in self.waiting:
-            return Decision("answer", "a task waits", (1,))
         return Decision("ask" if message.mentions else "ignore", "")
 
     def post(self, chat_id, text, *, key):
@@ -114,12 +112,13 @@ def test_after_a_long_time_only_the_last_day_is_acted_on(bench, caplog):
     assert bench.read() == [] and len(bench.posts) == 1
 
 
-def test_an_old_message_of_somebody_a_task_waits_for_counts(bench):
+@pytest.mark.parametrize("asked", [{"tasks": (1,)}, {"asked": True}], ids=["by a task", "by another program"])
+def test_an_old_message_that_can_be_an_answer_counts(bench, asked):
     bench.read()
     bench.now += 3 * DAY
-    bench.waiting.add(KIM)
-    answer = bench.write(ago=2.5 * DAY, sender=KIM)
-    assert bench.read() == [answer.id] and bench.posts == []
+    answer, talk = (bench.write(ago=2.5 * DAY, sender=sender) for sender in (KIM, ALEX))
+    bench.decide = lambda m: Decision("answer", "", **asked) if m.sender == KIM else Decision("followup", "")
+    assert bench.read() == [answer.id] and left_alone(bench, talk)
 
 
 def test_a_gap_right_at_the_first_start_has_a_beginning_too(bench):
@@ -265,6 +264,53 @@ def test_what_failed_comes_back_after_5_15_and_60_minutes_and_then_every_hour(be
     assert failed(bench, first, second, third) == 60
     bench.inbox.end([first, second, third])
     assert bench.inbox.due(0, str, bool) == bench.inbox.unfinished() == []
+
+
+def test_what_nobody_could_judge_comes_back_in_the_batches_that_it_had(bench):
+    """Each of them is a call of its own, and while the model is away one is enough for each try."""
+    first, second, third = noted(bench, 3)
+    for batch in ([first, second], [third]):
+        bench.now += 1
+        bench.inbox.at_work(batch)
+        bench.inbox.later(batch, 0, [], None)
+    bench.now += 300
+    assert bench.inbox.due(0, str, bool) == [(first, ASK), (second, ASK)]
+    bench.inbox.at_work([first, second])
+    bench.inbox.later([first, second], 0, [], None)
+    bench.now += 900
+    assert bench.inbox.due(0, str, bool) == [(third, ASK)]
+
+
+def test_only_what_nobody_could_judge_comes_sooner_when_other_checks_go_through(bench):
+    judged, unread = bench.write(ago=20), bench.write(ago=10)
+    for m, meant in ((judged, ("other", None)), (judged, ("other", None)), (unread, ())):
+        bench.store.add_message(m)
+        bench.inbox.begin(m, ASK) if m.id not in bench.inbox._open else None
+        assert bench.inbox.later([m], 0.0, [], None, meant)
+        bench.now += 1
+    bench.now += 300
+    assert bench.inbox.due(0.0, lambda task: "", lambda task: False) == []
+    assert bench.inbox.due(0.0, lambda task: "", lambda task: False, checked=bench.now - 303) == []
+    [(m, _)] = bench.inbox.due(0.0, lambda task: "", lambda task: False, checked=bench.now)
+    assert m.id == unread.id
+
+
+def test_the_checks_that_failed_do_not_count_for_the_work(bench):
+    m, = noted(bench, 1)
+    for _ in range(5):                                      # beside others that go through
+        assert bench.inbox.later([m], bench.now + 1, [], None)
+        bench.now += 2
+    bench.inbox.judged([m], ("answer", 1))
+    assert [bench.inbox.later([m], bench.now + number, [], 1, ("other", 1)) for number in (1, 1, 1)] == [True, True, False]
+
+
+def test_a_restart_keeps_what_a_message_can_answer(bench):
+    message, = bench.write(),
+    asked = Decision("answer", "a question", (3,), asked=True)
+    bench.inbox.begin(message, asked)
+    bench.store.add_message(message)
+    bench.restart()
+    assert bench.inbox.unfinished() == [(message, asked)]
 
 
 def test_a_restart_does_not_try_again_before_its_time(bench):

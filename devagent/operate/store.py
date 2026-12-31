@@ -10,6 +10,7 @@ import threading
 import time
 from contextlib import contextmanager, suppress
 from dataclasses import replace
+from math import inf
 from pathlib import Path
 from string import ascii_lowercase
 
@@ -165,21 +166,46 @@ class Store:
     def message(self, id: str) -> Message | None:
         return self._one(_message, "SELECT * FROM messages WHERE id = ?", id)
 
-    def recent(self, chat_id: str, limit: int = 50, after: float = 0.0) -> list[Message]:
-        """The newest messages said after this time, oldest first."""
-        rows = self._rows("SELECT * FROM messages WHERE chat_id = ? AND created > ? "
-                          "ORDER BY created DESC, rowid DESC LIMIT ?", chat_id, after, limit)
+    def recent(self, chat_id: str, limit: int = 50, after: float = 0.0, until: float = inf) -> list[Message]:
+        """The newest messages said after the one time and not after the other, oldest first."""
+        rows = self._rows("SELECT * FROM messages WHERE chat_id = ? AND created > ? AND created <= ? "
+                          "AND kind != 'recalled' ORDER BY created DESC, rowid DESC LIMIT ?", chat_id, after, until, limit)
         return [_message(row) for row in reversed(rows)]
+
+    def added(self, m: Message) -> list[Message]:
+        """All that the same person wrote in that chat after this message. It can take that back, so there is no limit
+        that would let it fall out behind what others say."""
+        return [_message(row) for row in self._rows(
+            "SELECT * FROM messages WHERE chat_id = ? AND sender = ? AND created > ? AND kind != 'recalled' "
+            "ORDER BY created, rowid", m.chat_id, m.sender, m.created)]
+
+    def kind(self, id: str) -> str:
+        """What a message was by itself when it came."""
+        return self._one(lambda row: row[0], "SELECT kind FROM messages WHERE id = ?", id) or ""
+
+    def heard(self, id: str, kind: str, reason: str) -> None:
+        """Something is done about a message after all, that is what it was then."""
+        self._run("UPDATE messages SET kind = ?, reason = ? WHERE id = ?", kind, reason, id)
+
+    def take_over(self, changes: dict[str, Message | None]) -> None:
+        """Keeps these as they stand in the chat now, None is one that was recalled. That one stays without its words,
+        because Feishu can deliver a message a second time. A command has had its effect and stays as it was."""
+        with self._change():
+            for id, now in changes.items():
+                if now:
+                    self._run("UPDATE messages SET text = ?, edited = 1 WHERE id = ?", now.text, id)
+                else:
+                    self._run("UPDATE messages SET text = '[recalled]', kind = 'recalled' WHERE id = ? "
+                              "AND kind IN ('', 'ask', 'answer', 'followup', 'ignore')", id)
 
     def said_to(self, person: str, chat_id: str, senders: tuple[str, str], after: float,
                 before: float) -> list[Message]:
-        """The last three messages to this person from these two bot accounts in that time, without what the service
-        sent itself. That is looked up now: a poll can bring its own post before that is noted."""
-        return [_message(row) for row in reversed(self._rows(
+        """The messages to this person from these two bot accounts in that time, without what the service sent itself.
+        That is looked up now: a poll can bring its own post before that is noted."""
+        return [_message(row) for row in self._rows(
             "SELECT * FROM messages WHERE chat_id = ? AND from_bot AND sender IN (?, ?) AND created > ? "
-            "AND created < ? AND instr(mentions, ?) AND id NOT IN (SELECT message_id FROM sent) "
-            "ORDER BY created DESC LIMIT 3",
-            chat_id, *senders, after, before, json.dumps(person)))]
+            "AND created < ? AND instr(mentions, ?) AND id NOT IN (SELECT message_id FROM sent) ORDER BY created",
+            chat_id, *senders, after, before, json.dumps(person))]
 
     def unheard(self, m: Message) -> list[Message]:
         """What quotes this message or was written after it by the people whom it mentions, if nothing was done about
@@ -187,6 +213,11 @@ class Store:
         return [_message(row) for row in self._rows(
             "SELECT * FROM messages WHERE chat_id = ? AND created > ? AND kind = 'ignore' ORDER BY created",
             m.chat_id, m.created) if row["parent"] == m.id or row["sender"] in m.mentions]
+
+    def leave_out(self, messages: list[Message]) -> None:
+        """Notes that nothing was done about these after all, `unheard` gives them then."""
+        for m in messages:
+            self._run("UPDATE messages SET kind = 'ignore', reason = 'not meant for the bot' WHERE id = ?", m.id)
 
     def last_time(self, chat_id: str) -> float:
         rows = self._rows("SELECT max(created) FROM messages WHERE chat_id = ?", chat_id)
@@ -299,6 +330,14 @@ class Store:
             found[row["person"]] = found.get(row["person"], ()) + (row["task"],)
         return found
 
+    def answered_with(self, message_id: str) -> Wait | None:
+        """The question that this message was noted as the answer to."""
+        return self._one(_wait, "SELECT * FROM waits WHERE answered_by = ?", message_id)
+
+    def open_again(self, message_id: str) -> None:
+        """This is no answer any more. The question keeps its time, so what was written since can be the answer."""
+        self._run("UPDATE waits SET answered_by = NULL WHERE answered_by = ?", message_id)
+
     def last_answer(self, task: int) -> Wait | None:
         """The last question of a task that was answered."""
         return self._one(_wait, "SELECT * FROM waits WHERE task = ? AND answered_by IS NOT NULL "
@@ -326,10 +365,13 @@ class Store:
     # plans
 
     def add_plan(self, task: int, *, asked_by: str, operations, files: dict[str, str],
-                 base: str) -> Plan:
-        """The task's next plan: 7a, then 7b. An earlier one that is still open is replaced."""
+                 base: str, after: str = "") -> Plan:
+        """The task's next plan: 7a, then 7b. An earlier one that is still open is replaced. `after` is the plan that
+        was open when this one was made. If it has ended since, for example with a rejection, that is a ValueError."""
         operations = list(operations)
         with self._change():
+            if after and (state := self.plan(after).state) not in OPEN_PLAN_STATES:
+                raise ValueError(f"plan {after} is {state} now, and this one was made before that")
             count = self._rows("SELECT count(*) FROM plans WHERE task = ?", task)[0][0]
             if count == len(ascii_lowercase):
                 raise ValueError(f"task {task} has no plan letter left")

@@ -25,7 +25,7 @@ from devagent.operate.operations import Outcome
 from devagent.operate.outbox import Outbox
 from devagent.operate.plans import Plans
 from devagent.operate.records import Message, Plan
-from devagent.operate.speak import Batch, Decision, Pause, View, decide, nearly_stop
+from devagent.operate.speak import Batch, Decision, Pause, View, decide, nearly_stop, strongest
 from devagent.operate.store import Store
 from devagent.operate.tasklist import parse_filter
 from devagent.operate.turns import Turns
@@ -45,7 +45,8 @@ class Service(Commands):
         self.config, self.store, self.feishu, self.worker, self.outbox = config, store, feishu, worker, outbox
         self.submit, self.clock = submit, clock
         self.plans = Plans(store, outbox, registry, approver=config.approver.id, hours=config.limits.plan_hours,
-                           halted=self.halted, report=self._report, clock=clock)
+                           halted=self.halted, report=self._report, clock=clock,
+                           ordered=lambda ids: bool(self.turns.context.order(ids)))
         self.turns = Turns(config, store, feishu, outbox, worker, sources, self.plans, extensions,
                            run_plan=self._run_plan, halted=self._cuts_off, judged=self._judged,
                            later=self._tried_again, clock=clock)
@@ -205,20 +206,19 @@ class Service(Commands):
                 self._private = m.chat_id
             decision = self._meant(m, self._decide(m))
             self._halt(m, decision)
+            if decision.kind == "ask":
+                self.turns.wrote(m)
             if decision.kind != "ignore":
                 self.inbox.begin(m, decision)
             self.store.add_message(m, decision.kind, decision.reason)
         log.info("Message %s: %s, %s", m.id, decision.kind, decision.reason)
         # It is saved, so sending it again would change nothing. The next process takes it up.
-        failure(lambda: self._dispatch(m, decision), f"Message {m.id}")
+        failure(lambda: self._dispatch(m, decision, new=True), f"Message {m.id}")
         # The polls are late with what another program asks through the bot, so the answer can be here already.
         for each in self.store.unheard(m) if m.from_bot else ():
-            decision = self._meant(each, self._decide(each))
-            if decision.kind != "ignore" and (each.parent == m.id or self.turns.context.asked(each)):
-                self.inbox.begin(each, decision)
-                failure(lambda: self._dispatch(each, decision), f"Message {each.id}")
+            self._hear(each, lambda decision: each.parent == m.id or decision.asked)
 
-    def _dispatch(self, m: Message, decision: Decision) -> None:
+    def _dispatch(self, m: Message, decision: Decision, new: bool = False) -> None:
         command = {"stop": self._stop, "resume": self._resume, "approval": self._approval, "tasks": self._tasks,
                    "quiet": self._quiet, "not plain": self._not_plain}.get(decision.kind)
         number = self._halt(m, decision)   # again, after a restart it is not in memory
@@ -228,14 +228,13 @@ class Service(Commands):
             stops = decision.kind == "stop" and m.sender == self.config.approver.id
             self._on("stop" if stops else "chat", lambda: command(m), m)
         else:
-            for each in self.inbox.joined(m, decision) if decision.kind != "ignore" else [(m, decision)]:
+            for each in self.inbox.joined(m, decision) if new and decision.kind != "ignore" else [(m, decision)]:
                 self._pause.add(*each, self.clock())
 
     def _meant(self, m: Message, decision: Decision) -> Decision:
         """The decision, or another one where a text only looks like a command, or looks like none and is meant as
         one."""
-        if (decision.kind in ("approval", "resume") and self._can_be_answer(m, decision)
-                and (decision.tasks or self.turns.context.asked(m))):
+        if decision.kind in ("approval", "resume", "stop") and decision.awaited and self._can_be_answer(m, decision):
             return replace(decision, kind="ask")
         if decision.kind == "tasks":
             chosen = parse_filter(m.text)
@@ -249,20 +248,11 @@ class Service(Commands):
             return Decision("not plain", "nearly an approval")
         return decision
 
-    def _addressed(self, m: Message) -> bool:
-        return m.private or self.config.bot.id in m.mentions or self._quotes_bot(m)
-
-    def _quotes_bot(self, m: Message) -> bool:
-        """Also what another program said through the bot's account."""
-        quoted = self.store.message(m.parent) if m.parent else None
-        return bool(m.parent) and (self.store.is_ours(m.parent) or quoted is not None and quoted.from_bot
-                                   and quoted.sender in (self.config.app_id, self.config.bot.id))
-
     def _as_stop(self, m: Message) -> Message:
         """The approver's message as the command that it means, when it says `stop` in other words to the bot alone."""
         others = m.from_bot or m.mentions - {self.config.bot.id}
         stop = nearly_stop(m.text) if m.sender == self.config.approver.id and not others else ""
-        return replace(m, text=stop) if stop and self._addressed(m) else m
+        return replace(m, text=stop) if stop and self.turns.context.addressed(m) else m
 
     def _is_stop(self, m: Message) -> bool:
         command = parse_command(m.text)
@@ -270,22 +260,22 @@ class Service(Commands):
 
     def _decide(self, m: Message) -> Decision:
         view = View(bot=self.config.bot.id, approver=self.config.approver.id, enabled=m.chat_id in self.config.groups,
-                    parent_is_bot=self._quotes_bot(m), asked=bool(self.turns.context.asked(m)),
+                    parent_is_bot=self.turns.context.quotes_bot(m), asked=bool(self.turns.context.asked(m)),
                     waiting=self.store.waits(m.chat_id, m.created),
                     answered=self.turns.answered(m.chat_id), quiet_until=self.store.get(f"quiet:{m.chat_id}", 0.0))
         return decide(m, view, is_filter=lambda text: parse_filter(text) is not None,
                       followup_seconds=self.config.limits.follow_up_minutes * 60)
 
     def _can_be_answer(self, m: Message, decision: Decision) -> bool:
-        """Whether a command of somebody who was asked something leaves open what it is about. 同意 and 继续 are
+        """Whether a command of somebody who was asked something leaves open what it is about. 同意, 继续 and 停 are
         also what people answer."""
         name = parse_command(m.text).name
         if decision.kind == "approval":
             if plan := self.store.plan_for_message(m.parent) or name and self.store.plan(name):
                 return awaits(plan, name, decision.tasks)
             return not name or name.isdigit()  # 同意 2 is an option, only 同意 2a a plan
-        return not name and (
-            m.sender != self.config.approver.id or not (self.halted(None) or self.turns.calls.today()))
+        nothing_to_resume = decision.kind == "resume" and not (self.halted(None) or self.turns.calls.today())
+        return not name and (m.sender != self.config.approver.id or nothing_to_resume)
 
     def _say(self, m: Message, text: str, what: str = "answer", keep: bool = False) -> None:
         """Answers a message, once. After its `answer` went out it counts as finished, also after a restart. `keep`
@@ -343,7 +333,7 @@ class Service(Commands):
 
     def _take_up(self) -> None:
         """What failed is tried again when its time has come, in the way of a restart."""
-        for m, decision in self.inbox.due(self.turns.went, self.turns.calls.missing, self.halted):
+        for m, decision in self.inbox.due(self.turns.went, self.turns.calls.missing, self.halted, self.turns.checked):
             self._dispatch(m, decision)
 
     def _send_again(self) -> None:
@@ -381,10 +371,53 @@ class Service(Commands):
         self._on("turn", lambda: self.worker.prune(days))
 
     def _work(self, batch: Batch) -> bool | None:
+        last = batch.messages[-1]
         try:
-            return self._turn(batch)
+            return self._turn(batch) if self._as_it_stands(batch) else None
         finally:
-            self.turns.hide(batch.messages[-1])
+            self.turns.hide(last)
+
+    def _as_it_stands(self, batch: Batch) -> bool:
+        """Takes over what the writer of these has changed or recalled, and gives whether anything is left to work on.
+        That is judged again, as what it was without the rest, unless it was noted as an answer. When a part of a noted
+        answer is gone its question is open again."""
+        unfinished, ids = self.inbox.of(batch.messages[0]), {m.id for m in batch.messages}
+        found = self.turns.context.changes(batch.messages, unfinished)
+        changes = {id: now and self._as_stop(now) for id, now in found.items()}
+        for now in filter(None, changes.values()):
+            self._take(now)                # nothing happens, unless it is a `stop` by now
+        left = [now for m in batch.messages if (now := changes.get(m.id, m))]
+        gone = {m.id: m for m in (*unfinished, *batch.messages) if changes.get(m.id, m) is None}
+        noted = {*gone, *map(self.inbox.last, gone), *(ids if ids & gone.keys() else ())}
+        # In this order: a process that ends in between finds the same once more.
+        self.inbox.judge_again(changes)
+        self.store.take_over(changes)
+        opened = [task for id in noted if (task := self.turns.ask_again(id))]
+        if opened:
+            self.inbox.judge_again(m.id for m in unfinished)
+            for m in self.store.added(min(gone.values(), key=lambda m: m.created)):
+                if m.id not in ids and self.store.kind(m.id) == "ignore":
+                    self._hear(m, lambda decision: decision.awaited)
+        if opened or ids & changes.keys() and not any(map(self.store.answered_with, ids)):
+            kind = strongest(self.store.kind(m.id) for m in left)
+            batch.decision = replace(batch.decision, kind=kind, meant=())
+            if kind == "ignore":
+                gone, left = gone | {m.id: m for m in left}, []
+        self.inbox.end(gone.values())
+        batch.messages = left
+        if left:                           # a question that is open again was closed when these came
+            open = [task for task in self.store.waits(batch.chat_id, left[-1].created).get(batch.sender, ())
+                    if self.store.wait(task, batch.sender).asked < left[-1].created]
+            batch.decision = replace(batch.decision, tasks=tuple(dict.fromkeys([*batch.decision.tasks, *open])))
+        return bool(left)
+
+    def _hear(self, m: Message, counts: Callable[[Decision], bool]) -> None:
+        """Works on a message that nothing was done about, when it `counts` by now."""
+        decision = self._meant(m, self._decide(m))
+        if decision.kind != "ignore" and counts(decision):
+            self.inbox.begin(m, decision)
+            self.store.heard(m.id, decision.kind, decision.reason)
+            failure(lambda: self._dispatch(m, decision), f"Message {m.id}")
 
     def _turn(self, batch: Batch) -> bool | None:
         self.inbox.at_work(batch.messages)
@@ -395,8 +428,7 @@ class Service(Commands):
             again.append(self.turns.batch(batch))
         elif kind := failure(lambda: again.append(self.turns.batch(batch)), f"Message {last.id}"):
             # It may be small talk, so this is said once for each question or answer and not under every message.
-            about = [self.store.wait(task, batch.sender).asked for task in batch.decision.tasks] or self.turns.answered(
-                batch.chat_id).get(batch.sender)
+            about = self.turns.questions(batch) or self.turns.answered(batch.chat_id).get(batch.sender)
             key = f"error:{batch.chat_id}:{batch.sender}:{about}"
             self._on("say", lambda: self.outbox.post(batch.chat_id, self._wrong(kind), key=key, reply_to=last.id,
                                                      keep=True))
@@ -414,8 +446,10 @@ class Service(Commands):
         self.inbox.judged(batch.messages, batch.decision.meant)
 
     def _tried_again(self, batch: Batch, error: Exception, task: int | None) -> bool:
-        limit = [error.task] if isinstance(error, Paused) else []
-        return self.inbox.later(batch.messages, self.turns.went, limit, task, batch.decision.meant)
+        limit, meant = [error.task] if isinstance(error, Paused) else [], batch.decision.meant
+        # What nobody could judge fails alone when the checks of others go through.
+        went = self.turns.went if meant else max(self.turns.went, self.turns.checked)
+        return self.inbox.later(batch.messages, went, limit, task, meant)
 
     def _say_stopped(self, batch: Batch) -> None:
         """Once for each chat, and once for each person who may have answered a question or was told that it goes on by
@@ -423,6 +457,6 @@ class Service(Commands):
         promised = self.turns.promised(batch)
         if batch.decision.kind == "followup" and not promised:
             return
-        key = f"stopped:{self._stopped}:{batch.chat_id}" + f":{batch.sender}" * bool(batch.decision.tasks or promised)
+        key = f"stopped:{self._stopped}:{batch.chat_id}" + f":{batch.sender}" * (batch.decision.awaited or promised)
         self.outbox.post(batch.chat_id, f"I am stopped. {self.config.approver.name} can let me go on with `resume`, "
                          "please write again after that.", key=key, reply_to=batch.messages[-1].id, keep=True)

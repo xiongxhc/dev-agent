@@ -75,6 +75,9 @@ def registry(config: Config, store: Store, outbox: Outbox, sources: list,
                 raise ConfigError(f"extensions: {operation.name}.{member} must be a list")
         if operation.name in found:
             raise ConfigError(f"extensions: there are two operations with the name {operation.name}")
+        for other in found.values():       # "restart web" would be an order for either of them
+            if same := {word.casefold() for word in operation.words} & {word.casefold() for word in other.words}:
+                raise ConfigError(f"extensions: {other.name} and {operation.name} both have the word {min(same)}")
         found[operation.name] = operation
     return found
 

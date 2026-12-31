@@ -307,7 +307,7 @@ every key:
 | `worker` | the command that starts the worker as its own user, with absolute paths, and the model. `effort` is `medium` if left out |
 | `repositories` | what the worker can read: `readable` holds folders and single files. `branch` is `main` if left out. Exactly one repository has `editable`, the folders the worker can change. Each lies in a readable folder, and `checks` names the checks a change in it has to pass, as GitHub shows them on a commit. For GitHub Actions that is the name of the job |
 | `extensions` | optional, see below |
-| `limits` | optional, as is each value in it. The example shows the defaults, in this order: how long a plan can be approved, a plan waits for an answer, a pull request waits for its checks, and messages are kept, here and in what the model remembers. How many model turns a task and a day have. The small checks whether a message is meant for the bot have a limit of their own, three times that of the day. How long after an answer the bot needs no mention, and how long a person pauses before it reads what they wrote |
+| `limits` | optional, as is each value in it. The example shows the defaults, in this order: how long a plan can be approved, a plan waits for an answer, a pull request waits for its checks, and messages are kept, here and in what the model remembers. How many model turns a task and a day have. The small checks whether a message is meant for the bot have a limit of their own, three times that of the day. How long after a request and after its answer the bot needs no mention, and how long a person pauses before it reads what they wrote |
 
 Feishu's API gives the IDs. Ask it with the token of this app, because every app sees other account
 IDs: `im/v1/chats` lists the groups of the bot, `im/v1/chats/<chat ID>/members` the people in one
@@ -363,9 +363,11 @@ def build(config: dict, store) -> dict:
   have the same name. `files` names the changed files that it carries out, for example the settings
   file that it puts in place. A plan with a change that none of its operations carries out is refused,
   because people would agree to something that never comes. `open_pull_request` takes every change.
-  With `unless_approver` an operation runs at once when the approver asks for it. For that one of its
-  `words` has to be in what the approver wrote, because a request of somebody else is in the same chat
-  and the model could mix them up. An empty list means that any words of the approver will do.
+  With `unless_approver` an operation runs at once when the approver orders it. The message has to say
+  nothing but one of its `words` and the value of its argument, so choose names for that which people
+  write. This works for an operation with exactly one argument, any other one always needs approval. No
+  two operations have a word in common, because an order would mean either of them. An empty list of words
+  means that any request of the approver will do.
 - `search_team` is a function from a question to a text, or `None`. It must only return what the
   whole team can read.
 
@@ -412,11 +414,18 @@ These messages take effect at once, also while the model works:
 | `stop 7` | the approver or whoever asked for task 7 | the task is dropped and its plan taken back. A plan that is stuck is tried again, and its task stays on the list until that works |
 | `approve 7a`, `reject 7a` | the approver | decides about plan 7a, `approve` as a reply to the plan does too. A plan that nobody approves within `plan_hours` expires, and the bot says so |
 | `tasks` | everyone | the task list. A state or a word after it is a filter |
-| `quiet` | everyone | for the rest of the day it reacts here only to mentions and to answers it waits for |
+| `quiet` | everyone | for the rest of the day it reacts here only to mentions, to replies to it and to answers it waits for |
 
 In a group everybody else has to mention the bot for these, or reply to it. The approver has to do
-that only for `resume`, `tasks` and `quiet`. A message that its author takes back still counts,
-whether it is a request or an approval. `stop 7` takes the work back.
+that only for `resume`, `tasks` and `quiet`. Whoever the bot has asked something has to mention it for
+`tasks` and `quiet`, because as a reply such words can be the answer.
+
+When the bot begins to work on a message, it looks in the chat again: at this one, at what the same person
+wrote after it and at what of theirs is not finished. What was recalled by then does not count, and what
+was changed counts as it stands then. When an answer is recalled before the work on it is done, its
+question is open again. While the chat cannot be read, the bot can look at the message itself alone. A
+request that was changed into `stop` stops everything, any other command has to be a new message. Once the work is done a change has no effect any more, and none on an
+approval either: `stop 7` takes the work back.
 
 The approver can also say `stop` to the bot in other words, for example "please stop", "stop task 7"
 or "停一下". That does not count when the message mentions somebody else. A message that is only a yes
@@ -427,41 +436,65 @@ An approval counts only in plain words of the approver's own, written after the 
 reply to it. The answer names what was approved, so a wrong one can be stopped at once.
 
 Opening a pull request needs none when the request comes from the approver, whatever its words are. An
-operation of the extensions file can be free in the same way, when one of its `words` is in what the
-approver wrote (`restart` for a restart; a quote, code and crossed out text do not count). Both need one
-all the same when the request is more than 30 minutes old, when the same operation waits for approval in
-another plan, while an earlier plan of the task is at work or stuck, and once somebody else had a turn in
-that conversation with the model. The report of a plan that needed no approval begins with a fixed line
-that says so and names what was carried out. When such a plan has not begun after 30 minutes, it ends,
-and the bot says so.
+operation of the extensions file, such as a restart, can be free too, but only for an exact order: a
+message that says nothing else, for example "please restart web and mail now" or "重启 web". Every other
+text about it becomes a plan to approve, also "web hangs, restart it", because "do not restart web",
+"restart web tonight" and "restart mail" look much the same to a program. A quote and crossed out text
+make it another text too. The plan has to hold exactly what was ordered: with a pull request or a question
+beside the restart it needs approval. An order does not count when it was edited or recalled, when a part of
+it was not said to the bot, when it replies to anything but a message of the bot itself or answers what
+another program asked, or when the approver wrote something after it. For an hour after another program has
+written to the approver through the same app it does not count either, unless it replies to the bot itself.
+All this is looked at once more before the plan begins. If the order does not stand any more, the plan ends
+and the bot says so, and while the chat cannot be read nothing begins. Two things are not looked at: what the
+approver wrote before the order in a message of its own, such as "wait for Alex", and the message that a topic
+began with when the order is written inside of that topic.
+
+Both need approval all the same when the request is more than 30 minutes old, when the same
+operation waits for approval in another plan, while an earlier plan of the task is at work or stuck, and
+once somebody else had a turn in that conversation with the model. The report of a plan that needed no
+approval begins with a fixed line that says so and names what was carried out. When such a plan has not
+begun after 30 minutes, it ends, and the bot says so.
+
+A plan that the approver rejects while the model works on the next one goes back to the model first, so
+that the next one does not bring the rejected change again.
 
 `stop` takes effect before it is saved, so it works even when nothing can be saved. Whoever's request
 it cuts off in another chat gets one line that says so.
 
-Whoever the bot asks something can answer without a mention until the task is closed. Only a newer
-question to the same person takes the place of an older one. A question that is part of a plan
-counts for `wait_days`. When somebody else closes the task first, the bot says that no answer is
-needed any more.
+Whoever the bot asks something can answer without a mention until the task is closed, also in a message
+to somebody else. Only a newer question to the same person takes the place of an older one. A question
+that is part of a plan counts for `wait_days`. When somebody else closes the task first, the bot says that
+no answer is needed any more. One message is the answer for one task. When more is open for the same person,
+the bot says what, unless only other programs have asked them. It also says so when it cannot tell which
+task was meant.
 
-What another program posts through the same Feishu app is the bot's word too: people can quote it.
-Whoever it mentions can answer without a mention, for three days at most. The last three such posts
-count. When only one is open, an answer ends it.
+What another program posts through the same Feishu app is the bot's word too: people can quote it, and
+whoever it mentions can answer in the same ways, for three days at most. The last three such posts count.
+An answer ends the one that it replies to, otherwise the only one that is open. A notice that mentions
+somebody counts as such a post too: until it is answered or three days old, each of their messages costs a
+small check.
+
+An answer that is read late counts only when nothing that was written since takes it back.
 
 When the model or GitHub gives no answer, the work is not over. The bot says so once and tries again
 by itself, after 5, 15 and 60 minutes and then every hour. Several requests take turns, so an outage
-costs one call each time. It gives up after a day, or after three more failures while other work goes
-through. At the limit of a day it goes on the next day or after `resume`, at the limit of a task after
-`resume 7`. It says when it gives something up, only then somebody has to ask again.
+costs one call for each new message and one for each try. It gives up after a day, or after three
+more failures while other work goes through. When it could not even find out whether a message is an
+answer, it tries for the whole day. At the limit of a day it goes on the next day or after `resume`, at
+the limit of a task after `resume 7`. It says when it gives something up, once for each question that it
+had asked. Only then somebody has to ask again.
 
 To end the process, send it SIGTERM, for example with `systemctl stop`. That is safe at any moment:
-messages that are not finished, plans at work and awaited answers are in the data folder, and the next
-`serve` goes on from there. A reply inside a topic is lost when it is written while no process runs or
-the connection is dead, because Feishu does not list those. After more than a day without a process the
-bot does not act on what is older than a day. It says so once, and whoever still needs it writes again.
-Answers to its questions, `stop` and `resume` count for a week. When the connection to Feishu is dead,
-the service reads the groups every two minutes, and an hour after its start at the earliest it ends by
-itself with exit code 1, so let a service manager start it again. A second `serve` on the same data
-folder does not start.
+messages that are not finished, plans at work and awaited answers are in the data folder, and the
+next `serve` goes on from there. A reply inside a topic is lost when it is written while no process
+runs or the connection is dead, because Feishu does not list those. After more than a day without a
+process the bot does not act on what is older than a day. It says so once, and whoever still needs
+it writes again. Answers to its questions and to those of other programs, `stop` and `resume` count
+for a week. So it reads all that somebody wrote who still has to answer, and what they ask for in it
+needs approval. When the connection to Feishu is dead, the service reads the groups every two
+minutes, and an hour after its start at the earliest it ends by itself with exit code 1, so let a
+service manager start it again. A second `serve` on the same data folder does not start.
 
 Every 30 seconds it writes `status.json` into the data folder, with the time, its state (`running`,
 `paused` or `stopped`), the reason, and the number of open tasks and of plans that wait for approval.
